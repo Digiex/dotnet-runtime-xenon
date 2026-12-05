@@ -321,7 +321,38 @@ What the runs show:
   move goes through memory.
 - **SrcOver of an image didn't move** (42 ms). It takes Skia's legacy `SkBlitRow` path, not the pipeline.
 
+#### Splats from memory
+
+A stage's context values (matrix entries, gradient colours, scales) were splatted the slow way. GCC loads one into a
+float register, stores it to the stack and loads it back into a vector register (`lfs`, `stfs`, `lvewx`). That load
+is a load-hit-store: on Xenon it waits tens of cycles for the store. `matrix_2x3` had six of these for every 4
+pixels.
+
+`F_`, `I32_`, `U32_` and the float-operand overloads now take references. Once inlined, a reference is the context's
+own memory, so the value goes straight to a vector register: `lvlx` puts the word at its address in lane 0, and
+`vspltw` copies it across. The `vspltw` is inline assembly: GCC turns `vec_splat` into a lane extract and a duplicate,
+both through the stack. `matrix_2x3` is now six `lvlx`/`vspltw` pairs and four `vmaddfp`, with no frame. Loads of
+vectors from the stack across the pipeline fell from 1436 to 1191; most of the rest are gathers.
+
+The devkit run (bench8), with frames from SkiaScene still matching the scalar build within 1:
+
+| | before | after |
+|---|---|---|
+| Skia: a linear gradient rectangle | 79 ms | 42 ms |
+| Skia: an 800x440 layer at half opacity | 45 ms | 30 ms |
+| SkiaScene's 1280x720 frame | 270 ms | 228 ms |
+| `full` | 8.3 fps | 13.2 fps |
+| `slide` | 12.1 fps | 13.0 fps |
+| `fade` | 6.6 fps | 7.6 fps |
+| `static`, `spin`, `scroll`, `dots` | 38.4, 44.3, 19.6, 17.6 fps | the same |
+
+`dots` and `scroll` didn't move because most of their render time isn't Skia's pixels. `dots` renders in 36 ms, but
+its 120 circles take 11.5 ms in Skia, clips and clears included. The rest is Avalonia's own work, managed code, on
+top of 13 ms of jobs.
+
 Still to do:
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **SrcOver of an image:** find which blitter takes it, and why it's 11 ns a pixel.
+- **More than one hardware thread.** Skia draws on one of Xenon's six hardware threads (three cores, two threads
+  each). Large blits could be split into bands across them.
 - **The frame's copy in.**
