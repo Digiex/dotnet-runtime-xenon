@@ -126,7 +126,8 @@ AvaloniaBench runs seven scenes, each for the given seconds:
 top right is drawn by Avalonia in every frame. It shows the frame rate over the last second, the last frame's time and
 the means of each part:
 - jobs: `Dispatcher.UIThread.RunJobs`, which is layout, animation and input;
-- render: `CaptureRenderedFrame`, which is Skia drawing plus the frame's copy out;
+- render: one `AvaloniaHeadlessPlatform.ForceRenderTimerTick()`, which is Skia drawing the frame;
+- grab: `GetLastRenderedFrame()`, the frame copied into a bitmap of its own;
 - copy: the rows into the staging buffer;
 - GPU;
 - acquire and present.
