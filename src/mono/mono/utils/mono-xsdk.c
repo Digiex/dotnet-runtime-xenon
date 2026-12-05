@@ -38,6 +38,17 @@ static GHashTable *functions;
 static GHashTable *modules;
 
 /*
+ * Whole native libraries a title links, each by its DllImport name's start and its own resolver (a ResolveDllImport
+ * table, as System.Native's): the crypto shim and OpenSSL, say, which only titles that use them carry.
+ */
+#define MAX_LIBRARIES 8
+static struct {
+	char *module;
+	void *(*resolve) (const char *name);
+} libraries [MAX_LIBRARIES];
+static int library_count;
+
+/*
  * Mono's own 4 MB of the title's .jit pool, which comes with the JIT as this file does: the linker lays every .jit
  * section side by side as the one pool (xsdk:src/xsdk.ld), so a title that runs more code adds a section of its own.
  */
@@ -128,13 +139,51 @@ mono_xsdk_pinvoke_register (const char *module, const char *name, void *address)
 }
 
 int
+mono_xsdk_pinvoke_register_library (const char *module, void *(*resolve) (const char *name))
+{
+	int result = 0;
+
+	if (!module || !resolve) {
+		errno = EINVAL;
+		return -1;
+	}
+	pthread_mutex_lock (&registry_lock);
+	if (library_count == MAX_LIBRARIES) {
+		errno = ENOMEM;
+		result = -1;
+	} else {
+		libraries [library_count].module = g_strdup (module);
+		libraries [library_count].resolve = resolve;
+		library_count++;
+	}
+	pthread_mutex_unlock (&registry_lock);
+	return result;
+}
+
+/* The resolver of the registered library MODULE names, on any path, or NULL. */
+static void *(*library_resolver (const char *module)) (const char *name)
+{
+	const char *base = module_base (module);
+	void *(*resolve) (const char *name) = NULL;
+
+	pthread_mutex_lock (&registry_lock);
+	for (int i = 0; i < library_count && !resolve; i++) {
+		if (g_str_has_prefix (base, libraries [i].module))
+			resolve = libraries [i].resolve;
+	}
+	pthread_mutex_unlock (&registry_lock);
+	return resolve;
+}
+
+int
 mono_xsdk_pinvoke_has_module (const char *module)
 {
 	int found;
 
 	if (!module)
 		return 0;
-	if (strcmp (module, "__Internal") == 0 || is_system_native (module) || is_libc (module))
+	if (strcmp (module, "__Internal") == 0 || is_system_native (module) || is_libc (module) ||
+	    library_resolver (module))
 		return 1;
 	pthread_mutex_lock (&registry_lock);
 	found = modules && g_hash_table_lookup (modules, module) != NULL;
@@ -147,6 +196,7 @@ mono_xsdk_pinvoke_lookup (const char *module, const char *name)
 {
 	char *key;
 	void *address = NULL;
+	void *(*resolve) (const char *name);
 
 	if (!module || !name)
 		return NULL;
@@ -154,6 +204,9 @@ mono_xsdk_pinvoke_lookup (const char *module, const char *name)
 		return mono_xsdk_native_lookup (name);
 	if (is_libc (module))
 		return libc_lookup (name);
+	resolve = library_resolver (module);
+	if (resolve)
+		return resolve (name);
 	key = function_key (module, name);
 	pthread_mutex_lock (&registry_lock);
 	if (functions)

@@ -3,20 +3,30 @@
 # nothing defines: what the runtime still needs from xsdk, System.Native or a title.
 #
 #   XSDK=<xsdk checkout> src/mono/xsdk/link_check.sh
+#
+# CRYPTO=1 links the crypto shim and OpenSSL too (build.sh's, over OPENSSL), and compiles the title with HOST_CRYPTO.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 xsdk=$(cd "${XSDK:?set XSDK to an xsdk checkout, built}" && pwd)
 out=${OUT:-$HOME/build/dotnet-xenon-mono}
 gcc=${XSDK_GCC:-$HOME/xsdk-gcc}/bin
+openssl=${OPENSSL:-$HOME/build/openssl-xsdk}
+crypto_define=()
+crypto_libraries=()
+if [ -n "${CRYPTO:-}" ]; then
+	crypto_define=(-DHOST_CRYPTO)
+	crypto_libraries=("$out/libs/System.Security.Cryptography.Native/libSystem.Security.Cryptography.Native.OpenSsl.a"
+		"$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a")
+fi
 
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
-	-I"$root/src/native/public" -I"$xsdk/include" \
+	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
 	-c "$root/src/mono/xsdk/tests/${TITLE:-link_check.c}" -o "$out/link_check.o"
 set +e
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
 	"$out/link_check.o" -o "$out/link_check.elf" \
-	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
 status=$?
 set -e

@@ -18,6 +18,11 @@ int mono_xsdk_file_unmap (void *addr, void *handle);
 
 int mono_xsdk_pinvoke_register (const char *module, const char *name, void *address);
 int mono_xsdk_pinvoke_has_module (const char *module);
+/*
+ * Sends DllImports of a library whose name (past any path) starts with MODULE to RESOLVE, which gives a function's
+ * address by its name or NULL: a ResolveDllImport table a title links, as CryptoResolveDllImport. 0, or -1 and errno.
+ */
+int mono_xsdk_pinvoke_register_library (const char *module, void *(*resolve) (const char *name));
 void *mono_xsdk_pinvoke_lookup (const char *module, const char *name);
 /* System.Native's function NAME (mono/native/pal-xsdk-table.c), or NULL. */
 void *mono_xsdk_native_lookup (const char *name);

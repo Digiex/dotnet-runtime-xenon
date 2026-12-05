@@ -16,6 +16,18 @@
 // opens it as it is.
 #define BASE "/game:/"
 
+#ifdef HOST_CRYPTO
+// The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table, and the runtime's
+// hook for a library's DllImports (mono/utils/mono-xsdk.h).
+const void *CryptoResolveDllImport(const char *name);
+int mono_xsdk_pinvoke_register_library(const char *module, void *(*resolve)(const char *name));
+
+static void *crypto_lookup(const char *name)
+{
+	return (void *)CryptoResolveDllImport(name);
+}
+#endif
+
 static int ends_with_dll(const char *name)
 {
 	size_t length = strlen(name);
@@ -91,6 +103,9 @@ int main(void)
 	MonoDomain *domain;
 	int status;
 
+#ifdef HOST_CRYPTO
+	mono_xsdk_pinvoke_register_library("libSystem.Security.Cryptography.Native.OpenSsl", crypto_lookup);
+#endif
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);

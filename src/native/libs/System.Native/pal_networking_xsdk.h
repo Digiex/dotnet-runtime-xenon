@@ -13,6 +13,22 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netdb.h>
+
+// xsdk names these in enums, which #ifdef doesn't see: pal_networking.c leaves out what they guard (peeks, so zero-byte
+// receives, which SslStream makes; linger, broadcast and address reuse; the socket's type) unless each is a macro too.
+#define MSG_OOB MSG_OOB
+#define MSG_PEEK MSG_PEEK
+#define SO_REUSEADDR SO_REUSEADDR
+#define SO_KEEPALIVE SO_KEEPALIVE
+#define SO_BROADCAST SO_BROADCAST
+#define SO_LINGER SO_LINGER
+#define SO_SNDBUF SO_SNDBUF
+#define SO_RCVBUF SO_RCVBUF
+#define SO_SNDTIMEO SO_SNDTIMEO
+#define SO_RCVTIMEO SO_RCVTIMEO
+#define SO_TYPE SO_TYPE
+#define EAI_FAIL EAI_FAIL
 
 #define AF_UNIX 1
 #define PF_UNIX AF_UNIX

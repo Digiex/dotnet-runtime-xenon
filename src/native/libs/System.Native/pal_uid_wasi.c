@@ -65,6 +65,27 @@ uint32_t SystemNative_GetEGid(void)
 {
     return XsdkId;
 }
+
+// newlib declares these and xsdk doesn't define them; OpenSSL's OPENSSL_issetugid calls them. The same one account.
+uid_t getuid(void)
+{
+    return XsdkId;
+}
+
+uid_t geteuid(void)
+{
+    return XsdkId;
+}
+
+gid_t getgid(void)
+{
+    return XsdkId;
+}
+
+gid_t getegid(void)
+{
+    return XsdkId;
+}
 #else
 int32_t SystemNative_GetPwUidR(uint32_t uid, Passwd* pwd, char* buf, int32_t buflen)
 {

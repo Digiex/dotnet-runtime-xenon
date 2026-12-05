@@ -10,6 +10,28 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef TARGET_XSDK
+// newlib has no timegm: UTC fields to seconds since 1970, by days from the civil date (proleptic Gregorian).
+static time_t timegm(const struct tm* tm)
+{
+    int64_t year = (int64_t)tm->tm_year + 1900 + tm->tm_mon / 12;
+    int month = tm->tm_mon % 12;
+    if (month < 0)
+    {
+        month += 12;
+        year--;
+    }
+    // Years starting in March, so February's leap day ends one.
+    int64_t y = month < 2 ? year - 1 : year;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yearOfEra = y - era * 400;
+    int64_t dayOfYear = (153 * (month < 2 ? month + 10 : month - 2) + 2) / 5 + tm->tm_mday - 1;
+    int64_t dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    int64_t days = era * 146097 + dayOfEra - 719468;
+    return (time_t)(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
+}
+#endif
+
 #include "openssl.h"
 
 c_static_assert(PAL_X509_V_OK == X509_V_OK);

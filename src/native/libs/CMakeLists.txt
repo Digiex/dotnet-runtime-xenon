@@ -160,8 +160,14 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
         add_subdirectory(System.Globalization.Native)
     endif ()
 
-    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_XSDK)
+    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
         # skip for now
+    elseif (CLR_CMAKE_TARGET_XSDK)
+        # The crypto shim over a static OpenSSL built for the console (src/mono/xsdk/build_openssl.sh), when one is
+        # given (OPENSSL_INCLUDE_DIR and OPENSSL_*_LIBRARY). No GSSAPI, so no System.Net.Security.Native.
+        if (OPENSSL_INCLUDE_DIR)
+            add_subdirectory(System.Security.Cryptography.Native)
+        endif ()
     elseif (CLR_CMAKE_TARGET_APPLE)
         if (NOT CLR_CMAKE_TARGET_TVOS) # no gssapi on tvOS, see https://developer.apple.com/documentation/gss
             add_subdirectory(System.Net.Security.Native)
