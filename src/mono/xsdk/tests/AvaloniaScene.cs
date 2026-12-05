@@ -1,7 +1,8 @@
 // Avalonia 12 on the console with nothing of its own: the stock headless platform, drawing with Skia (CPU) and
 // shaping with HarfBuzz, a code-only window (no XAML) of common controls in the Simple theme with the embedded Inter
-// font. Captures the rendered frame to <out>/avalonia.raw in tests/SkiaScene.cs's format, for diffing against a PC
-// run, and prints how long each stage took. Argument: the out folder.
+// font, 1280x720 in BGRA as vulkan4xenon's swapchain is. Writes frames in tests/SkiaScene.cs's format to <out>, for
+// diffing against a PC run: avalonia.raw (the first), avalonia_input.raw (after keys moved focus and cleared the check
+// box) and avalonia_last.raw (after redraws); and prints how long each stage took. Argument: the out folder.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -9,6 +10,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -25,6 +27,8 @@ public static class AvaloniaScene
 {
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static long last;
+    static readonly CheckBox checkBox = new CheckBox { Content = "Checked", IsChecked = true };
+    static readonly ProgressBar progress = new ProgressBar { Minimum = 0, Maximum = 100, Value = 65, Height = 8 };
 
     static void Step(string what)
     {
@@ -48,9 +52,9 @@ public static class AvaloniaScene
                 new TextBlock { Text = "Avalonia 12, Skia on the CPU, HarfBuzz shaping: office fi ffl", TextWrapping = TextWrapping.Wrap },
                 new Button { Content = "A button" },
                 new TextBox { Text = "Some text, selected", SelectionStart = 5, SelectionEnd = 9 },
-                new CheckBox { Content = "Checked", IsChecked = true },
+                checkBox,
                 new Slider { Minimum = 0, Maximum = 100, Value = 40 },
-                new ProgressBar { Minimum = 0, Maximum = 100, Value = 65, Height = 8 },
+                progress,
             },
         };
         var card = new Border
@@ -113,7 +117,8 @@ public static class AvaloniaScene
         AppBuilder.Configure<SceneApp>()
             .UseSkia()
             .UseHarfBuzz()
-            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
+            // The frame vulkan4xenon's swapchain takes: 1280x720 (the window's size), B8G8R8A8.
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false, FrameBufferFormat = PixelFormat.Bgra8888 })
             .WithInterFont()
             .With(new FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTextWriter(Console.Out, Avalonia.Logging.LogEventLevel.Warning)
@@ -122,7 +127,7 @@ public static class AvaloniaScene
         Dispatcher.UIThread.UnhandledException += (_, e) => Console.WriteLine($"dispatcher: {e.Exception}");
         Step("setup");
 
-        var window = new Window { Width = 640, Height = 360, Content = Build() };
+        var window = new Window { Width = 1280, Height = 720, Background = Brushes.White, Content = Build() };
         window.Show();
         Dispatcher.UIThread.RunJobs();
         Step("window shown");
@@ -143,18 +148,43 @@ public static class AvaloniaScene
         }
         Save(Path.Combine(outFolder, "avalonia.raw"), frame);
 
-        // A full redraw again, now that the code is compiled and the glyphs are cached.
+        // Input reaching the UI and the next frame, as a controller mapped to keys would: Tab to the button, the text
+        // box and the check box, then Space to clear it.
+        int failures = 0;
+        foreach (Key key in new[] { Key.Tab, Key.Tab, Key.Tab, Key.Space })
+        {
+            PhysicalKey physical = key == Key.Tab ? PhysicalKey.Tab : PhysicalKey.Space;
+            window.KeyPress(key, RawInputModifiers.None, physical, key == Key.Space ? " " : null);
+            window.KeyRelease(key, RawInputModifiers.None, physical, key == Key.Space ? " " : null);
+            Dispatcher.UIThread.RunJobs();
+        }
+        object focused = window.FocusManager?.GetFocusedElement();
+        Console.WriteLine($"after input: focus on {focused?.GetType().Name}, check box {checkBox.IsChecked}");
+        if (!ReferenceEquals(focused, checkBox) || checkBox.IsChecked != false)
+            failures++;
+        Save(Path.Combine(outFolder, "avalonia_input.raw"), window.CaptureRenderedFrame());
+        Step("input frame");
+
+        // Redraws, now that the code is compiled and the glyphs cached: the whole window (its background changes),
+        // then one control (the progress bar moves), as a UI mostly does.
         const int frames = 5;
         for (int i = 0; i < frames; i++)
         {
-            window.InvalidateVisual();
-            ((Control)window.Content).InvalidateVisual();
+            window.Background = i % 2 == 0 ? Brushes.WhiteSmoke : Brushes.White;
             Dispatcher.UIThread.RunJobs();
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick();
             window.CaptureRenderedFrame();
         }
-        Console.WriteLine($"redraw: {(clock.ElapsedMilliseconds - last) / frames} ms each");
-        Console.WriteLine("PASS");
-        return 0;
+        Step($"{frames} full redraws");
+        for (int i = 0; i < frames; i++)
+        {
+            progress.Value = 10 * (i + 1);
+            Dispatcher.UIThread.RunJobs();
+            frame = window.CaptureRenderedFrame();
+        }
+        Step($"{frames} progress bar redraws");
+        Save(Path.Combine(outFolder, "avalonia_last.raw"), frame);
+
+        Console.WriteLine(failures == 0 ? "PASS" : $"FAIL: {failures}");
+        return failures == 0 ? 0 : 1;
     }
 }

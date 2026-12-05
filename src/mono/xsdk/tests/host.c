@@ -11,6 +11,10 @@
 #include <mono/jit/jit.h>
 #include <mono/jit/mono-private-unstable.h>
 #include <mono/metadata/assembly.h>
+#include <xsdk/jit.h>
+
+// How much of the .jit pool the JIT has taken (mono/utils/mono-xsdk.h), printed at the end of a run.
+size_t mono_xsdk_jit_used(void);
 
 // The app's folder, game:, as managed code on Unix takes paths: rooted at '/' (System.Native's pal_xsdk.h). xsdk
 // opens it as it is.
@@ -228,6 +232,10 @@ int main(void)
 			status = 1;
 	}
 	printf("host: %s returned %d\n", argv[0], status);
+	void *pool;
+	size_t pool_bytes;
+	xsdk_jit_pool(&pool, &pool_bytes);
+	printf("host: JIT pool %u KB used of %u KB\n", (unsigned)(mono_xsdk_jit_used() >> 10), (unsigned)(pool_bytes >> 10));
 	fflush(stdout);
 	return status;
 }
