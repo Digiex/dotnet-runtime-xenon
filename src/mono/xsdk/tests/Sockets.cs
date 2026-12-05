@@ -181,16 +181,17 @@ public static class Sockets
             }
         })));
 
+        // 40 clients and the 40 sockets serving them: more than one XAM select set holds.
         Check("many connections at once", () => Within(Task.Run(async () =>
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start(32);
+            listener.Start(64);
             using var stop = new CancellationTokenSource();
             var serving = ServeHttp(listener, stop.Token);
             try
             {
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var answers = await Task.WhenAll(Enumerable.Range(0, 16).Select(async i =>
+                var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(async i =>
                 {
                     using var client = new TcpClient();
                     await client.ConnectAsync(IPAddress.Loopback, port);
@@ -244,6 +245,25 @@ public static class Sockets
                 Console.WriteLine("     {0}: {1}", e.SocketErrorCode, e.Message);
                 return e.SocketErrorCode == SocketError.ConnectionRefused ? null : "error " + e.SocketErrorCode;
             }
+        });
+
+        Check("connection refused, async", () =>
+        {
+            int port;
+            using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            {
+                probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                port = ((IPEndPoint)probe.LocalEndPoint).Port;
+            }
+            using var client = new TcpClient();
+            // The event port reports the failure as an error event, and xsdk's SO_ERROR can't name the cause (EIO), so
+            // any SocketException will do. A hang would mean the failure was never reported.
+            Exception failure = Within(client.ConnectAsync(IPAddress.Loopback, port)
+                .ContinueWith(t => (Exception)t.Exception?.GetBaseException()));
+            if (failure is not SocketException e)
+                return failure == null ? "connected to a closed port" : failure.ToString();
+            Console.WriteLine("     {0}: {1}", e.SocketErrorCode, e.Message);
+            return null;
         });
 
         Check("HttpClient, plain HTTP", () => Within(Task.Run(async () =>

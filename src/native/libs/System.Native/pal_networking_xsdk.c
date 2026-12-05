@@ -30,6 +30,8 @@ enum
     MaxPorts = 8,
     // How long one poll of a wait lasts, so sockets watched again join it.
     PollSliceMilliseconds = 5,
+    // The most sockets one poll takes: XAM's select sets hold 64 (WSA_FD_SET_SOCKETS).
+    PollGroupSockets = 64,
     // The most FIONREAD counts.
     PeekBytes = 64 * 1024,
 };
@@ -170,9 +172,10 @@ int32_t SystemNative_XsdkChangeSocketEventRegistration(int32_t port, int32_t soc
     return result;
 }
 
-// When XAM's select refuses a set, it says neither which socket it took against nor why (an error xsdk can only call
-// EIO): one closed by another thread since the set was made, say. Asked alone, without waiting, each socket answers
-// for itself, and one refused is reported as failed, which the managed engine passes to whatever waits on it.
+// When XAM's select refuses a set, it doesn't say which socket it objected to, and xsdk can only report the error
+// as EIO. The cause isn't known; it might be a socket another thread closed after the set was built. Each socket is
+// then asked on its own, without waiting. One that is refused is reported as failed, and the managed engine passes
+// that to whatever is waiting on it.
 static int PollEachAlone(struct pollfd* polled, int count)
 {
     static bool logged;
@@ -188,6 +191,34 @@ static int PollEachAlone(struct pollfd* polled, int count)
             polled[i].revents = POLLERR;
         ready += polled[i].revents != 0;
     }
+    return ready;
+}
+
+// One slice's poll. A set holds PollGroupSockets at most (xsdk's poll fails with more), so a larger one is asked a
+// group at a time without waiting, then waits out the slice if none was ready. The same applies after a refused set,
+// so neither case keeps the thread busy.
+static int PollSlice(struct pollfd* polled, int count)
+{
+    int ready;
+    if (count <= PollGroupSockets)
+    {
+        ready = poll(polled, (nfds_t)count, PollSliceMilliseconds);
+        if (ready >= 0 || errno == EINTR)
+            return ready;
+        ready = PollEachAlone(polled, count);
+    }
+    else
+    {
+        ready = 0;
+        for (int first = 0; first < count; first += PollGroupSockets)
+        {
+            int size = count - first < PollGroupSockets ? count - first : PollGroupSockets;
+            int group = poll(&polled[first], (nfds_t)size, 0);
+            ready += group >= 0 ? group : PollEachAlone(&polled[first], size);
+        }
+    }
+    if (ready == 0)
+        poll(NULL, 0, PollSliceMilliseconds); // with no sockets, xsdk's poll sleeps
     return ready;
 }
 
@@ -231,12 +262,8 @@ int32_t SystemNative_XsdkWaitForSocketEvents(int32_t port, SocketEvent* buffer, 
         }
         pthread_mutex_unlock(&s_lock);
 
-        int ready = poll(polled, (nfds_t)watched, PollSliceMilliseconds);
-        if (ready < 0 && errno != EINTR)
-            ready = PollEachAlone(polled, watched);
-        if (ready < 0)
-            continue;
-        if (ready == 0)
+        int ready = PollSlice(polled, watched);
+        if (ready <= 0)
             continue;
 
         int32_t reported = 0;
