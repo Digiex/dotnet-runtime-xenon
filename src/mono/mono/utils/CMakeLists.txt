@@ -118,6 +118,9 @@ set(utils_common_sources
     mono-threads-state-machine.c
     mono-threads-posix.c
     mono-threads-posix-signals.c
+    mono-threads-xsdk.c
+    mono-xsdk.c
+    mono-xsdk.h
     mono-threads-mach.c
     mono-threads-mach-helper.c
     mono-threads-windows.c

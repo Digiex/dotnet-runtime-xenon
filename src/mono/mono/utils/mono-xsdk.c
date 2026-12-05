@@ -269,4 +269,14 @@ mono_xsdk_instruction_sync (void)
 	__asm__ volatile ("isync" : : : "memory");
 }
 
+/*
+ * System.Native's table, which .NET 10 builds apart from the runtime (src/native/libs). Until a title links one, the
+ * runtime finds none of its functions; a strong definition there replaces this one.
+ */
+__attribute__ ((weak)) void *
+mono_xsdk_native_lookup (const char *name)
+{
+	return NULL;
+}
+
 #endif

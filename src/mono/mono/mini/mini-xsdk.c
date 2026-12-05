@@ -37,17 +37,17 @@ mono_runtime_install_handlers (void)
 }
 
 void
-mono_runtime_cleanup_handlers (void)
+mono_runtime_shutdown_handlers (void)
+{
+}
+
+void
+mono_chain_signal_to_default_sigsegv_handler (void)
 {
 }
 
 void
 mono_init_native_crash_info (void)
-{
-}
-
-void
-mono_cleanup_native_crash_info (void)
 {
 }
 

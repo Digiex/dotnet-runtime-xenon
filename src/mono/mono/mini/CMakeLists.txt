@@ -195,6 +195,13 @@ set(powerpc64_sources
     tramp-ppc.c
     cpu-ppc64.h)
 
+set(powerpc_sources
+    mini-ppc.c
+    mini-ppc.h
+    exceptions-ppc.c
+    tramp-ppc.c
+    cpu-ppc.h)
+
 if(TARGET_AMD64)
 set(arch_sources ${amd64_sources})
 elseif(TARGET_X86)
@@ -211,6 +218,8 @@ elseif(TARGET_WASM)
 set(arch_sources ${wasm_sources})
 elseif(TARGET_POWERPC64)
 set(arch_sources ${powerpc64_sources})
+elseif(TARGET_POWERPC)
+set(arch_sources ${powerpc_sources})
 endif()
 
 set(darwin_sources
@@ -229,6 +238,9 @@ if(HOST_DARWIN)
 set(os_sources "${darwin_sources};${posix_sources}")
 elseif(HOST_LINUX OR HOST_SOLARIS OR HOST_FREEBSD OR HOST_HAIKU)
 set(os_sources "${posix_sources}")
+elseif(HOST_XSDK)
+# mini-posix.c's signal handlers and crash reports, as nothing: the console has no signals.
+set(os_sources "mini-xsdk.c")
 elseif(HOST_WIN32)
 set(os_sources "${windows_sources}")
 endif()
@@ -548,6 +560,13 @@ add_custom_command(
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cpu-ppc64.h
   COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/genmdesc.py TARGET_POWERPC64 ${CMAKE_CURRENT_SOURCE_DIR} cpu-ppc64.h ppc64_cpu_desc ${CMAKE_CURRENT_SOURCE_DIR}/cpu-ppc64.mdesc
+  VERBATIM
+)
+
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cpu-ppc.h
+  COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/genmdesc.py TARGET_POWERPC ${CMAKE_CURRENT_SOURCE_DIR} cpu-ppc.h ppcg4 ${CMAKE_CURRENT_SOURCE_DIR}/cpu-ppc.mdesc
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/genmdesc.py mini-ops.h ${CMAKE_CURRENT_SOURCE_DIR}/cpu-ppc.mdesc
   VERBATIM
 )
 

@@ -45,6 +45,8 @@
 #define CONFIG_OS "haiku"
 #elif defined (TARGET_WASM)
 #define CONFIG_OS "wasm"
+#elif defined (TARGET_XSDK)
+#define CONFIG_OS "xsdk"
 #else
 #warning Unknown operating system
 #define CONFIG_OS "unknownOS"

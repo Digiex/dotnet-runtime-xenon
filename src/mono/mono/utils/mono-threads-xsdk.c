@@ -11,6 +11,7 @@
 #ifdef TARGET_XSDK
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 
 #include <glib.h>
@@ -59,6 +60,14 @@ int
 mono_thread_info_get_system_max_stack_size (void)
 {
 	return INT_MAX;
+}
+
+/* What .NET 10 reports as a thread's OS id (Environment.CurrentManagedThreadId is separate): xsdk's pthread_t, unique
+ * among the title's live threads. */
+guint64
+mono_native_thread_os_id_get (void)
+{
+	return (guint64)(gsize)pthread_self ();
 }
 
 #endif

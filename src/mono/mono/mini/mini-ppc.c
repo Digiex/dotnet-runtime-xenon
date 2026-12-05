@@ -1119,7 +1119,7 @@ get_xsdk_call_info (MonoMethodSignature *sig)
 	}
 
 	for (i = 0; i < sig->param_count; ++i) {
-		if (sig->params [i]->byref) {
+		if (m_type_is_byref (sig->params [i])) {
 			cinfo->args [n].size = 4;
 			add_xsdk_general (&gr, &slot, cinfo->args + n);
 			n++;
@@ -2016,7 +2016,7 @@ mono_arch_emit_call (MonoCompile *cfg, MonoCallInst *call)
 
 		if (ainfo->regtype == RegTypeGeneral) {
 #ifdef MONO_ARCH_XSDK
-			if (native_call && !t->byref && ((t->type == MONO_TYPE_I8) || (t->type == MONO_TYPE_U8))) {
+			if (native_call && !m_type_is_byref (t) && ((t->type == MONO_TYPE_I8) || (t->type == MONO_TYPE_U8))) {
 				MonoInst *addr;
 				int dreg;
 
@@ -6613,7 +6613,12 @@ mono_arch_context_get_int_reg_address (MonoContext *ctx, int reg)
 	if (reg == ppc_r1)
 		return (host_mgreg_t *)(gsize)&ctx->sc_sp;
 
+#ifdef MONO_ARCH_XSDK
+	/* Registers are kept 8 bytes wide (mono-context.h); the 32-bit value is the low, big-endian, word. */
+	return (host_mgreg_t *)((guint8 *)&ctx->regs [reg] + sizeof (MonoPPCContextReg) - sizeof (host_mgreg_t));
+#else
 	return &ctx->regs [reg];
+#endif
 }
 
 guint32

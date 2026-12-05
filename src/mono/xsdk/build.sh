@@ -1,0 +1,42 @@
+#!/bin/bash
+# Builds .NET 10's Mono runtime for the Xbox 360 through xsdk: libmonosgen-2.0.a, a static library a title links.
+# Needs xsdk, built (make in its checkout), and its GCC (tools/toolchain/build.sh there); runs on Linux or in WSL.
+#
+#   XSDK=<xsdk checkout> src/mono/xsdk/build.sh
+#
+# OUT names the build folder (default: ~/build/dotnet-xenon-mono, outside a Windows checkout, for speed), JOBS
+# ninja's parallelism and CONFIG the build type (Release by default).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+xsdk=$(cd "${XSDK:?set XSDK to an xsdk checkout, built}" && pwd)
+out=${OUT:-$HOME/build/dotnet-xenon-mono}
+jobs=${JOBS:-$(nproc)}
+config=${CONFIG:-Release}
+# eng/native finds ar, nm, objdump and the rest as <target>-<tool> on PATH.
+export PATH="${XSDK_GCC:-$HOME/xsdk-gcc}/bin:$PATH"
+
+# The interpreter has no PowerPC support, AOT isn't ported, and zlib-ng (embedded PDBs, the log
+# profiler's compression) and EventPipe aren't wanted on the console yet.
+cmake -S "$root/src/mono" -B "$out" -G Ninja \
+	-DCMAKE_TOOLCHAIN_FILE="$xsdk/cmake/xsdk.cmake" \
+	-DCMAKE_BUILD_TYPE="$config" \
+	-DCMAKE_C_COMPILER_TARGET=powerpc-xsdk-elf \
+	-DCMAKE_C_FLAGS="-mcall-xsdk -mstrict-align" \
+	-DCMAKE_CXX_FLAGS="-mcall-xsdk -mstrict-align" \
+	-DGC_SUSPEND=coop \
+	-DDISABLE_INTERPRETER=1 \
+	-DDISABLE_AOT=1 \
+	-DDISABLE_EMBEDDED_PDB=1 \
+	-DDISABLE_LOG_PROFILER_GZ=1 \
+	-DDISABLE_EVENTPIPE=1 \
+	-DENABLE_PERFTRACING=0 \
+	-DSTATIC_COMPONENTS=1 \
+	-DDISABLE_EXECUTABLES=1 \
+	-DDISABLE_SHARED_LIBS=1
+# The components a static runtime links: the IL marshaller, which P/Invoke needs, and stubs for the debugger, hot
+# reload and diagnostics (EventPipe), which the console doesn't have yet.
+components=(mono-component-marshal-ilgen-static mono-component-debugger-stub-static
+	mono-component-hot_reload-stub-static mono-component-diagnostics_tracing-stub-static)
+cmake --build "$out" -j"$jobs" --target monosgen-static "${components[@]}"
+echo "mono (xsdk): $(find "$out" -name 'libmonosgen-2.0.a' | head -1) and $(find "$out" -name 'libmono-component-*-static.a' | wc -l) component libraries"
