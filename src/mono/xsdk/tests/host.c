@@ -35,6 +35,16 @@ static void *crypto_lookup(const char *name)
 }
 #endif
 
+#if defined(HOST_SKIA) && !defined(HOST_CRYPTO)
+int mono_xsdk_pinvoke_register_library(const char *module, void *(*resolve)(const char *name));
+#endif
+#ifdef HOST_SKIA
+// SkiaSharp's and HarfBuzzSharp's native halves, linked in (link_check.sh with SKIA=1): the tables pinvoke_table.sh
+// writes from their archives.
+void *skia_lookup(const char *name);
+void *harfbuzz_lookup(const char *name);
+#endif
+
 static int ends_with_dll(const char *name)
 {
 	size_t length = strlen(name);
@@ -171,6 +181,10 @@ int main(void)
 
 #ifdef HOST_CRYPTO
 	mono_xsdk_pinvoke_register_library("libSystem.Security.Cryptography.Native.OpenSsl", crypto_lookup);
+#endif
+#ifdef HOST_SKIA
+	mono_xsdk_pinvoke_register_library("libSkiaSharp", skia_lookup);
+	mono_xsdk_pinvoke_register_library("libHarfBuzzSharp", harfbuzz_lookup);
 #endif
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
