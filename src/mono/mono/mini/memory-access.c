@@ -473,16 +473,40 @@ mini_emit_memory_copy_internal (MonoCompile *cfg, MonoInst *dest, MonoInst *src,
 	}
 }
 
+/*
+ * Whether a load or store the IL marks unaligned is done as a byte copy.
+ *
+ * LLVM can handle unaligned loads and stores, so there's no reason to
+ * manually decompose them into a memcpy if we're using LLVM.
+ *
+ * On the Xbox 360 (xsdk) only floats and doubles need it: the console raises
+ * STATUS_DATATYPE_MISALIGNMENT for lfs/lfd/stfs/stfd at an address not aligned
+ * to the value's size, which its kernel doesn't fix up, while unaligned integer
+ * accesses run (xsdk:docs/HARDWARE.md, "Dusklight runs the title scene" and
+ * "Floats at any address, milestone 23"). Avalonia's composition stream writes
+ * floats with Unsafe.WriteUnaligned at any byte.
+ */
+static gboolean
+split_unaligned_access (MonoCompile *cfg, MonoType *type, int ins_flag)
+{
+	if (!(ins_flag & MONO_INST_UNALIGNED) || COMPILE_LLVM (cfg))
+		return FALSE;
+#if defined(NO_UNALIGNED_ACCESS)
+	return TRUE;
+#elif defined(TARGET_XSDK)
+	type = mini_get_underlying_type (type);
+	return !m_type_is_byref (type) && (type->type == MONO_TYPE_R4 || type->type == MONO_TYPE_R8);
+#else
+	return FALSE;
+#endif
+}
+
 MonoInst*
 mini_emit_memory_load (MonoCompile *cfg, MonoType *type, MonoInst *src, int offset, int ins_flag)
 {
 	MonoInst *ins;
 
-	/* LLVM can handle unaligned loads and stores, so there's no reason to
-	 * manually decompose an unaligned load here into a memcpy if we're
-	 * using LLVM. */
-#ifdef NO_UNALIGNED_ACCESS
-	if ((ins_flag & MONO_INST_UNALIGNED) && !COMPILE_LLVM (cfg)) {
+	if (split_unaligned_access (cfg, type, ins_flag)) {
 		MonoInst *addr, *tmp_var;
 		int align;
 		int size = mono_type_size (type, &align);
@@ -499,9 +523,9 @@ mini_emit_memory_load (MonoCompile *cfg, MonoType *type, MonoInst *src, int offs
 
 		mini_emit_memcpy_const_size (cfg, addr, src, size, 1);
 		EMIT_NEW_TEMPLOAD (cfg, ins, tmp_var->inst_c0);
-	} else 
-#endif
+	} else {
 		EMIT_NEW_LOAD_MEMBASE_TYPE (cfg, ins, type, src->dreg, offset);
+	}
 	
 	ins->flags |= ins_flag;
 
@@ -526,17 +550,14 @@ mini_emit_memory_store (MonoCompile *cfg, MonoType *type, MonoInst *dest, MonoIn
 	if (!(ins_flag & MONO_INST_NONULLCHECK))
 		MONO_EMIT_NULL_CHECK (cfg, dest->dreg, FALSE);
 
-#ifdef NO_UNALIGNED_ACCESS
-	if ((ins_flag & MONO_INST_UNALIGNED) && !COMPILE_LLVM (cfg)) {
+	if (split_unaligned_access (cfg, type, ins_flag)) {
 		MonoInst *addr, *mov, *tmp_var;
 
 		tmp_var = mono_compile_create_var (cfg, type, OP_LOCAL);
 		EMIT_NEW_TEMPSTORE (cfg, mov, tmp_var->inst_c0, value);
 		EMIT_NEW_VARLOADA (cfg, addr, tmp_var, tmp_var->inst_vtype);
 		mini_emit_memory_copy_internal (cfg, dest, addr, mono_class_from_mono_type_internal (type), 1, FALSE, (ins_flag & MONO_INST_STACK_STORE) != 0);
-	} else 
-#endif
-	{
+	} else {
 		MonoInst *ins;
 
 		/* FIXME: should check item at sp [1] is compatible with the type of the store. */
