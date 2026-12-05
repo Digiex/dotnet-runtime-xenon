@@ -27,8 +27,8 @@ public static class AvaloniaScene
 {
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static long last;
-    static readonly CheckBox checkBox = new CheckBox { Content = "Checked", IsChecked = true };
-    static readonly ProgressBar progress = new ProgressBar { Minimum = 0, Maximum = 100, Value = 65, Height = 8 };
+    internal static readonly CheckBox checkBox = new CheckBox { Content = "Checked", IsChecked = true };
+    internal static readonly ProgressBar progress = new ProgressBar { Minimum = 0, Maximum = 100, Value = 65, Height = 8 };
 
     static void Step(string what)
     {
@@ -37,7 +37,7 @@ public static class AvaloniaScene
         last = now;
     }
 
-    static Control Build()
+    internal static Control Build()
     {
         var list = new ListBox { Height = 96, SelectedIndex = 1 };
         foreach (string item in new[] { "Dashboard", "Games", "Media", "Settings" })
@@ -89,7 +89,7 @@ public static class AvaloniaScene
         };
     }
 
-    static void Save(string path, WriteableBitmap frame)
+    internal static void Save(string path, WriteableBitmap frame)
     {
         using ILockedFramebuffer buffer = frame.Lock();
         int width = buffer.Size.Width, height = buffer.Size.Height;
@@ -110,6 +110,8 @@ public static class AvaloniaScene
         Console.WriteLine($"frame {width}x{height} {buffer.Format} -> {path}");
     }
 
+#if !AVALONIA_XENON
+    // AvaloniaXenon.cs, built with AVALONIA_XENON, has its own Main and takes Build and Save from here.
     public static int Main(string[] args)
     {
         string outFolder = args.Length > 0 ? args[0] : ".";
@@ -187,4 +189,5 @@ public static class AvaloniaScene
         Console.WriteLine(failures == 0 ? "PASS" : $"FAIL: {failures}");
         return failures == 0 ? 0 : 1;
     }
+#endif
 }

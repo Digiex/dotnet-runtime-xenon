@@ -8,6 +8,7 @@
 # EXTRA names more files from tests/, C or assembly, compiled and linked with it (a check's native half).
 # SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (build_skia.sh's, over SKIA_OUT), with P/Invoke tables
 # pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA.
+# V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA with its headers.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -39,19 +40,27 @@ if [ -n "${SKIA:-}" ]; then
 	done
 fi
 
+v4x=${V4X_DIR:-$HOME/build/vulkan4xenon}
+v4x_includes=()
+v4x_libraries=()
+if [ -n "${V4X:-}" ]; then
+	v4x_includes=(-I"$v4x/include" -I"$v4x/third_party/vulkan-headers/include")
+	v4x_libraries=("$v4x/build/libvulkan4xenon.a")
+fi
+
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
 	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
 	-c "$root/src/mono/xsdk/tests/${TITLE:-link_check.c}" -o "$out/link_check.o"
 extra_objects=()
 for file in ${EXTRA:-}; do
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
-		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
+		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" "${v4x_includes[@]}" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
 	extra_objects+=("$out/extra_${file%.*}.o")
 done
 set +e
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
 	"$out/link_check.o" "${extra_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
-	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" "${skia_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
 status=$?
 set -e

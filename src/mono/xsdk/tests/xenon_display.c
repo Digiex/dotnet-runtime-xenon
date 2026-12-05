@@ -1,0 +1,835 @@
+// The screen and the controller for a managed UI, through vulkan4xenon (github.com/xenosworks/vulkan4xenon): the app
+// draws each frame on the CPU, as Avalonia's Skia does, and hands its rows here; they go into a staging buffer, the GPU
+// copies that into a sampled texture and draws it over a swapchain image with one quad, and the image is presented.
+// vulkan4xenon refuses copies and blits into swapchain images (its docs/SUPPORT.md, "Display and swapchain"), so the
+// quad is the way in; the calls follow its test_texture and test harness, which the console has run.
+//
+// Without a display, as in Xenia, the swapchain can't be made (vulkan4xenon's docs/SUPPORT.md): the frames still go
+// into the texture, and xenon_display_capture reads the texture back instead of the image presented.
+//
+// The functions, P/Invoked as "__Internal" (registered by mono_test_register, which host.c calls), take and return
+// ints and pointers alone. Linked by link_check.sh with V4X=1, which builds this with vulkan4xenon's headers.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include <vulkan/vulkan.h>
+
+#include "vulkan4xenon.h"
+#include "xenon_display_shaders.h"
+#include "xsdk/kernel.h"
+
+int mono_xsdk_pinvoke_register(const char *module, const char *name, void *address);
+
+enum {
+	// vulkan4xenon's one display mode.
+	SCREEN_WIDTH = 1280,
+	SCREEN_HEIGHT = 720,
+	MAX_IMAGES = 4,
+	SWAPCHAIN_IMAGES = 2,
+	TEXEL_BYTES = 4,
+	QUAD_VERTICES = 6,
+	VERTEX_FLOATS = 6,
+	UV_OFFSET_BYTES = 16,
+	FENCE_TIMEOUT_NS = 1000000000,
+	ACQUIRE_TIMEOUT_NS = 1000000000,
+	// xenon_display_open's answers past the errors.
+	OPENED_WITH_DISPLAY = 0,
+	OPENED_WITHOUT_DISPLAY = 1,
+};
+
+// The two triangles over the whole screen: clip space, then texture coordinates, the texture's top row at the top.
+static const float quad[QUAD_VERTICES][VERTEX_FLOATS] = {
+	{ -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f },
+	{ 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f },
+	{ -1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+	{ 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f },
+	{ 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f },
+	{ -1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f },
+};
+
+static const char *const instance_extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME };
+static const char *const device_extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+
+static struct {
+	bool open;
+	uint32_t width;
+	uint32_t height;
+	VkInstance instance;
+	VkPhysicalDevice physical_device;
+	VkDevice device;
+	VkQueue queue;
+	VkCommandPool pool;
+	VkFence fence;
+	// The frame: rows tightly packed in memory of type 0, write-combined, which the GPU copies into the texture
+	// itself (vulkan4xenon's docs/SUPPORT.md, Commands); then the texture, B8G8R8A8 as Avalonia's frames are.
+	VkBuffer staging;
+	VkDeviceMemory staging_memory;
+	uint8_t *staging_bytes;
+	VkImage texture;
+	VkDeviceMemory texture_memory;
+	VkImageView texture_view;
+	// Read-backs, into the CPU's cached memory (type 1), which only copies use.
+	VkBuffer readback;
+	VkDeviceMemory readback_memory;
+	uint8_t *readback_bytes;
+	VkSampler sampler;
+	VkDescriptorSetLayout set_layout;
+	VkPipelineLayout layout;
+	VkDescriptorPool descriptor_pool;
+	VkDescriptorSet set;
+	VkBuffer vertices;
+	VkDeviceMemory vertex_memory;
+	// The display, when there is one.
+	VkSurfaceKHR surface;
+	VkSwapchainKHR swapchain;
+	uint32_t image_count;
+	VkImage images[MAX_IMAGES];
+	VkImageView views[MAX_IMAGES];
+	VkRenderPass render_pass;
+	VkFramebuffer framebuffers[MAX_IMAGES];
+	VkPipeline pipeline;
+	// Recorded once: the upload alone, and the upload and the quad over each swapchain image.
+	VkCommandBuffer upload;
+	VkCommandBuffer frames[MAX_IMAGES];
+	// The swapchain image last presented, for xenon_display_capture; MAX_IMAGES for none.
+	uint32_t presented;
+	// The last frame's times, in microseconds: the rows copied in, the acquire, the GPU's work submitted and waited
+	// for, and the present.
+	uint32_t times_us[4];
+} display = { .presented = MAX_IMAGES };
+
+static bool ok(const char *call, VkResult result)
+{
+	if (result != VK_SUCCESS)
+		printf("xenon_display: %s returned %d\n", call, (int)result);
+	return result == VK_SUCCESS;
+}
+
+static uint64_t now_us(void)
+{
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return (uint64_t)time.tv_sec * 1000000u + (uint64_t)time.tv_nsec / 1000u;
+}
+
+static VkResult create_device(void)
+{
+	const VkApplicationInfo app = {
+		.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+		.pApplicationName = ".NET on the Xbox 360",
+		.apiVersion = VK_API_VERSION_1_0,
+	};
+	const VkInstanceCreateInfo instance_info = {
+		.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+		.pApplicationInfo = &app,
+		.enabledExtensionCount = sizeof instance_extensions / sizeof instance_extensions[0],
+		.ppEnabledExtensionNames = instance_extensions,
+	};
+	VkResult result = vkCreateInstance(&instance_info, NULL, &display.instance);
+	if (!ok("vkCreateInstance", result))
+		return result;
+	uint32_t count = 1;
+	result = vkEnumeratePhysicalDevices(display.instance, &count, &display.physical_device);
+	if (!ok("vkEnumeratePhysicalDevices", result))
+		return result;
+	const float priority = 1.0f;
+	const VkDeviceQueueCreateInfo queue_info = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = 0,
+		.queueCount = 1,
+		.pQueuePriorities = &priority,
+	};
+	const VkDeviceCreateInfo device_info = {
+		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+		.queueCreateInfoCount = 1,
+		.pQueueCreateInfos = &queue_info,
+		.enabledExtensionCount = sizeof device_extensions / sizeof device_extensions[0],
+		.ppEnabledExtensionNames = device_extensions,
+	};
+	result = vkCreateDevice(display.physical_device, &device_info, NULL, &display.device);
+	if (!ok("vkCreateDevice", result))
+		return result;
+	vkGetDeviceQueue(display.device, 0, 0, &display.queue);
+	const VkCommandPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+	result = vkCreateCommandPool(display.device, &pool_info, NULL, &display.pool);
+	if (!ok("vkCreateCommandPool", result))
+		return result;
+	const VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	return vkCreateFence(display.device, &fence_info, NULL, &display.fence);
+}
+
+// A buffer bound to memory of the type given, mapped for good.
+static VkResult create_buffer(VkBufferUsageFlags usage, uint32_t size_bytes, uint32_t memory_type, VkBuffer *buffer,
+	VkDeviceMemory *memory, uint8_t **mapped)
+{
+	const VkBufferCreateInfo buffer_info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = size_bytes,
+		.usage = usage,
+	};
+	VkResult result = vkCreateBuffer(display.device, &buffer_info, NULL, buffer);
+	if (result != VK_SUCCESS)
+		return result;
+	VkMemoryRequirements requirements;
+	vkGetBufferMemoryRequirements(display.device, *buffer, &requirements);
+	if (!(requirements.memoryTypeBits & 1u << memory_type))
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	const VkMemoryAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = requirements.size,
+		.memoryTypeIndex = memory_type,
+	};
+	result = vkAllocateMemory(display.device, &allocate_info, NULL, memory);
+	if (result == VK_SUCCESS)
+		result = vkBindBufferMemory(display.device, *buffer, *memory, 0);
+	if (result == VK_SUCCESS)
+		result = vkMapMemory(display.device, *memory, 0, VK_WHOLE_SIZE, 0, (void **)mapped);
+	return result;
+}
+
+static VkResult create_texture(void)
+{
+	const VkImageCreateInfo info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_B8G8R8A8_UNORM,
+		.extent = { display.width, display.height, 1 },
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+	VkResult result = vkCreateImage(display.device, &info, NULL, &display.texture);
+	if (result != VK_SUCCESS)
+		return result;
+	VkMemoryRequirements requirements;
+	vkGetImageMemoryRequirements(display.device, display.texture, &requirements);
+	const VkMemoryAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+		.allocationSize = requirements.size,
+	};
+	result = vkAllocateMemory(display.device, &allocate_info, NULL, &display.texture_memory);
+	if (result == VK_SUCCESS)
+		result = vkBindImageMemory(display.device, display.texture, display.texture_memory, 0);
+	const VkImageViewCreateInfo view_info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = display.texture,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = VK_FORMAT_B8G8R8A8_UNORM,
+		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+	};
+	if (result == VK_SUCCESS)
+		result = vkCreateImageView(display.device, &view_info, NULL, &display.texture_view);
+	return result;
+}
+
+// The sampler, nearest unless the texture is scaled to the screen, and the one descriptor set that binds the texture.
+static VkResult create_descriptors(void)
+{
+	const VkFilter filter =
+		display.width == SCREEN_WIDTH && display.height == SCREEN_HEIGHT ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+	const VkSamplerCreateInfo sampler_info = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = filter,
+		.minFilter = filter,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+	};
+	VkResult result = vkCreateSampler(display.device, &sampler_info, NULL, &display.sampler);
+	const VkDescriptorSetLayoutBinding binding = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+	};
+	const VkDescriptorSetLayoutCreateInfo set_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 1,
+		.pBindings = &binding,
+	};
+	if (result == VK_SUCCESS)
+		result = vkCreateDescriptorSetLayout(display.device, &set_info, NULL, &display.set_layout);
+	const VkPipelineLayoutCreateInfo layout_info = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = 1,
+		.pSetLayouts = &display.set_layout,
+	};
+	if (result == VK_SUCCESS)
+		result = vkCreatePipelineLayout(display.device, &layout_info, NULL, &display.layout);
+	const VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+	const VkDescriptorPoolCreateInfo pool_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets = 1,
+		.poolSizeCount = 1,
+		.pPoolSizes = &size,
+	};
+	if (result == VK_SUCCESS)
+		result = vkCreateDescriptorPool(display.device, &pool_info, NULL, &display.descriptor_pool);
+	const VkDescriptorSetAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = display.descriptor_pool,
+		.descriptorSetCount = 1,
+		.pSetLayouts = &display.set_layout,
+	};
+	if (result == VK_SUCCESS)
+		result = vkAllocateDescriptorSets(display.device, &allocate_info, &display.set);
+	if (result != VK_SUCCESS)
+		return result;
+	const VkDescriptorImageInfo image = { display.sampler, display.texture_view,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	const VkWriteDescriptorSet write = {
+		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		.dstSet = display.set,
+		.dstBinding = 0,
+		.descriptorCount = 1,
+		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		.pImageInfo = &image,
+	};
+	vkUpdateDescriptorSets(display.device, 1, &write, 0, NULL);
+	return VK_SUCCESS;
+}
+
+// The display's one mode on plane 0, as an app finds it through VK_KHR_display, and a swapchain on it.
+static VkResult create_swapchain(void)
+{
+	uint32_t count = 1;
+	VkDisplayPropertiesKHR properties;
+	VkResult result = vkGetPhysicalDeviceDisplayPropertiesKHR(display.physical_device, &count, &properties);
+	if (!ok("vkGetPhysicalDeviceDisplayPropertiesKHR", result))
+		return result;
+	count = 1;
+	VkDisplayModePropertiesKHR mode;
+	result = vkGetDisplayModePropertiesKHR(display.physical_device, properties.display, &count, &mode);
+	if (!ok("vkGetDisplayModePropertiesKHR", result))
+		return result;
+	printf("xenon_display: %s, %ux%u at %u mHz\n", properties.displayName,
+		(unsigned)mode.parameters.visibleRegion.width, (unsigned)mode.parameters.visibleRegion.height,
+		(unsigned)mode.parameters.refreshRate);
+	const VkDisplaySurfaceCreateInfoKHR surface_info = {
+		.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR,
+		.displayMode = mode.displayMode,
+		.planeIndex = 0,
+		.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+		.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
+		.imageExtent = mode.parameters.visibleRegion,
+	};
+	result = vkCreateDisplayPlaneSurfaceKHR(display.instance, &surface_info, NULL, &display.surface);
+	if (!ok("vkCreateDisplayPlaneSurfaceKHR", result))
+		return result;
+	const VkSwapchainCreateInfoKHR swapchain_info = {
+		.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+		.surface = display.surface,
+		.minImageCount = SWAPCHAIN_IMAGES,
+		.imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+		.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+		.imageExtent = { SCREEN_WIDTH, SCREEN_HEIGHT },
+		.imageArrayLayers = 1,
+		.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+		.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+		.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+		.presentMode = VK_PRESENT_MODE_FIFO_KHR,
+		.clipped = VK_TRUE,
+	};
+	result = vkCreateSwapchainKHR(display.device, &swapchain_info, NULL, &display.swapchain);
+	if (!ok("vkCreateSwapchainKHR", result)) {
+		display.swapchain = VK_NULL_HANDLE;
+		return result;
+	}
+	display.image_count = MAX_IMAGES;
+	result = vkGetSwapchainImagesKHR(display.device, display.swapchain, &display.image_count, display.images);
+	for (uint32_t i = 0; i < display.image_count && result == VK_SUCCESS; i++) {
+		const VkImageViewCreateInfo view_info = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+			.image = display.images[i],
+			.viewType = VK_IMAGE_VIEW_TYPE_2D,
+			.format = VK_FORMAT_B8G8R8A8_UNORM,
+			.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+		};
+		result = vkCreateImageView(display.device, &view_info, NULL, &display.views[i]);
+	}
+	return result;
+}
+
+// One subpass over a swapchain image, which the quad covers, so its old texels aren't loaded; and the pipeline.
+static VkResult create_pipeline(void)
+{
+	const VkAttachmentDescription attachment = {
+		.format = VK_FORMAT_B8G8R8A8_UNORM,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+		.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+	};
+	const VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	const VkSubpassDescription subpass = {
+		.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+		.colorAttachmentCount = 1,
+		.pColorAttachments = &reference,
+	};
+	const VkRenderPassCreateInfo pass_info = {
+		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+		.attachmentCount = 1,
+		.pAttachments = &attachment,
+		.subpassCount = 1,
+		.pSubpasses = &subpass,
+	};
+	VkResult result = vkCreateRenderPass(display.device, &pass_info, NULL, &display.render_pass);
+	for (uint32_t i = 0; i < display.image_count && result == VK_SUCCESS; i++) {
+		const VkFramebufferCreateInfo framebuffer_info = {
+			.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+			.renderPass = display.render_pass,
+			.attachmentCount = 1,
+			.pAttachments = &display.views[i],
+			.width = SCREEN_WIDTH,
+			.height = SCREEN_HEIGHT,
+			.layers = 1,
+		};
+		result = vkCreateFramebuffer(display.device, &framebuffer_info, NULL, &display.framebuffers[i]);
+	}
+	if (result != VK_SUCCESS)
+		return result;
+	VkShaderModule modules[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+	const VkShaderModuleCreateInfo vertex_info = {
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = TEXTURE_VERT_SPIRV_BYTES,
+		.pCode = texture_vert_spirv,
+	};
+	const VkShaderModuleCreateInfo fragment_info = {
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = TEXTURE_FRAG_SPIRV_BYTES,
+		.pCode = texture_frag_spirv,
+	};
+	result = vkCreateShaderModule(display.device, &vertex_info, NULL, &modules[0]);
+	if (ok("vertex shader module", result))
+		result = vkCreateShaderModule(display.device, &fragment_info, NULL, &modules[1]);
+	if (!ok("fragment shader module", result))
+		goto done;
+	const VkVertexInputBindingDescription binding = { 0, VERTEX_FLOATS * 4, VK_VERTEX_INPUT_RATE_VERTEX };
+	const VkVertexInputAttributeDescription attributes[] = {
+		{ .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0 },
+		{ .location = 1, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = UV_OFFSET_BYTES },
+	};
+	const VkPipelineVertexInputStateCreateInfo input = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+		.vertexBindingDescriptionCount = 1,
+		.pVertexBindingDescriptions = &binding,
+		.vertexAttributeDescriptionCount = 2,
+		.pVertexAttributeDescriptions = attributes,
+	};
+	const VkPipelineInputAssemblyStateCreateInfo assembly = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+		.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+	};
+	const VkViewport viewport = { 0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT, 0.0f, 1.0f };
+	const VkRect2D scissor = { { 0, 0 }, { SCREEN_WIDTH, SCREEN_HEIGHT } };
+	const VkPipelineViewportStateCreateInfo viewport_state = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+		.viewportCount = 1,
+		.pViewports = &viewport,
+		.scissorCount = 1,
+		.pScissors = &scissor,
+	};
+	const VkPipelineRasterizationStateCreateInfo raster = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+		.polygonMode = VK_POLYGON_MODE_FILL,
+		.cullMode = VK_CULL_MODE_NONE,
+		.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+		.lineWidth = 1.0f,
+	};
+	const VkPipelineMultisampleStateCreateInfo multisample = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+		.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+	};
+	const VkPipelineColorBlendAttachmentState opaque = {
+		.colorWriteMask =
+			VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+	};
+	const VkPipelineColorBlendStateCreateInfo blend = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+		.attachmentCount = 1,
+		.pAttachments = &opaque,
+	};
+	const VkPipelineShaderStageCreateInfo stages[] = {
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_VERTEX_BIT,
+			.module = modules[0],
+			.pName = "main" },
+		{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+			.module = modules[1],
+			.pName = "main" },
+	};
+	const VkGraphicsPipelineCreateInfo info = {
+		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+		.stageCount = 2,
+		.pStages = stages,
+		.pVertexInputState = &input,
+		.pInputAssemblyState = &assembly,
+		.pViewportState = &viewport_state,
+		.pRasterizationState = &raster,
+		.pMultisampleState = &multisample,
+		.pColorBlendState = &blend,
+		.layout = display.layout,
+		.renderPass = display.render_pass,
+	};
+	result = vkCreateGraphicsPipelines(display.device, VK_NULL_HANDLE, 1, &info, NULL, &display.pipeline);
+done:
+	vkDestroyShaderModule(display.device, modules[0], NULL);
+	vkDestroyShaderModule(display.device, modules[1], NULL);
+	return result;
+}
+
+static void transition(VkCommandBuffer commands, VkImage image, VkImageLayout from, VkImageLayout to)
+{
+	const VkImageMemoryBarrier barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask =
+			to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT,
+		.oldLayout = from,
+		.newLayout = to,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = image,
+		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+	};
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+		NULL, 1, &barrier);
+}
+
+static VkResult begin(VkCommandBuffer *commands)
+{
+	const VkCommandBufferAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = display.pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+	VkResult result = vkAllocateCommandBuffers(display.device, &allocate_info, commands);
+	const VkCommandBufferBeginInfo begin_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	if (result == VK_SUCCESS)
+		result = vkBeginCommandBuffer(*commands, &begin_info);
+	return result;
+}
+
+// The staging buffer's rows into the texture, which is left to be sampled; the first time, from no layout.
+static void record_upload(VkCommandBuffer commands, VkImageLayout from)
+{
+	const VkBufferImageCopy region = {
+		.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+		.imageExtent = { display.width, display.height, 1 },
+	};
+	transition(commands, display.texture, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	vkCmdCopyBufferToImage(commands, display.staging, display.texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	transition(commands, display.texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+static VkResult record_frames(void)
+{
+	VkResult result = begin(&display.upload);
+	if (result != VK_SUCCESS)
+		return result;
+	record_upload(display.upload, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	result = vkEndCommandBuffer(display.upload);
+	for (uint32_t i = 0; i < display.image_count && result == VK_SUCCESS; i++) {
+		VkCommandBuffer commands = VK_NULL_HANDLE;
+		result = begin(&commands);
+		if (result != VK_SUCCESS)
+			break;
+		display.frames[i] = commands;
+		record_upload(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		const VkRenderPassBeginInfo pass = {
+			.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+			.renderPass = display.render_pass,
+			.framebuffer = display.framebuffers[i],
+			.renderArea = { { 0, 0 }, { SCREEN_WIDTH, SCREEN_HEIGHT } },
+		};
+		const VkDeviceSize offset = 0;
+		vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
+		vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, display.pipeline);
+		vkCmdBindVertexBuffers(commands, 0, 1, &display.vertices, &offset);
+		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, display.layout, 0, 1, &display.set, 0, NULL);
+		vkCmdDraw(commands, QUAD_VERTICES, 1, 0, 0);
+		vkCmdEndRenderPass(commands);
+		result = vkEndCommandBuffer(commands);
+	}
+	return result;
+}
+
+static VkResult submit_and_wait(VkCommandBuffer commands)
+{
+	const VkSubmitInfo submit = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &commands,
+	};
+	VkResult result = vkQueueSubmit(display.queue, 1, &submit, display.fence);
+	if (result == VK_SUCCESS)
+		result = vkWaitForFences(display.device, 1, &display.fence, VK_TRUE, FENCE_TIMEOUT_NS);
+	(void)vkResetFences(display.device, 1, &display.fence);
+	return result;
+}
+
+// One submission of commands recorded by record, then freed.
+static VkResult run_once(void (*record)(VkCommandBuffer commands, void *context), void *context)
+{
+	VkCommandBuffer commands = VK_NULL_HANDLE;
+	VkResult result = begin(&commands);
+	if (result != VK_SUCCESS)
+		return result;
+	record(commands, context);
+	result = vkEndCommandBuffer(commands);
+	if (result == VK_SUCCESS)
+		result = submit_and_wait(commands);
+	vkFreeCommandBuffers(display.device, display.pool, 1, &commands);
+	return result;
+}
+
+static void record_first_upload(VkCommandBuffer commands, void *context)
+{
+	(void)context;
+	record_upload(commands, VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+// The texture, or swapchain image *context when it isn't NULL, read back into the read-back buffer.
+static void record_readback(VkCommandBuffer commands, void *context)
+{
+	const VkImage *const swapchain_image = context;
+	const VkBufferImageCopy region = {
+		.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+		.imageExtent = { swapchain_image ? SCREEN_WIDTH : display.width, swapchain_image ? SCREEN_HEIGHT : display.height,
+			1 },
+	};
+	const VkImage image = swapchain_image ? *swapchain_image : display.texture;
+	const VkImageLayout layout =
+		swapchain_image ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkImageMemoryBarrier barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+		.oldLayout = layout,
+		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = image,
+		.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+	};
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+		NULL, 1, &barrier);
+	vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, display.readback, 1, &region);
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.newLayout = layout;
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+		NULL, 1, &barrier);
+}
+
+static void copy_rows(const uint8_t *pixels, int row_bytes)
+{
+	const uint32_t packed = display.width * TEXEL_BYTES;
+	if ((uint32_t)row_bytes == packed) {
+		memcpy(display.staging_bytes, pixels, (size_t)packed * display.height);
+		return;
+	}
+	for (uint32_t y = 0; y < display.height; y++)
+		memcpy(display.staging_bytes + y * packed, pixels + (size_t)y * (uint32_t)row_bytes, packed);
+}
+
+void xenon_display_close(void);
+
+// Opens the GPU for frames of width by height texels, B8G8R8A8 rows, scaled to the screen if they aren't its size,
+// and the display if there is one: OPENED_WITH_DISPLAY, OPENED_WITHOUT_DISPLAY (as in Xenia), or a VkResult below 0.
+int xenon_display_open(int width, int height)
+{
+	if (display.open)
+		return display.swapchain ? OPENED_WITH_DISPLAY : OPENED_WITHOUT_DISPLAY;
+	if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	display.width = (uint32_t)width;
+	display.height = (uint32_t)height;
+	const uint32_t frame_bytes = display.width * display.height * TEXEL_BYTES;
+	// Each step runs if the one before succeeded, which ok names when it didn't.
+	VkResult result = create_device();
+	if (ok("device", result))
+		result = create_buffer(
+			VK_BUFFER_USAGE_TRANSFER_SRC_BIT, frame_bytes, 0, &display.staging, &display.staging_memory,
+			&display.staging_bytes);
+	// The read-back holds a screen or a frame, whichever is bigger.
+	const uint32_t screen_bytes = SCREEN_WIDTH * SCREEN_HEIGHT * TEXEL_BYTES;
+	if (ok("staging buffer", result))
+		result = create_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, frame_bytes > screen_bytes ? frame_bytes : screen_bytes,
+			1, &display.readback, &display.readback_memory, &display.readback_bytes);
+	uint8_t *vertex_bytes = NULL;
+	if (ok("read-back buffer", result))
+		result = create_buffer(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, sizeof quad, 0, &display.vertices,
+			&display.vertex_memory, &vertex_bytes);
+	if (ok("vertex buffer", result))
+		memcpy(vertex_bytes, quad, sizeof quad);
+	if (result == VK_SUCCESS)
+		result = create_texture();
+	if (ok("texture", result))
+		result = create_descriptors();
+	if (ok("descriptors", result)) {
+		memset(display.staging_bytes, 0, frame_bytes);
+		result = run_once(record_first_upload, NULL);
+	}
+	if (!ok("first upload", result)) {
+		xenon_display_close();
+		return result;
+	}
+	display.open = true;
+	// The display, when there is one; without it, frames still go into the texture.
+	if (create_swapchain() != VK_SUCCESS) {
+		printf("xenon_display: no display; frames go into the texture alone\n");
+		display.image_count = 0;
+	} else if (!ok("pipeline", create_pipeline())) {
+		xenon_display_close();
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	if (!ok("recording", record_frames())) {
+		xenon_display_close();
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	return display.swapchain ? OPENED_WITH_DISPLAY : OPENED_WITHOUT_DISPLAY;
+}
+
+// Shows a frame: its rows, row_bytes apart, go into the texture, and the quad over the next swapchain image, which
+// is presented; 0, or a VkResult below 0.
+int xenon_display_present(const void *pixels, int row_bytes)
+{
+	if (!display.open || !pixels || row_bytes < (int)(display.width * TEXEL_BYTES))
+		return VK_ERROR_INITIALIZATION_FAILED;
+	uint64_t start = now_us();
+	copy_rows(pixels, row_bytes);
+	uint64_t copied = now_us();
+	uint32_t index = 0;
+	VkResult result = VK_SUCCESS;
+	if (display.swapchain)
+		result = vkAcquireNextImageKHR(
+			display.device, display.swapchain, ACQUIRE_TIMEOUT_NS, VK_NULL_HANDLE, VK_NULL_HANDLE, &index);
+	if (!ok("vkAcquireNextImageKHR", result))
+		return result;
+	uint64_t acquired = now_us();
+	result = submit_and_wait(display.swapchain ? display.frames[index] : display.upload);
+	if (!ok("frame submit", result))
+		return result;
+	uint64_t drawn = now_us();
+	if (display.swapchain) {
+		const VkPresentInfoKHR present = {
+			.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+			.swapchainCount = 1,
+			.pSwapchains = &display.swapchain,
+			.pImageIndices = &index,
+		};
+		result = vkQueuePresentKHR(display.queue, &present);
+		if (!ok("vkQueuePresentKHR", result))
+			return result;
+		display.presented = index;
+	}
+	uint64_t presented = now_us();
+	display.times_us[0] = (uint32_t)(copied - start);
+	display.times_us[1] = (uint32_t)(acquired - copied);
+	display.times_us[2] = (uint32_t)(drawn - acquired);
+	display.times_us[3] = (uint32_t)(presented - drawn);
+	return VK_SUCCESS;
+}
+
+// Reads back what the screen shows, the swapchain image last presented, 1280x720; or, without a display, the
+// texture, the last frame as the GPU holds it. Into pixels, B8G8R8A8 rows tightly packed; how many texels a row, or
+// a VkResult below 0.
+int xenon_display_capture(void *pixels)
+{
+	if (!display.open || !pixels)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	const bool screen = display.swapchain && display.presented < display.image_count;
+	VkResult result = run_once(record_readback, screen ? &display.images[display.presented] : NULL);
+	if (!ok("read-back", result))
+		return result;
+	const uint32_t width = screen ? SCREEN_WIDTH : display.width;
+	const uint32_t height = screen ? SCREEN_HEIGHT : display.height;
+	memcpy(pixels, display.readback_bytes, (size_t)width * height * TEXEL_BYTES);
+	return (int)width;
+}
+
+// The last frame's times in microseconds: the rows copied in, the acquire, the GPU's work, the present.
+void xenon_display_times(uint32_t *times_us)
+{
+	if (times_us)
+		memcpy(times_us, display.times_us, sizeof display.times_us);
+}
+
+void xenon_display_close(void)
+{
+	if (!display.device)
+		return;
+	(void)vkDeviceWaitIdle(display.device);
+	const VkDevice device = display.device;
+	vkDestroyPipeline(device, display.pipeline, NULL);
+	for (uint32_t i = 0; i < display.image_count; i++) {
+		vkDestroyFramebuffer(device, display.framebuffers[i], NULL);
+		vkDestroyImageView(device, display.views[i], NULL);
+	}
+	vkDestroyRenderPass(device, display.render_pass, NULL);
+	if (display.swapchain)
+		vkDestroySwapchainKHR(device, display.swapchain, NULL);
+	vkDestroyDescriptorPool(device, display.descriptor_pool, NULL);
+	vkDestroyPipelineLayout(device, display.layout, NULL);
+	vkDestroyDescriptorSetLayout(device, display.set_layout, NULL);
+	vkDestroySampler(device, display.sampler, NULL);
+	vkDestroyImageView(device, display.texture_view, NULL);
+	vkDestroyImage(device, display.texture, NULL);
+	vkFreeMemory(device, display.texture_memory, NULL);
+	vkDestroyBuffer(device, display.vertices, NULL);
+	vkFreeMemory(device, display.vertex_memory, NULL);
+	vkDestroyBuffer(device, display.readback, NULL);
+	vkFreeMemory(device, display.readback_memory, NULL);
+	vkDestroyBuffer(device, display.staging, NULL);
+	vkFreeMemory(device, display.staging_memory, NULL);
+	vkDestroyFence(device, display.fence, NULL);
+	vkDestroyCommandPool(device, display.pool, NULL);
+	vkDestroyDevice(device, NULL);
+	if (display.surface)
+		vkDestroySurfaceKHR(display.instance, display.surface, NULL);
+	vkDestroyInstance(display.instance, NULL);
+	display = (typeof(display)){ .presented = MAX_IMAGES };
+}
+
+// Controller 0's buttons (xsdk/kernel.h's INPUT_GAMEPAD_*), or -1 when it isn't connected.
+int xenon_pad_buttons(void)
+{
+	INPUT_STATE state;
+	if (XamInputGetState(0, 0, &state) != ERROR_SUCCESS)
+		return -1;
+	return state.gamepad.buttons;
+}
+
+int mono_test_register(void)
+{
+	static const struct {
+		const char *name;
+		void *address;
+	} functions[] = {
+		{ "xenon_display_open", (void *)xenon_display_open },
+		{ "xenon_display_present", (void *)xenon_display_present },
+		{ "xenon_display_capture", (void *)xenon_display_capture },
+		{ "xenon_display_times", (void *)xenon_display_times },
+		{ "xenon_display_close", (void *)xenon_display_close },
+		{ "xenon_pad_buttons", (void *)xenon_pad_buttons },
+	};
+	for (size_t i = 0; i < sizeof functions / sizeof functions[0]; i++) {
+		if (mono_xsdk_pinvoke_register("__Internal", functions[i].name, functions[i].address) != 0)
+			return -1;
+	}
+	return 0;
+}
