@@ -138,9 +138,13 @@ typedef struct MonoCompileArch {
 
 /* Parameters used by the register allocator */
 #define MONO_ARCH_CALLEE_REGS ((0xff << ppc_r3) | (1 << ppc_r12) | (1 << ppc_r11))
+#ifdef MONO_ARCH_XSDK
+#define MONO_ARCH_CALLEE_SAVED_REGS (0x3ffff << ppc_r14) /* ppc_r14 - ppc_r31 */
+#else
 #define MONO_ARCH_CALLEE_SAVED_REGS (0xfffff << ppc_r13) /* ppc_13 - ppc_31 */
+#endif
 
-#if defined(__APPLE__) || defined(TARGET_POWERPC64)
+#if defined(__APPLE__) || defined(TARGET_POWERPC64) || defined(MONO_ARCH_XSDK)
 #define MONO_ARCH_CALLEE_FREGS (0x1fff << ppc_f1)
 #else
 #define MONO_ARCH_CALLEE_FREGS (0xff << ppc_f1)

@@ -22,8 +22,8 @@ cmake -S "$root/src/mono" -B "$out" -G Ninja \
 	-DCMAKE_TOOLCHAIN_FILE="$xsdk/cmake/xsdk.cmake" \
 	-DCMAKE_BUILD_TYPE="$config" \
 	-DCMAKE_C_COMPILER_TARGET=powerpc-xsdk-elf \
-	-DCMAKE_C_FLAGS="-mcall-xsdk -mstrict-align" \
-	-DCMAKE_CXX_FLAGS="-mcall-xsdk -mstrict-align" \
+	-DCMAKE_C_FLAGS="-mcpu=cell -fno-pic -mcall-xsdk -mstrict-align" \
+	-DCMAKE_CXX_FLAGS="-mcpu=cell -fno-pic -mcall-xsdk -mstrict-align" \
 	-DGC_SUSPEND=coop \
 	-DDISABLE_INTERPRETER=1 \
 	-DDISABLE_AOT=1 \

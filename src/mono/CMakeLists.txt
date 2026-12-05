@@ -103,7 +103,11 @@ add_definitions(-DHAVE_CONFIG_H)
 
 if(GCC)
   add_definitions(-g)  # TODO: should this really be on by default?
-  add_definitions(-fPIC)
+  # xsdk's titles are static at fixed addresses (its cmake/xsdk.cmake sets XSDK); PIC code there puts data words in
+  # .text, which Xenia's scan reports as invalid instructions.
+  if(NOT XSDK)
+    add_definitions(-fPIC)
+  endif()
   add_definitions(-fvisibility=hidden)
   set(USE_GCC_ATOMIC_OPS 1)
 endif()
