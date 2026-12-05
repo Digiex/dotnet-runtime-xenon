@@ -89,11 +89,18 @@ public static class XsdkPlatform
         readonly Thread thread;
         readonly SemaphoreSlim go = new(0), done = new(0);
         readonly Stopwatch part = new();
+        readonly int hardwareThread;
         Action<long> after;
         Exception failure;
 
-        public RenderThread()
+        [DllImport("__Internal")] static extern int xenon_thread_move(int hardwareThread);
+
+        // hardwareThread: the hardware thread (0-5) to render on, or -1 to stay on the creator's. The kernel never
+        // moves a thread, and a new one starts on its creator's: without a move the render thread takes turns with
+        // the UI thread on one hardware thread and the two don't overlap at all.
+        public RenderThread(int hardwareThread = -1)
         {
+            this.hardwareThread = hardwareThread;
             thread = new Thread(Loop) { IsBackground = true, Name = "Avalonia render" };
             thread.Start();
         }
@@ -118,6 +125,8 @@ public static class XsdkPlatform
 
         void Loop()
         {
+            if (hardwareThread >= 0 && xenon_thread_move(hardwareThread) is int status && status != 0)
+                Console.WriteLine($"render thread: xenon_thread_move({hardwareThread}) failed: 0x{status:X8}");
             for (;;)
             {
                 go.Wait();

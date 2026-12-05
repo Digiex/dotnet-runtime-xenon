@@ -10,7 +10,10 @@
 
 #include <mono/jit/jit.h>
 #include <mono/jit/mono-private-unstable.h>
+#include <mono/metadata/appdomain.h>
 #include <mono/metadata/assembly.h>
+#include <mono/metadata/debug-helpers.h>
+#include <mono/metadata/profiler.h>
 #include <xsdk/jit.h>
 
 // How much of the .jit pool the JIT has taken (mono/utils/mono-xsdk.h), printed at the end of a run.
@@ -124,6 +127,70 @@ static int app_arguments(char **argv, int *regression)
 	return argc;
 }
 
+// A map of JIT-compiled code, for a sampling profiler on the PC (CONSOLE.md, "Profiling on the devkit"): with
+// "env:XSDK_JIT_MAP=<path>" in app.txt, each method the JIT compiles, and each trampoline or other code buffer, is a
+// line "<start> <size> <name>" (hex start and size, as Linux perf's /tmp/perf-PID.map), written as it is compiled.
+static FILE *jit_map;
+
+// The runtime raises jit_done again each time a call reaches an icall or P/Invoke through its trampoline (the
+// method's code is its wrapper's): one line per start address is enough. An open-addressed set of starts, guarded by
+// a spin lock (several threads compile).
+enum { JIT_MAP_SLOTS = 1 << 16 };
+static unsigned long jit_map_seen[JIT_MAP_SLOTS];
+static volatile int jit_map_lock;
+
+static int jit_map_first(unsigned long start)
+{
+	unsigned i = (unsigned)(start >> 2) * 2654435761u >> 16;
+	int first = 1;
+	while (__sync_lock_test_and_set(&jit_map_lock, 1))
+		;
+	for (unsigned n = 0; n < JIT_MAP_SLOTS; n++, i = (i + 1) & (JIT_MAP_SLOTS - 1)) {
+		if (jit_map_seen[i] == start) {
+			first = 0;
+			break;
+		}
+		if (!jit_map_seen[i]) {
+			jit_map_seen[i] = start;
+			break;
+		}
+	}
+	__sync_lock_release(&jit_map_lock);
+	return first;
+}
+
+static void jit_map_method(MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
+{
+	(void)prof;
+	if (!jit_map_first((unsigned long)mono_jit_info_get_code_start(jinfo)))
+		return;
+	char *name = mono_method_full_name(method, 1);
+	fprintf(jit_map, "%lx %x %s\n", (unsigned long)mono_jit_info_get_code_start(jinfo),
+		(unsigned)mono_jit_info_get_code_size(jinfo), name ? name : "?");
+	free(name);
+}
+
+static void jit_map_buffer(MonoProfiler *prof, const mono_byte *buffer, uint64_t size, MonoProfilerCodeBufferType type,
+	const void *data)
+{
+	(void)prof;
+	// For specific trampolines data is the method's name; for the rest, the kind is all there is.
+	fprintf(jit_map, "%lx %x [%s %d]\n", (unsigned long)buffer, (unsigned)size,
+		type == MONO_PROFILER_CODE_BUFFER_SPECIFIC_TRAMPOLINE && data ? (const char *)data : "code", (int)type);
+}
+
+static void jit_map_start(void)
+{
+	const char *path = getenv("XSDK_JIT_MAP");
+	if (!path || !(jit_map = fopen(path, "w"))) {
+		return;
+	}
+	MonoProfilerHandle handle = mono_profiler_create(NULL);
+	mono_profiler_set_jit_done_callback(handle, jit_map_method);
+	mono_profiler_set_jit_code_buffer_callback(handle, jit_map_buffer);
+	printf("host: JIT map in %s\n", path);
+}
+
 // MONO_API, declared in mini-runtime.h, which only the runtime itself includes.
 int mono_main(int argc, char *argv[]);
 
@@ -211,6 +278,7 @@ int main(void)
 		fflush(stdout);
 		return status;
 	}
+	jit_map_start();
 	domain = mono_jit_init_version("app", "v4.0.30319");
 	if (!domain) {
 		printf("host: the JIT didn't start\n");
@@ -232,6 +300,8 @@ int main(void)
 			status = 1;
 	}
 	printf("host: %s returned %d\n", argv[0], status);
+	if (jit_map)
+		fclose(jit_map);
 	void *pool;
 	size_t pool_bytes;
 	xsdk_jit_pool(&pool, &pool_bytes);

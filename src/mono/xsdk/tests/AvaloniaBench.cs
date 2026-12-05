@@ -31,6 +31,9 @@ using Avalonia.Threading;
 public static class AvaloniaBench
 {
     const int Width = 1280, Height = 720, TexelBytes = 4;
+    // The render thread's hardware thread (env:BENCH_RENDER_HW=n in app.txt; -1 keeps it on the UI thread's, 0).
+    static readonly int RenderHardwareThread =
+        int.TryParse(Environment.GetEnvironmentVariable("BENCH_RENDER_HW"), out int hw) ? hw : 1;
     const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
     // xsdk/kernel.h's INPUT_GAMEPAD_* buttons.
     const int Back = 0x0020, A = 0x1000;
@@ -496,6 +499,8 @@ public static class AvaloniaBench
     {
         string outFolder = args.Length > 0 ? args[0] : ".";
         double seconds = args.Length > 1 ? double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture) : 8;
+        // A third argument picks scenes by name ("slide,scroll"), for a longer look at a few (a profile, say).
+        string[] only = args.Length > 2 ? args[2].Split(',') : null;
         Directory.CreateDirectory(outFolder);
         AppBuilder.Configure<SceneApp>()
             .UseSkia()
@@ -535,7 +540,7 @@ public static class AvaloniaBench
         var times = new uint[4];
         // Frames render and present on their own thread (XsdkPlatform.RenderThread), one at a time, while this thread
         // runs the next frame's jobs. Its results, read after End: the render's time and whether the present worked.
-        var renderer = new XsdkPlatform.RenderThread();
+        var renderer = new XsdkPlatform.RenderThread(RenderHardwareThread);
         bool inFlight = false, frameOk = true;
         long frameRenderUs = 0;
         byte[] captured = new byte[Width * Height * TexelBytes];
@@ -545,6 +550,8 @@ public static class AvaloniaBench
         int previous = Math.Max(xenon_pad_buttons(), 0);
         bool quit = false;
         List<Scene> scenes = Scenes();
+        if (only != null)
+            scenes = scenes.Where(s => only.Contains(s.Name)).ToList();
         // The scenes, then the table of results as one more screen whose frames aren't counted.
         for (int index = 0; index <= scenes.Count && !quit; index++)
         {

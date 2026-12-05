@@ -20,6 +20,7 @@
 #include "vulkan4xenon.h"
 #include "xenon_display_shaders.h"
 #include "xsdk/kernel.h"
+#include "xsdk/thread.h"
 
 int mono_xsdk_pinvoke_register(const char *module, const char *name, void *address);
 
@@ -835,6 +836,13 @@ int xenon_pad_buttons(void)
 	return state.gamepad.buttons;
 }
 
+// Moves the calling thread to the given hardware thread (0-5); the kernel doesn't move threads by itself, and a
+// thread starts on its creator's. 0 when it moved, else the NTSTATUS.
+int xenon_thread_move(int hardware_thread)
+{
+	return (int)xsdk_thread_move((uint32_t)hardware_thread);
+}
+
 int mono_test_register(void)
 {
 	static const struct {
@@ -847,6 +855,7 @@ int mono_test_register(void)
 		{ "xenon_display_times", (void *)xenon_display_times },
 		{ "xenon_display_close", (void *)xenon_display_close },
 		{ "xenon_pad_buttons", (void *)xenon_pad_buttons },
+		{ "xenon_thread_move", (void *)xenon_thread_move },
 	};
 	for (size_t i = 0; i < sizeof functions / sizeof functions[0]; i++) {
 		if (mono_xsdk_pinvoke_register("__Internal", functions[i].name, functions[i].address) != 0)

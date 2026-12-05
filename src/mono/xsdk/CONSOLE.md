@@ -430,7 +430,7 @@ in flight. The server compositor renders under its own lock, so a synchronous re
 or closed) can't overlap one there; the render timer still says it doesn't run in the background, so Avalonia makes
 those synchronous renders itself rather than waiting for the render thread.
 
-The devkit run (bench17); a frame now takes about the longer of the jobs and the render with its present:
+The devkit run (bench17). The two threads turned out to share one hardware thread (below):
 
 | | one thread (bench16) | render thread (bench17) |
 |---|---|---|
@@ -443,7 +443,52 @@ The devkit run (bench17); a frame now takes about the longer of the jobs and the
 of copy and 2 ms of GPU. `scroll` renders in 21.4 ms and its jobs take 11.1, yet its frames take 36.5 ms: the two
 threads slow each other down.
 
+#### The render thread on a hardware thread of its own (2026-12-06)
+
+The two threads in bench17 didn't overlap at all. The kernel never moves a thread to another hardware thread, and a
+new thread starts on its creator's, so the render thread shared hardware thread 0 with the UI thread and the two took
+turns: XBDM's `threadinfo` gave both `proc=0`, and slide's frame (35.4 ms) was its jobs plus its render and present
+(5.1 + 25.3 + 3.0 + 1.8 ms). `RenderThread` now takes a hardware thread and moves itself there when it starts
+(`xenon_thread_move`, xsdk's `xsdk_thread_move`); the bench uses hardware thread 1 (`env:BENCH_RENDER_HW=n` in
+`app.txt` picks another, -1 none). Skia's band pool is made by the first thread that blits in bands, the render
+thread, and puts its five workers on the other hardware threads: 0 and 2 to 5.
+
+The devkit run (hw1), each scene 30 s:
+
+| | render thread on 0 (bench17) | on 1 (hw1) |
+|---|---|---|
+| `slide` | 27.4 fps | 31.7 fps; frame mean 31.1 ms |
+| `scroll` | 26.5 fps | 28.8 fps; 95% 34.0 ms, one 2.0 s frame at the start |
+
+The jobs take longer, 8.4 rather than 5.1 ms in `slide`: the UI thread now shares its core with the render thread,
+and hardware thread 0 with a band worker.
+
+#### Profiling on the devkit (2026-12-06)
+
+`xbdm_profile.py` samples a running title through XBDM: it suspends each thread in turn, reads where it stopped and
+resumes it, then names the addresses from the linked ELF and from a map of the JIT's code.
+
+```
+python xbdm_profile.py sample 192.168.11.237 samples.json --after 40 --seconds 30
+python xbdm_profile.py report samples.json --elf link_check.elf --map out\jit.map
+```
+
+- **Where a thread stopped.** XBDM's `getcontext` of a suspended thread gives the kernel's side (every thread reads
+  back the dispatcher's wait, Iar 0x8009adbc on 17559). Titles run in supervisor mode on one stack, so the state the
+  kernel took the thread from is saved just above r1 as `[.., Lr, Iar, Cr, Msr]`, with an Msr of 0x9030 (plus 0x2000
+  with FP, 0x02000000 with VMX). The profiler reads 2 KB from r1 and takes the first such frame whose Iar isn't the
+  kernel's; a thread waiting deeper than that shows as `[0x00000000]`. About 15 samples a second for each thread.
+- **The JIT's code.** `host.c` writes each method the JIT compiles, and each code buffer it makes, as
+  `start size name` lines to the file `env:XSDK_JIT_MAP=<path>` in `app.txt` names; fetch it with the out folder.
+- **Thread names.** XBDM shows the kernel's thread names; xsdk's threads have none, so the report gives thread ids.
+  `threadinfo`'s `proc` is the hardware thread a thread is on.
+- **`app.txt`'s third argument** to AvaloniaBench picks the scenes, comma-separated (`slide,scroll`).
+
+The first profile of `slide` (render thread still on 0): the render thread spent its time in Skia's raster stages
+(`seed_shader`, `store_8888`, `rect_memset32`, the A8 mask blits) and 10% in the frame's copy (`memcpy`); the UI
+thread 14% in managed code and the rest waiting for the render thread, spinning in `Thread.Yield`.
+
 Still to do:
-- **`slide` and `scroll` past 30 fps.**
+- **`scroll` past 30 fps.**
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**
