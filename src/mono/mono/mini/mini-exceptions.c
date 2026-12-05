@@ -3268,6 +3268,9 @@ mono_thread_state_init (MonoThreadUnwindState *ctx)
 	// TODO: For WASI, we need to review how thread state is initialized
 #elif MONO_ARCH_HAS_MONO_CONTEXT
 	MONO_CONTEXT_GET_CURRENT (ctx->ctx);
+#ifdef MONO_ARCH_XSDK
+	MONO_CONTEXT_SET_IP (&ctx->ctx, mono_thread_state_init);
+#endif
 #else
 	g_error ("Use a null sigctx requires a working mono-context");
 #endif

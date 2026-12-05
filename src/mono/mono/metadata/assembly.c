@@ -43,6 +43,9 @@
 #include <mono/utils/atomic.h>
 #include <mono/utils/mono-os-mutex.h>
 #include <mono/metadata/mono-private-unstable.h>
+#ifdef HOST_XSDK
+#include <mono/utils/mono-xsdk.h>
+#endif
 #include <mono/metadata/webcil-loader.h>
 
 #ifndef HOST_WIN32
@@ -2735,7 +2738,6 @@ mono_assembly_load_corlib (void)
 			g_assertf(0, "Unexpected status %d while loading " MONO_ASSEMBLY_CORLIB_NAME ".dll", status);
 			break;
 		}
-
 		exit (1);
 	}
 

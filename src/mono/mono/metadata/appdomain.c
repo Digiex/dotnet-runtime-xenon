@@ -74,6 +74,9 @@ static MonovmRuntimeConfigArguments *runtime_config_arg;
 static MonovmRuntimeConfigArgumentsCleanup runtime_config_cleanup_fn;
 static gpointer runtime_config_user_data;
 
+#ifdef HOST_XSDK
+#include <mono/utils/mono-xsdk.h>
+#endif
 static const char *
 mono_check_corlib_version_internal (void);
 
