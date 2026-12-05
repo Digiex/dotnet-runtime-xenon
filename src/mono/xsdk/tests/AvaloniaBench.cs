@@ -36,12 +36,22 @@ public static class AvaloniaBench
     // xsdk/kernel.h's INPUT_GAMEPAD_* buttons.
     const int Back = 0x0020, A = 0x1000;
 
+#if BENCH_PC
+    // On a PC, for comparison: the frames go nowhere and there's no controller.
+    static int xenon_display_open(int width, int height) => OpenedWithoutDisplay;
+    static int xenon_display_present(IntPtr pixels, int rowBytes, int capture) => 0;
+    static int xenon_display_capture(byte[] pixels) => 0;
+    static void xenon_display_times(uint[] timesUs) => Array.Clear(timesUs);
+    static void xenon_display_close() { }
+    static int xenon_pad_buttons() => -1;
+#else
     [DllImport("__Internal")] static extern int xenon_display_open(int width, int height);
     [DllImport("__Internal")] static extern int xenon_display_present(IntPtr pixels, int rowBytes, int capture);
     [DllImport("__Internal")] static extern int xenon_display_capture(byte[] pixels);
     [DllImport("__Internal")] static extern void xenon_display_times(uint[] timesUs);
     [DllImport("__Internal")] static extern void xenon_display_close();
     [DllImport("__Internal")] static extern int xenon_pad_buttons();
+#endif
 
     sealed class Scene
     {
@@ -60,7 +70,7 @@ public static class AvaloniaBench
         public string Name;
         public readonly List<double> FrameMs = new();
         public double Seconds;
-        public long JobsUs, RenderUs, CopyUs, AcquireUs, GpuUs, PresentUs;
+        public long JobsUs, RenderUs, GrabUs, CopyUs, AcquireUs, GpuUs, PresentUs;
         public int Frames => FrameMs.Count;
         public double Fps => Frames / Seconds;
         public double Percentile(double p)
@@ -341,7 +351,8 @@ public static class AvaloniaBench
         AppBuilder.Configure<SceneApp>()
             .UseSkia()
             .UseHarfBuzz()
-            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false, FrameBufferFormat = PixelFormat.Bgra8888 })
+            // Fps 1: the headless render timer would otherwise render inside RunJobs too, 60 times a second.
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false, FrameBufferFormat = PixelFormat.Bgra8888, Fps = 1 })
             .WithInterFont()
             .With(new FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTextWriter(Console.Out, Avalonia.Logging.LogEventLevel.Warning)
@@ -417,18 +428,25 @@ public static class AvaloniaBench
                     Result r = result;
                     int f = r.Frames;
                     hud.Text = $"{recent.Count} fps    frame {r.FrameMs[^1]:F1} ms\n" +
-                        $"jobs {r.JobsUs / f / 1000.0:F1}  render {r.RenderUs / f / 1000.0:F1}  copy {r.CopyUs / f / 1000.0:F1}\n" +
-                        $"GPU {r.GpuUs / f / 1000.0:F1}  present {(r.AcquireUs + r.PresentUs) / f / 1000.0:F1} ms (means)\n" +
+                        $"jobs {r.JobsUs / f / 1000.0:F1}  render {r.RenderUs / f / 1000.0:F1}  grab {r.GrabUs / f / 1000.0:F1}\n" +
+                        $"copy {r.CopyUs / f / 1000.0:F1}  GPU {r.GpuUs / f / 1000.0:F1}  present {(r.AcquireUs + r.PresentUs) / f / 1000.0:F1} ms (means)\n" +
                         $"{index + 1}/{scenes.Count} {scene.Name}: {seconds - sceneClock.Elapsed.TotalSeconds:F0} s left\n" +
                         "A next scene, BACK quit";
                 }
                 Dispatcher.UIThread.RunJobs();
                 long jobsUs = part.Elapsed.Ticks / 10;
                 part.Restart();
-                // Each capture is a new bitmap in memory of its own, which the GC doesn't count: disposed at once.
-                frame?.Dispose();
-                frame = window.CaptureRenderedFrame();
+                // One render a frame. CaptureRenderedFrame runs jobs and forces a render up to 10 times before and
+                // again after taking the frame, for as long as jobs are left, which a running animation always leaves:
+                // up to 20 renders a frame.
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick();
                 long renderUs = part.Elapsed.Ticks / 10;
+                part.Restart();
+                // A copy of the frame rendered, a bitmap in memory of its own, which the GC doesn't count: disposed at
+                // once.
+                frame?.Dispose();
+                frame = window.GetLastRenderedFrame();
+                long grabUs = part.Elapsed.Ticks / 10;
                 if (frame == null)
                 {
                     Console.WriteLine("FAIL: no frame");
@@ -455,6 +473,7 @@ public static class AvaloniaBench
                     result.FrameMs.Add(end - last);
                     result.JobsUs += jobsUs;
                     result.RenderUs += renderUs;
+                    result.GrabUs += grabUs;
                     result.CopyUs += times[0];
                     result.AcquireUs += times[1];
                     result.GpuUs += times[2];
@@ -471,7 +490,7 @@ public static class AvaloniaBench
             int n = Math.Max(1, result.Frames);
             Console.WriteLine($"  {result.Frames} frames in {result.Seconds:F1} s, {result.Fps:F1} fps; frame mean {result.FrameMs.DefaultIfEmpty(0).Average():F1} ms, " +
                 $"95% {result.Percentile(0.95):F1} ms, max {result.FrameMs.DefaultIfEmpty(0).Max():F1} ms; " +
-                $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, copy {result.CopyUs / n} us, " +
+                $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, grab {result.GrabUs / n} us, copy {result.CopyUs / n} us, " +
                 $"acquire {result.AcquireUs / n} us, GPU {result.GpuUs / n} us, present {result.PresentUs / n} us");
             recent.Clear();
         }

@@ -90,7 +90,7 @@ The XDK's `xbcapture.exe /X:<console> file.bmp` saves the front buffer at the ou
 
 ## AvaloniaBench on the devkit, 1080p output (2026-12-05)
 
-The first run had 8 s per scene. The 1280x720 frames were scaled to 1920x1080, and the times are the console's. Means
+The first run had 8 s per scene and took each frame with `CaptureRenderedFrame`. The 1280x720 frames were scaled to 1920x1080, and the times are the console's. Means
 are per frame; render is `CaptureRenderedFrame`, which is Skia drawing plus the frame's copy out; jobs is
 `Dispatcher.UIThread.RunJobs`.
 
@@ -114,3 +114,44 @@ Every scene drew, and the run ended with exit 0.
   change, and 723 ms in `full`. AvaloniaXenon's live loop did all of a frame in 81 ms. Whether jobs renders a frame
   of its own (the headless render timer firing inside `RunJobs`) as well as `CaptureRenderedFrame` isn't checked.
 - **The GPU side stays small**: the copy in is 3.4 ms, the GPU 1.8-2.1 ms, and present a few ms.
+
+### Why the animated scenes were slow: CaptureRenderedFrame renders up to 20 times
+
+Avalonia.Headless 12.2.1's `CaptureRenderedFrame` doesn't take one frame. It runs `RunJobsAndRender` before and again
+after taking the frame, and each of those repeats `Dispatcher.UIThread.RunJobs()` and a forced render tick up to 10
+times while jobs are left (`HeadlessWindowExtensions.RunJobsOnImpl`, read with ilspycmd). A running Avalonia animation
+always leaves jobs, so each frame was up to 20 renders. Each render also locks a new 1280x720 framebuffer
+(`HeadlessWindowImpl.Lock`). On top of that, the headless render timer (60 Hz by default) rendered inside
+`RunJobs` too.
+
+AvaloniaBench now does one frame as three steps:
+1. `Dispatcher.UIThread.RunJobs()` (jobs);
+2. `AvaloniaHeadlessPlatform.ForceRenderTimerTick()` (render);
+3. `GetLastRenderedFrame()`, which is the frame's copy out (grab).
+
+It also sets the headless platform's `Fps` to 1, so the timer renders at most once a second.
+
+On a PC (the same code with the display stubbed), spin went from 29.6 to 2.1 ms a frame and fade from 107 to 4.9 ms.
+The second devkit run, again at 1080p with 8 s per scene, gave these results:
+
+| Scene | Frames | fps | Mean ms | 95% ms | Jobs ms | Render ms | Grab ms | Copy in ms | GPU ms |
+|---|---|---|---|---|---|---|---|---|---|
+| static | 49 | 5.8 | 171 | 212 | 81 | 59 | 19 | 3.3 | 2.0 |
+| spin | 71 | 8.4 | 118 | 174 | 15 | 74 | 20 | 3.3 | 2.1 |
+| slide | 20 | 2.3 | 434 | 895 | 98 | 294 | 23 | 3.3 | 1.9 |
+| fade | 10 | 1.1 | 930 | 1448 | 294 | 579 | 26 | 3.3 | 1.6 |
+| scroll | 48 | 5.7 | 175 | 192 | 40 | 88 | 37 | 3.4 | 1.9 |
+| full | 11 | 1.3 | 777 | 988 | 260 | 456 | 32 | 3.4 | 1.8 |
+| dots | 48 | 5.8 | 173 | 183 | 32 | 98 | 32 | 3.3 | 1.8 |
+
+The animated scenes improved a lot: spin went from 0.3 to 8.4 fps, slide from 0.1 to 2.3, and fade from 0.0 to 1.1.
+The other scenes stay where they were.
+
+What's left is the CPU's own drawing and copying. These aren't analysed yet:
+- **Render** is 59-98 ms even where little changes. The scenes with large blended or blurred areas (`fade`, `full`,
+  `slide`) take 300-580 ms.
+- **Grab** is 19-37 ms. That's the 3.6 MB frame copied into a new bitmap, about 100-190 MB/s.
+- **Jobs** is 81 ms in `static`, where only the counter's text changes. The counter's text is laid out and shaped
+  again each frame.
+
+AvaloniaXenon's live loop still uses `CaptureRenderedFrame`, so its 11.4 fps doesn't compare with these numbers.
