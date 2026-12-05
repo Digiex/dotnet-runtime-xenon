@@ -21,12 +21,16 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/file.h>
+#ifndef TARGET_XSDK // the console has no ioctl(), only NetDll_ioctlsocket for sockets
 #include <sys/ioctl.h>
+#endif
 #include <sys/socket.h>
 #if !HAVE_MAKEDEV_FILEH && HAVE_MAKEDEV_SYSMACROSH
 #include <sys/sysmacros.h>
 #endif
+#ifndef TARGET_XSDK // newlib has no iovec; without preadv/pwritev the fallback below reads one buffer at a time
 #include <sys/uio.h>
+#endif
 #if HAVE_SYSLOG_H
 #include <syslog.h>
 #endif
@@ -106,7 +110,11 @@ extern int     getpeereid(int, uid_t *__restrict__, gid_t *__restrict__);
 #else /* HAVE_STAT64 */
 #define stat_ stat
 #define fstat_ fstat
+#if defined(TARGET_XSDK) // the console's file systems have no symbolic links
+#define lstat_ stat
+#else
 #define lstat_ lstat
+#endif
 #endif  /* HAVE_STAT64 */
 
 // These numeric values are specified by POSIX.
@@ -156,7 +164,9 @@ c_static_assert((int)PAL_DT_BLK == (int)DT_BLK);
 c_static_assert((int)PAL_DT_REG == (int)DT_REG);
 c_static_assert((int)PAL_DT_LNK == (int)DT_LNK);
 c_static_assert((int)PAL_DT_SOCK == (int)DT_SOCK);
+#ifdef DT_WHT
 c_static_assert((int)PAL_DT_WHT == (int)DT_WHT);
+#endif
 #endif
 
 // Validate that our Lock enum value are correct for the platform
@@ -351,7 +361,19 @@ int32_t SystemNative_Close(intptr_t fd)
 intptr_t SystemNative_Dup(intptr_t oldfd)
 {
     int result;
-#if HAVE_F_DUPFD_CLOEXEC
+#if defined(TARGET_XSDK)
+    // xsdk's fcntl handles sockets only. The console's standard streams ignore close(), so like WASI below, a
+    // "copy" of one is the descriptor itself; managed code dups them for Console.
+    if (oldfd >= 0 && oldfd <= 2)
+    {
+        result = (int)oldfd;
+    }
+    else
+    {
+        errno = ENOTSUP;
+        result = -1;
+    }
+#elif HAVE_F_DUPFD_CLOEXEC
     while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD_CLOEXEC, 0)) < 0 && errno == EINTR);
 #elif HAVE_F_DUPFD
     while ((result = fcntl(ToFileDescriptor(oldfd), F_DUPFD, 0)) < 0 && errno == EINTR);
@@ -749,7 +771,12 @@ int32_t SystemNative_FSync(intptr_t fd)
 int32_t SystemNative_FLock(intptr_t fd, int32_t operation)
 {
     int32_t result;
-#if !defined(TARGET_WASI)
+#if defined(TARGET_XSDK)
+    // A title is the console's only process, so an advisory lock never has anyone to conflict with.
+    (void)fd;
+    (void)operation;
+    result = 0;
+#elif !defined(TARGET_WASI)
     while ((result = flock(ToFileDescriptor(fd), operation)) < 0 && errno == EINTR);
 #else /* TARGET_WASI */
     result = EINTR;
@@ -804,7 +831,7 @@ int32_t SystemNative_SymLink(const char* target, const char* linkPath)
 
 void SystemNative_GetDeviceIdentifiers(uint64_t dev, uint32_t* majorNumber, uint32_t* minorNumber)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_XSDK) // no device nodes on either
     dev_t castedDev = (dev_t)dev;
     *majorNumber = (uint32_t)major(castedDev);
     *minorNumber = (uint32_t)minor(castedDev);
@@ -817,7 +844,7 @@ void SystemNative_GetDeviceIdentifiers(uint64_t dev, uint32_t* majorNumber, uint
 
 int32_t SystemNative_MkNod(const char* pathName, uint32_t mode, uint32_t major, uint32_t minor)
 {
-#if !defined(TARGET_WASI)
+#if !defined(TARGET_WASI) && !defined(TARGET_XSDK) // no device nodes on either
     dev_t dev = (dev_t)makedev(major, minor);
 
     int32_t result;
@@ -830,7 +857,12 @@ int32_t SystemNative_MkNod(const char* pathName, uint32_t mode, uint32_t major, 
 
 int32_t SystemNative_MkFifo(const char* pathName, uint32_t mode)
 {
-#if !defined(TARGET_WASI)
+#if defined(TARGET_XSDK)
+    (void)pathName;
+    (void)mode;
+    errno = ENOTSUP; // no named pipes on the console
+    return -1;
+#elif !defined(TARGET_WASI)
     int32_t result;
     while ((result = mkfifo(pathName, (mode_t)mode)) < 0 && errno == EINTR);
     return result;
@@ -1726,6 +1758,9 @@ uint32_t SystemNative_GetFileSystemType(intptr_t fd)
 #endif
 #elif defined(TARGET_WASI)
     return EINTR;
+#elif defined(TARGET_XSDK)
+    (void)fd;
+    return 0; // unknown: xsdk's statvfs doesn't name the file system
 #elif !HAVE_NON_LEGACY_STATFS
     int statfsRes;
     struct statvfs statfsArgs;

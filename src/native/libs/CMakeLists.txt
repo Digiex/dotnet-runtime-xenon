@@ -102,20 +102,29 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
         add_definitions(-D__APPLE_USE_RFC_3542)
     endif ()
 
-    if (CLR_CMAKE_TARGET_LINUX OR CLR_CMAKE_TARGET_HAIKU)
+    if (CLR_CMAKE_TARGET_LINUX OR CLR_CMAKE_TARGET_HAIKU OR CLR_CMAKE_TARGET_XSDK)
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE")
+    endif ()
+
+    if (CLR_CMAKE_TARGET_XSDK)
+        # The Xbox 360 through xsdk (src/mono/xsdk): static, linked into the title beside the runtime.
+        set(GEN_SHARED_LIB 0)
+        set(STATIC_LIB_DESTINATION .)
+        add_compile_options(-DTARGET_XSDK)
     endif ()
 else ()
     set(CMAKE_SHARED_LIBRARY_PREFIX "")
     add_subdirectory(System.Globalization.Native)
 endif ()
 
-add_subdirectory(System.IO.Compression.Native)
+if (NOT CLR_CMAKE_TARGET_XSDK)
+    add_subdirectory(System.IO.Compression.Native)
+endif ()
 
 if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
     include(configure.cmake)
 
-    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS)
+    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_XSDK)
         add_subdirectory(System.IO.Ports.Native)
     endif ()
 
@@ -146,9 +155,12 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
     endif ()
 
     add_subdirectory(System.Native)
-    add_subdirectory(System.Globalization.Native)
+    if (NOT CLR_CMAKE_TARGET_XSDK)
+        # The console runs with invariant globalization (no ICU).
+        add_subdirectory(System.Globalization.Native)
+    endif ()
 
-    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_XSDK)
         # skip for now
     elseif (CLR_CMAKE_TARGET_APPLE)
         if (NOT CLR_CMAKE_TARGET_TVOS) # no gssapi on tvOS, see https://developer.apple.com/documentation/gss

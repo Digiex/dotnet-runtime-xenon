@@ -1,6 +1,6 @@
 project(System.Native C)
 
-if (NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_WASI)
+if (NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_XSDK)
     add_definitions(-DHAS_CONSOLE_SIGNALS)
 endif ()
 
@@ -21,7 +21,21 @@ set(NATIVE_SOURCES
     pal_sysctl.c
 )
 
-if (NOT CLR_CMAKE_TARGET_WASI)
+if (CLR_CMAKE_TARGET_XSDK)
+    # xsdk's sockets are IPv4 only, with no Unix domain sockets and no interface list: until the networking port
+    # (phase 4 of the .NET 10 port), generated stand-ins (src/mono/xsdk/gen_native_stubs.py) answer ENOTSUP.
+    list (REMOVE_ITEM NATIVE_SOURCES pal_interfaceaddresses.c pal_maphardwaretype.c pal_networking.c)
+    list (APPEND NATIVE_SOURCES pal_networking_xsdk.c)
+    # The console has threads, but no dlopen, mounts, processes, signals or users: WASI's stand-ins answer those.
+    list (APPEND NATIVE_SOURCES
+        pal_dynamicload_wasi.c
+        pal_mount_wasi.c
+        pal_process_wasi.c
+        pal_signal_wasi.c
+        pal_threading.c
+        pal_uid_wasi.c
+    )
+elseif (NOT CLR_CMAKE_TARGET_WASI)
     list (APPEND NATIVE_SOURCES
         pal_dynamicload.c
         pal_mount.c
@@ -75,14 +89,14 @@ else()
         pal_log.c
         pal_iossupportversion.c)
 
-    if (CLR_CMAKE_TARGET_WASI)
+    if (CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_XSDK)
         list (APPEND NATIVE_SOURCES pal_console_wasi.c)
     else()
         list (APPEND NATIVE_SOURCES pal_console.c)
     endif()
 endif()
 
-if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI)
+if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_XSDK)
     list (APPEND NATIVE_SOURCES pal_networkchange.c)
 endif ()
 

@@ -241,6 +241,9 @@ int32_t SystemNative_CreateThread(uintptr_t stackSize, void *(*startAddress)(voi
 
     if (stackSize > 0)
     {
+#if defined(TARGET_XSDK) && !defined(PTHREAD_STACK_MIN)
+#define PTHREAD_STACK_MIN (16 * 1024) // newlib declares it only for RTEMS
+#endif
         if (stackSize < (uintptr_t)PTHREAD_STACK_MIN)
         {
             stackSize = (uintptr_t)PTHREAD_STACK_MIN;

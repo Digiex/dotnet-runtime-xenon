@@ -38,7 +38,9 @@
 #include <net/if.h>
 #endif
 #include <string.h>
+#ifndef TARGET_XSDK // the console has no ioctl(), only NetDll_ioctlsocket for sockets
 #include <sys/ioctl.h>
+#endif
 #include <sys/socket.h>
 #if HAVE_SYS_SOCKIO_H
 #include <sys/sockio.h>

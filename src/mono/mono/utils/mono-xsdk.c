@@ -270,13 +270,15 @@ mono_xsdk_instruction_sync (void)
 }
 
 /*
- * System.Native's table, which .NET 10 builds apart from the runtime (src/native/libs). Until a title links one, the
- * runtime finds none of its functions; a strong definition there replaces this one.
+ * System.Native's table (src/native/libs/System.Native/entrypoints.c), which .NET 10 builds apart from the runtime: a
+ * title links libSystem.Native.a beside libmonosgen-2.0.a (src/mono/xsdk/build.sh builds both).
  */
-__attribute__ ((weak)) void *
+extern const void *SystemResolveDllImport (const char *name);
+
+void *
 mono_xsdk_native_lookup (const char *name)
 {
-	return NULL;
+	return (void *)SystemResolveDllImport (name);
 }
 
 #endif

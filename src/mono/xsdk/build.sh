@@ -39,4 +39,10 @@ cmake -S "$root/src/mono" -B "$out" -G Ninja \
 components=(mono-component-marshal-ilgen-static mono-component-debugger-stub-static
 	mono-component-hot_reload-stub-static mono-component-diagnostics_tracing-stub-static)
 cmake --build "$out" -j"$jobs" --target monosgen-static "${components[@]}"
+
+# System.Native, the C half of the class libraries (files, sockets, time, threads), static: the runtime finds its
+# entry points through mono_xsdk_native_lookup (src/native/libs/System.Native/pal_xsdk.c).
+cmake -S "$root/src/native/libs" -B "$out/libs" -G Ninja 	-DCMAKE_TOOLCHAIN_FILE="$xsdk/cmake/xsdk.cmake" 	-DCMAKE_BUILD_TYPE="$config" 	-DCMAKE_C_COMPILER_TARGET=powerpc-xsdk-elf 	-DCMAKE_C_FLAGS="-mcpu=cell -fno-pic -mcall-xsdk -mstrict-align" 	-DCLR_CMAKE_TARGET_ARCH=ppc 	-DHAVE_CLOCK_REALTIME_EXITCODE=0 	-DSTATIC_LIBS_ONLY=1
+cmake --build "$out/libs" -j"$jobs" --target System.Native-Static
+echo "System.Native (xsdk): $(find "$out/libs" -name 'libSystem.Native.a' | head -1)"
 echo "mono (xsdk): $(find "$out" -name 'libmonosgen-2.0.a' | head -1) and $(find "$out" -name 'libmono-component-*-static.a' | wc -l) component libraries"

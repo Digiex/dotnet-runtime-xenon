@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef TARGET_XSDK // the console has no ioctl(), only NetDll_ioctlsocket for sockets
 #include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #include <poll.h>
 #include <signal.h>

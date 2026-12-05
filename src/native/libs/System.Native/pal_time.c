@@ -64,6 +64,12 @@ int32_t SystemNative_FUTimens(intptr_t fd, TimeSpec* times)
     updatedTimes[1].tv_nsec = (long)times[1].tv_nsec;
 
     while (CheckInterrupted(result = futimens(ToFileDescriptor(fd), updatedTimes)));
+#elif defined(TARGET_XSDK)
+    // xsdk's file systems can't set a file's times yet.
+    (void)fd;
+    (void)times;
+    errno = ENOTSUP;
+    result = -1;
 #else
     // Fallback on unsupported platforms (e.g. iOS, tvOS, watchOS)
     // to futimes (lower precision)
@@ -114,7 +120,7 @@ int64_t SystemNative_GetBootTimeTicks(void)
 
 double SystemNative_GetCpuUtilization(ProcessCpuInformation* previousCpuInfo)
 {
-#if defined(HAVE_GETRUSAGE)
+#if defined(HAVE_GETRUSAGE) && !defined(TARGET_XSDK) // no getrusage on the console
     uint64_t kernelTime = 0;
     uint64_t userTime = 0;
 
