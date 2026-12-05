@@ -404,7 +404,46 @@ What the bands don't fix:
   the rectangle into it, blurs all of it and draws it back: 30.5 ms for an 800x440 card. The same shadow through a
   mask filter's blur (a small nine-patch, cached, blitted only where the clip allows) takes 4.1 ms.
 
+#### Shadows through a mask filter (2026-12-06)
+
+The patch now draws a solid rectangle, rounded rectangle or oval whose paint has nothing but a plain blur image filter
+(no input, no crop, the same sigma both ways, fill, SrcOver, no shader, colour filter, mask filter or path effect,
+under a matrix that only scales evenly and translates) with a mask filter's blur of the same sigma instead. That is
+every Avalonia box shadow. Both are Gaussians of the shape's coverage coloured by the paint; Skia approximates them
+differently, so the pixels move a little. SkiaScene's `blur` scene (sigma 4) moved by at most 2 levels, 48 of 19200
+pixels by more than 1, and its 1280x720 `frame` (sigma 8) by at most 1. The scalar build does the same, and the two
+still match. `SKIA_SHADOW_MASK_BLUR=0` (build_skia.sh) turns it off.
+
+| | image filter (bench15) | mask filter (bench16) |
+|---|---|---|
+| Skia: an 800x440 card's shadow, as Avalonia draws it | 30.5 ms | 4.1 ms |
+| SkiaScene's 1280x720 frame | 85 ms | 48.5 ms |
+| `slide` | 17.5 fps | 27.1 fps |
+| `fade` | 18.1 fps | 34.8 fps |
+
+#### A render thread (2026-12-06)
+
+The bench drew each frame on its one thread: the dispatcher's jobs (layout, animations, the commit), then the render,
+then the present. Avalonia's desktop platforms render on a thread of their own, and `XsdkPlatform.RenderThread` now
+does the same: the bench starts a frame's render and present there and runs the next frame's jobs meanwhile, one frame
+in flight. The server compositor renders under its own lock, so a synchronous render on the UI thread (a window shown
+or closed) can't overlap one there; the render timer still says it doesn't run in the background, so Avalonia makes
+those synchronous renders itself rather than waiting for the render thread.
+
+The devkit run (bench17); a frame now takes about the longer of the jobs and the render with its present:
+
+| | one thread (bench16) | render thread (bench17) |
+|---|---|---|
+| `static`, `spin` | 39.0, 49.3 fps | 37.6, 50.3 fps |
+| `slide`, `fade` | 27.1, 34.8 fps | 27.4, 34.8 fps |
+| `scroll`, `full` | 24.1, 32.0 fps | 26.5, 32.2 fps |
+| `dots` | 20.0 fps | 30.7 fps |
+
+`slide` and `fade` render longer than their jobs take, so they gain nothing. `slide` renders in 24.7 ms, then 3 ms
+of copy and 2 ms of GPU. `scroll` renders in 21.4 ms and its jobs take 11.1, yet its frames take 36.5 ms: the two
+threads slow each other down.
+
 Still to do:
-- **Avalonia's shadows as mask filter blurs** (see above).
+- **`slide` and `scroll` past 30 fps.**
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**

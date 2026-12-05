@@ -29,8 +29,11 @@ console. CONSOLE.md has what the console runs found.
 - **Flags:** Skia is compiled with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize`, every file, since GCC
   won't mix `-maltivec` and `-mno-altivec` objects' vector ABIs. `-DSKNX_NO_SIMD` keeps SkVx scalar: as VMX vectors
   it made shapes slower (CONSOLE.md).
-- **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`, into another out folder. That's
-  for comparisons.
+- **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`. That's for comparisons. Name
+  another out folder as the second argument (`... build_skia.sh <source> ~/build/skia-xsdk-scalar`): the default is
+  the VMX build's folder, which it would overwrite.
+- **Shadows:** the patch draws a solid shape whose paint has only a blur image filter (Avalonia's box shadows) with a
+  mask filter's blur of the same sigma, for speed (CONSOLE.md). `SKIA_SHADOW_MASK_BLUR=0` builds without that.
 - **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
   `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
   vector multiply, so code that multiplies integer vectors must do it lane by lane.

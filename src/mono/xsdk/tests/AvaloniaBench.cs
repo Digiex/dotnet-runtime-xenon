@@ -533,6 +533,11 @@ public static class AvaloniaBench
         Probes();
 
         var times = new uint[4];
+        // Frames render and present on their own thread (XsdkPlatform.RenderThread), one at a time, while this thread
+        // runs the next frame's jobs. Its results, read after End: the render's time and whether the present worked.
+        var renderer = new XsdkPlatform.RenderThread();
+        bool inFlight = false, frameOk = true;
+        long frameRenderUs = 0;
         byte[] captured = new byte[Width * Height * TexelBytes];
         var results = new List<Result>();
         var recent = new Queue<double>();
@@ -584,34 +589,56 @@ public static class AvaloniaBench
                 }
                 Dispatcher.UIThread.RunJobs();
                 long jobsUs = part.Elapsed.Ticks / 10;
-                part.Restart();
-                // Draws what changed into the window's framebuffer, which then goes to the screen as it is.
-                XsdkPlatform.Render();
-                long renderUs = part.Elapsed.Ticks / 10;
+                // The jobs ran while the render thread drew the last frame; wait for that frame before the next.
+                if (inFlight)
+                {
+                    renderer.End();
+                    inFlight = false;
+                    if (!frameOk)
+                    {
+                        quit = true;
+                        break;
+                    }
+                    double end = clock.Elapsed.TotalMilliseconds;
+                    if (!table)
+                    {
+                        result.FrameMs.Add(end - last);
+                        result.JobsUs += jobsUs;
+                        result.RenderUs += frameRenderUs;
+                        result.CopyUs += times[0];
+                        result.AcquireUs += times[1];
+                        result.GpuUs += times[2];
+                        result.PresentUs += times[3];
+                        recent.Enqueue(end);
+                    }
+                    last = end;
+                }
+                // Draws what changed into the window's framebuffer on the render thread, which then sends it to the
+                // screen as it is, while this thread goes on to the next frame's jobs.
                 bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
-                int presented = xenon_display_present(screen.Framebuffer, screen.RowBytes, lastOfScene ? 1 : 0);
-                if (presented != 0)
+                string capture = lastOfScene ? System.IO.Path.Combine(outFolder, scene.Name + ".raw") : null;
+                renderer.Begin(renderUs =>
                 {
-                    Console.WriteLine($"FAIL: xenon_display_present returned {presented}");
-                    quit = true;
-                    break;
-                }
-                xenon_display_times(times);
-                if (lastOfScene && xenon_display_capture(captured) == Width)
-                    SaveRaw(System.IO.Path.Combine(outFolder, scene.Name + ".raw"), captured);
-                double end = clock.Elapsed.TotalMilliseconds;
-                if (!table)
-                {
-                    result.FrameMs.Add(end - last);
-                    result.JobsUs += jobsUs;
-                    result.RenderUs += renderUs;
-                    result.CopyUs += times[0];
-                    result.AcquireUs += times[1];
-                    result.GpuUs += times[2];
-                    result.PresentUs += times[3];
-                    recent.Enqueue(end);
-                }
-                last = end;
+                    frameRenderUs = renderUs;
+                    int presented = xenon_display_present(screen.Framebuffer, screen.RowBytes, capture != null ? 1 : 0);
+                    frameOk = presented == 0;
+                    if (!frameOk)
+                    {
+                        Console.WriteLine($"FAIL: xenon_display_present returned {presented}");
+                        return;
+                    }
+                    xenon_display_times(times);
+                    if (capture != null && xenon_display_capture(captured) == Width)
+                        SaveRaw(capture, captured);
+                });
+                inFlight = true;
+            }
+            // The scene's last frame, before the next scene changes the tree.
+            if (inFlight)
+            {
+                renderer.End();
+                inFlight = false;
+                quit |= !frameOk;
             }
             cancel.Cancel();
             result.Seconds = sceneClock.Elapsed.TotalSeconds;

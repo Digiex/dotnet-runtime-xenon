@@ -40,6 +40,11 @@ case ${SKIA_SIMD:-vmx} in
 	scalar) simd='"-mno-altivec"' ;;
 	*) echo "SKIA_SIMD is vmx or scalar" >&2; exit 1 ;;
 esac
+# The patch draws a solid shape with only a blur image filter (Avalonia's box shadows) as a mask filter's blur, the
+# same sigma, for speed (CONSOLE.md); SKIA_SHADOW_MASK_BLUR=0 keeps Skia's image filter.
+if [ "${SKIA_SHADOW_MASK_BLUR:-1}" = 0 ]; then
+	simd="$simd"', "-DSK_XSDK_NO_SHADOW_MASK_BLUR"'
+fi
 cflags='"-mcpu=cell", '"$simd"', "-fno-pic", "-mstrict-align", "-I'"$xsdk"'/include", "-DI_ACKNOWLEDGE_SKIA_DOES_NOT_SUPPORT_BIG_ENDIAN", "-DSK_FONT_FILE_PREFIX=\"/game:/fonts/\""'
 mkdir -p "$out"
 cat > "$out/args.gn" << EOF

@@ -15,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Platform;
@@ -77,6 +78,63 @@ public static class XsdkPlatform
 
     // Renders what changed since the last frame into the window's framebuffer.
     public static void Render() => timer.Fire();
+
+    // Renders on a thread of its own, one frame at a time, as Avalonia's desktop platforms do: Begin starts a render
+    // (and then `after`, the present) there and returns, End waits for it. The caller runs the dispatcher's jobs for
+    // the next frame meanwhile: layout, animations and the next commit, which the compositor queues for the render
+    // after. The server compositor renders under its own lock, so the few synchronous renders Avalonia makes on the
+    // UI thread (a window shown or closed) can't overlap one here.
+    public sealed class RenderThread
+    {
+        readonly Thread thread;
+        readonly SemaphoreSlim go = new(0), done = new(0);
+        readonly Stopwatch part = new();
+        Action<long> after;
+        Exception failure;
+
+        public RenderThread()
+        {
+            thread = new Thread(Loop) { IsBackground = true, Name = "Avalonia render" };
+            thread.Start();
+        }
+
+        // Starts a render; then after(render microseconds) runs on the render thread.
+        public void Begin(Action<long> after)
+        {
+            this.after = after;
+            go.Release();
+        }
+
+        // Waits for the render Begin started (and its after); rethrows what either threw.
+        public void End()
+        {
+            done.Wait();
+            if (failure is Exception e)
+            {
+                failure = null;
+                throw new InvalidOperationException("render thread failed", e);
+            }
+        }
+
+        void Loop()
+        {
+            for (;;)
+            {
+                go.Wait();
+                try
+                {
+                    part.Restart();
+                    timer.Fire();
+                    after?.Invoke(part.Elapsed.Ticks / 10);
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+                done.Release();
+            }
+        }
+    }
 
     sealed class CursorFactory : ICursorFactory
     {
