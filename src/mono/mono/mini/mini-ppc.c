@@ -333,9 +333,10 @@ mono_ppc_is_direct_call_sequence (guint32 *code)
 	}
 	return FALSE;
 #else
-	g_assert(*code == 0x4e800021);
+	/* .NET 10 calls through ctr (mtctr/bcctrl) where Mono 6.13 used lr (mtlr/blrl); mtspr is opcode 31 either way. */
+	g_assert(*code == 0x4e800021 || *code == 0x4e800421);
 
-	/* the thunk-less direct call sequence: lis/ori/mtlr/blrl */
+	/* the thunk-less direct call sequence: lis/ori/mtlr/blrl or lis/ori/mtctr/bcctrl */
 	return ppc_opcode (code [-1]) == 31 &&
 		ppc_opcode (code [-2]) == 24 &&
 		ppc_opcode (code [-3]) == 15;

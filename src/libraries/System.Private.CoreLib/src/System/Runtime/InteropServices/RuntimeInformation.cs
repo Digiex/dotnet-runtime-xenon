@@ -44,6 +44,9 @@ namespace System.Runtime.InteropServices
             => Architecture.LoongArch64
 #elif TARGET_POWERPC64
             => Architecture.Ppc64le
+#elif TARGET_POWERPC
+            // The Xbox 360 (src/mono/xsdk): the enum has no 32-bit big-endian PowerPC; the nearest is the 64-bit one.
+            => Architecture.Ppc64le
 #elif TARGET_RISCV64
             => Architecture.RiscV64
 #else
