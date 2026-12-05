@@ -950,7 +950,14 @@ ves_icall_System_Array_SetGenericValue_icall (MonoObjectHandleOnStack *arr_handl
 void
 ves_icall_System_Runtime_RuntimeImports_Memmove (guint8 *destination, guint8 *source, size_t byte_count)
 {
+#ifdef HOST_XSDK
+	/* Plain data only: references move through BulkMoveWithWriteBarrier. mono_gc_memmove_atomic's volatile loop of
+	 * 4-byte words copies about 350 MB/s on the console, memmove about three times that (src/mono/xsdk/CONSOLE.md),
+	 * and CoreCLR's Memmove is memmove too. */
+	memmove (destination, source, byte_count);
+#else
 	mono_gc_memmove_atomic (destination, source, byte_count);
+#endif
 }
 
 void

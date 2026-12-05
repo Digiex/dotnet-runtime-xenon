@@ -343,6 +343,83 @@ public static class AvaloniaBench
         file.Write(pixels, 0, Width * Height * TexelBytes);
     }
 
+    // Avalonia.Headless 12.2.1 keeps the framebuffer last rendered into in HeadlessWindowImpl's _lastRenderedFrame and
+    // hands out only copies of it. Read once through reflection: no copy.
+    static System.Reflection.FieldInfo lastFrameField;
+
+    static WriteableBitmap LastFrame(Window window)
+    {
+        object impl = window.PlatformImpl;
+        lastFrameField ??= impl.GetType().GetField("_lastRenderedFrame", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        return (WriteableBitmap)lastFrameField?.GetValue(impl);
+    }
+
+    // The building blocks of a frame, each timed alone: the mean of a few runs after one to warm it up, logged.
+    static void Probe(string what, int runs, Action action)
+    {
+        action();
+        var watch = Stopwatch.StartNew();
+        for (int i = 0; i < runs; i++)
+            action();
+        Console.WriteLine($"probe {what}: {watch.Elapsed.TotalMilliseconds / runs:F2} ms");
+    }
+
+    static unsafe void Probes(Window window)
+    {
+        const int bytes = Width * Height * TexelBytes;
+        byte* a = (byte*)NativeMemory.Alloc(bytes), b = (byte*)NativeMemory.Alloc(bytes);
+        new Span<byte>(a, bytes).Fill(0x5A);
+        new Span<byte>(b, bytes).Clear();
+        Probe("Buffer.MemoryCopy of a frame (3.6 MB)", 5, () => Buffer.MemoryCopy(a, b, bytes, bytes));
+        Probe("Span.CopyTo of a frame", 5, () => new Span<byte>(a, bytes).CopyTo(new Span<byte>(b, bytes)));
+        Probe("Span.Fill of a frame", 5, () => new Span<byte>(b, bytes).Fill(0x33));
+        NativeMemory.Free(a);
+        NativeMemory.Free(b);
+        Probe("a new 1280x720 WriteableBitmap, each 4 KB page touched", 5, () =>
+        {
+            using var bitmap = new WriteableBitmap(new PixelSize(Width, Height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            using ILockedFramebuffer buffer = bitmap.Lock();
+            byte* p = (byte*)buffer.Address;
+            for (int i = 0; i < bytes; i += 4096)
+                p[i] = 1;
+        });
+        Probe("GetLastRenderedFrame (the grab)", 5, () => window.GetLastRenderedFrame()?.Dispose());
+        Probe("ForceRenderTimerTick with nothing changed", 5, () => AvaloniaHeadlessPlatform.ForceRenderTimerTick());
+
+        var info = new SkiaSharp.SKImageInfo(Width, Height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul);
+        using var target = SkiaSharp.SKSurface.Create(info);
+        using var source = SkiaSharp.SKSurface.Create(info);
+        source.Canvas.Clear(new SkiaSharp.SKColor(0x20, 0x60, 0xA0, 0xFF));
+        using SkiaSharp.SKImage image = source.Snapshot();
+        SkiaSharp.SKCanvas canvas = target.Canvas;
+        Probe("Skia: clear a frame", 5, () => canvas.Clear(SkiaSharp.SKColors.White));
+        using var src = new SkiaSharp.SKPaint { BlendMode = SkiaSharp.SKBlendMode.Src };
+        Probe("Skia: draw a frame's image, Src", 5, () => canvas.DrawImage(image, 0, 0, src));
+        using var over = new SkiaSharp.SKPaint();
+        Probe("Skia: draw a frame's image, SrcOver", 5, () => canvas.DrawImage(image, 0, 0, over));
+        using var solid = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0x10, 0x7C, 0x10, 0x80) };
+        Probe("Skia: a frame's rectangle, half-transparent colour", 5, () => canvas.DrawRect(0, 0, Width, Height, solid));
+        using var gradient = new SkiaSharp.SKPaint
+        {
+            Shader = SkiaSharp.SKShader.CreateLinearGradient(new SkiaSharp.SKPoint(0, 0), new SkiaSharp.SKPoint(Width, Height),
+                new[] { SkiaSharp.SKColors.Red, SkiaSharp.SKColors.Green }, SkiaSharp.SKShaderTileMode.Clamp),
+        };
+        Probe("Skia: a frame's rectangle, linear gradient", 3, () => canvas.DrawRect(0, 0, Width, Height, gradient));
+        using var blur = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 0, 0, 0x80), MaskFilter = SkiaSharp.SKMaskFilter.CreateBlur(SkiaSharp.SKBlurStyle.Normal, 6) };
+        Probe("Skia: an 800x440 rounded rectangle's blurred shadow (sigma 6)", 3, () => canvas.DrawRoundRect(100, 100, 800, 440, 12, 12, blur));
+        Probe("Skia: an 800x440 layer at half opacity", 3, () =>
+        {
+            canvas.SaveLayer(new SkiaSharp.SKRect(100, 100, 900, 540), new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0, 0, 0, 0x80) });
+            canvas.DrawRect(100, 100, 800, 440, gradient);
+            canvas.Restore();
+        });
+
+        const string text = "12 fps    frame 81.2 ms\njobs 81.2  render 58.9  grab 19.1\ncopy 3.3  GPU 2.0  present 4.1 ms (means)\n" +
+            "1/7 static: 5 s left\nA next scene, BACK quit";
+        Probe("TextLayout of the counter's text (5 lines)", 5, () =>
+            new Avalonia.Media.TextFormatting.TextLayout(text, new Typeface(FontFamily.Default), 16, Brushes.White).Dispose());
+    }
+
     public static int Main(string[] args)
     {
         string outFolder = args.Length > 0 ? args[0] : ".";
@@ -382,6 +459,8 @@ public static class AvaloniaBench
             Console.WriteLine("FAIL: no GPU");
             return 1;
         }
+
+        Probes(window);
 
         var times = new uint[4];
         byte[] captured = new byte[Width * Height * TexelBytes];
@@ -442,19 +521,18 @@ public static class AvaloniaBench
                 AvaloniaHeadlessPlatform.ForceRenderTimerTick();
                 long renderUs = part.Elapsed.Ticks / 10;
                 part.Restart();
-                // A copy of the frame rendered, a bitmap in memory of its own, which the GC doesn't count: disposed at
-                // once.
-                frame?.Dispose();
-                frame = window.GetLastRenderedFrame();
+                // The frame rendered, as the headless window keeps it: GetLastRenderedFrame would copy it, 3.6 MB, into
+                // a bitmap of its own (19-40 ms on the console). Rendering runs on this thread, so it holds still.
+                WriteableBitmap rendered = LastFrame(window);
                 long grabUs = part.Elapsed.Ticks / 10;
-                if (frame == null)
+                if (rendered == null)
                 {
                     Console.WriteLine("FAIL: no frame");
                     quit = true;
                     break;
                 }
                 bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
-                using (ILockedFramebuffer buffer = frame.Lock())
+                using (ILockedFramebuffer buffer = rendered.Lock())
                 {
                     int presented = xenon_display_present(buffer.Address, buffer.RowBytes, lastOfScene ? 1 : 0);
                     if (presented != 0)

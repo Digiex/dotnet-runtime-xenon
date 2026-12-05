@@ -127,7 +127,7 @@ top right is drawn by Avalonia in every frame. It shows the frame rate over the 
 the means of each part:
 - jobs: `Dispatcher.UIThread.RunJobs`, which is layout, animation and input;
 - render: one `AvaloniaHeadlessPlatform.ForceRenderTimerTick()`, which is Skia drawing the frame;
-- grab: `GetLastRenderedFrame()`, the frame copied into a bitmap of its own;
+- grab: taking the framebuffer the headless window rendered into (`_lastRenderedFrame`, through reflection; no copy);
 - copy: the rows into the staging buffer;
 - GPU;
 - acquire and present.
@@ -136,3 +136,13 @@ The log has the same numbers per scene, plus the 95th percentile and the longest
 written to `out/<scene>.raw`.
 
 A skips to the next scene and BACK ends the run.
+
+Before the scenes, AvaloniaBench logs its probes, each a frame's building block timed alone:
+- copies and fills of a frame;
+- a new framebuffer;
+- Skia's clear, image draws, a half-transparent rectangle, a gradient, a blurred shadow and a layer at half opacity;
+- the counter's text layout.
+
+`BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison. The workspace's
+`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs` and `AvaloniaBench.cs` with `AVALONIA_XENON` and
+`BENCH_PC`, and `AllowUnsafeBlocks`. Run it as `dotnet AvaloniaBench.dll <out> <seconds>`.

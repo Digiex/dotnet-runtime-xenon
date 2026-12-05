@@ -155,3 +155,66 @@ What's left is the CPU's own drawing and copying. These aren't analysed yet:
   again each frame.
 
 AvaloniaXenon's live loop still uses `CaptureRenderedFrame`, so its 11.4 fps doesn't compare with these numbers.
+
+### Where a frame's time goes: probes (2026-12-05)
+
+AvaloniaBench times a frame's building blocks once before its scenes, each as the mean of a few runs after one warm-up.
+Every probe works on a full 1280x720 BGRA frame (3.6 MB) unless it says otherwise. The PC column is the same build with
+the display stubbed.
+
+| Probe | PC ms | Devkit ms |
+|---|---|---|
+| `Buffer.MemoryCopy` | 0.12 | 10.5 (3.6 after the fix below) |
+| `Span.CopyTo` | 0.13 | 10.2 (3.2 after the fix) |
+| `Span.Fill` | 0.14 | 12.1 |
+| A new 1280x720 `WriteableBitmap`, each 4 KB page touched | 0.96 | 6.3 |
+| `GetLastRenderedFrame` (a copy of the frame) | 1.1 | 19.4 (13.7 after the fix) |
+| Skia: clear | 0.04 | 5.1 |
+| Skia: draw an image, Src | 0.08 | 3.9 |
+| Skia: draw an image, SrcOver | 0.31 | 42 |
+| Skia: a half-transparent rectangle | 0.19 | 103-106 |
+| Skia: a linear gradient rectangle | 1.8 | 625 |
+| Skia: an 800x440 rounded rectangle's blurred shadow | 0.11 | 44 |
+| Skia: an 800x440 layer at half opacity | 1.0 | 254 |
+| `TextLayout` of the counter's 5 lines | 0.28 | 3.7 |
+
+What the probes show:
+- **Managed copies were slow.** Over 2048 bytes `Buffer.Memmove` calls `RuntimeImports.Memmove`, which was
+  `mono_gc_memmove_atomic`. With both pointers aligned, that copies 4-byte words through volatile pointers: about
+  350 MB/s. On xsdk the icall now calls `memmove` (newlib's), as CoreCLR's does. References don't go this way; they
+  move through `BulkMoveWithWriteBarrier`.
+- **Skia's blending is the big cost.** `SkRasterPipeline_opts.h` takes its scalar backend because the build is GCC,
+  not clang, and has no SSE or NEON; `build_skia.sh` also passes `-mno-altivec`. The scalar backend runs every pixel
+  through each stage one at a time in float. It also leaves out the lowp (16-bit) pipeline, which Skia uses for most
+  8888 blending when it has SIMD. A plain copy (Src) is near memcpy speed. Anything that blends or shades costs
+  40-680 ns a pixel.
+- **Text layout isn't the counter's cost.** It takes 3.7 ms.
+
+The headless platform adds two more costs:
+- Each render locks a new framebuffer (`HeadlessWindowImpl.Lock`), so nothing is kept between frames. Avalonia's
+  compositor then draws its retained layer over the whole new framebuffer, a SrcOver of a full frame (42 ms by the
+  probe).
+- With `Fps` at 1, the render timer still renders once a second inside `RunJobs`. In the slow scenes that's a
+  second render in nearly every frame.
+
+AvaloniaBench now presents straight from the framebuffer the headless window rendered into. That framebuffer is
+`HeadlessWindowImpl._lastRenderedFrame`, read once through reflection, so the frame isn't copied out first.
+
+The third devkit run was at 1080p with 8 s per scene, with the memmove change and no copy out:
+
+| Scene | fps (2nd run) | fps (3rd run) | Mean ms | Jobs ms | Render ms | Copy in ms | GPU ms |
+|---|---|---|---|---|---|---|---|
+| static | 5.8 | 7.9 | 126 | 55 | 61 | 3.4 | 2.1 |
+| spin | 8.4 | 10.0 | 100 | 15 | 76 | 3.4 | 2.2 |
+| slide | 2.3 | 2.6 | 388 | 74 | 296 | 3.4 | 1.9 |
+| fade | 1.1 | 1.1 | 942 | 326 | 582 | 3.5 | 1.8 |
+| scroll | 5.7 | 7.0 | 143 | 34 | 99 | 3.5 | 1.8 |
+| full | 1.3 | 1.3 | 747 | 251 | 469 | 3.5 | 1.6 |
+| dots | 5.8 | 7.1 | 141 | 28 | 103 | 3.5 | 1.8 |
+
+What's left would be cut by these two changes:
+1. **An Avalonia platform of xsdk's own**, in place of the headless one. Its framebuffer would be kept from frame to
+   frame (no layer drawn over a new one, no new allocation each render, no render timer). It could also be the
+   staging buffer the GPU copies from.
+2. **A SIMD backend for Skia's raster pipeline.** The Xenon has VMX, and that backend would bring the lowp pipeline
+   with it.
