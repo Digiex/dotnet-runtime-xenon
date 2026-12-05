@@ -94,12 +94,13 @@ static struct {
 	// Recorded once: the upload alone, and the upload and the quad over each swapchain image.
 	VkCommandBuffer upload;
 	VkCommandBuffer frames[MAX_IMAGES];
-	// The swapchain image last presented, for xenon_display_capture; MAX_IMAGES for none.
-	uint32_t presented;
+	// What the read-back buffer holds, for xenon_display_capture: 0 wide for nothing.
+	uint32_t captured_width;
+	uint32_t captured_height;
 	// The last frame's times, in microseconds: the rows copied in, the acquire, the GPU's work submitted and waited
 	// for, and the present.
 	uint32_t times_us[4];
-} display = { .presented = MAX_IMAGES };
+} display;
 
 static bool ok(const char *call, VkResult result)
 {
@@ -357,13 +358,14 @@ static VkResult create_swapchain(void)
 	return result;
 }
 
-// One subpass over a swapchain image, which the quad covers, so its old texels aren't loaded; and the pipeline.
+// One subpass over a swapchain image, cleared as vulkan4xenon's harness clears it, though the quad covers it; and the
+// pipeline. Made with or without a display, so Xenia makes them too; the framebuffers need the swapchain.
 static VkResult create_pipeline(void)
 {
 	const VkAttachmentDescription attachment = {
 		.format = VK_FORMAT_B8G8R8A8_UNORM,
 		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
 		.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
 		.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 		.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -384,19 +386,7 @@ static VkResult create_pipeline(void)
 		.pSubpasses = &subpass,
 	};
 	VkResult result = vkCreateRenderPass(display.device, &pass_info, NULL, &display.render_pass);
-	for (uint32_t i = 0; i < display.image_count && result == VK_SUCCESS; i++) {
-		const VkFramebufferCreateInfo framebuffer_info = {
-			.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-			.renderPass = display.render_pass,
-			.attachmentCount = 1,
-			.pAttachments = &display.views[i],
-			.width = SCREEN_WIDTH,
-			.height = SCREEN_HEIGHT,
-			.layers = 1,
-		};
-		result = vkCreateFramebuffer(display.device, &framebuffer_info, NULL, &display.framebuffers[i]);
-	}
-	if (result != VK_SUCCESS)
+	if (!ok("vkCreateRenderPass", result))
 		return result;
 	VkShaderModule modules[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	const VkShaderModuleCreateInfo vertex_info = {
@@ -489,6 +479,24 @@ done:
 	return result;
 }
 
+static VkResult create_framebuffers(void)
+{
+	VkResult result = VK_SUCCESS;
+	for (uint32_t i = 0; i < display.image_count && result == VK_SUCCESS; i++) {
+		const VkFramebufferCreateInfo framebuffer_info = {
+			.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+			.renderPass = display.render_pass,
+			.attachmentCount = 1,
+			.pAttachments = &display.views[i],
+			.width = SCREEN_WIDTH,
+			.height = SCREEN_HEIGHT,
+			.layers = 1,
+		};
+		result = vkCreateFramebuffer(display.device, &framebuffer_info, NULL, &display.framebuffers[i]);
+	}
+	return result;
+}
+
 static void transition(VkCommandBuffer commands, VkImage image, VkImageLayout from, VkImageLayout to)
 {
 	const VkImageMemoryBarrier barrier = {
@@ -548,11 +556,14 @@ static VkResult record_frames(void)
 			break;
 		display.frames[i] = commands;
 		record_upload(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		const VkClearValue black = { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } };
 		const VkRenderPassBeginInfo pass = {
 			.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
 			.renderPass = display.render_pass,
 			.framebuffer = display.framebuffers[i],
 			.renderArea = { { 0, 0 }, { SCREEN_WIDTH, SCREEN_HEIGHT } },
+			.clearValueCount = 1,
+			.pClearValues = &black,
 		};
 		const VkDeviceSize offset = 0;
 		vkCmdBeginRenderPass(commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
@@ -689,11 +700,19 @@ int xenon_display_open(int width, int height)
 		return result;
 	}
 	display.open = true;
+	if (!ok("pipeline", create_pipeline())) {
+		xenon_display_close();
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	// Both shaders should come from the bundle, compiled offline, none compiled here.
+	const V4xShaderCounts shaders = v4x_shader_counts();
+	printf("xenon_display: pipeline made; shaders compiled here %u, read from the cache %u\n",
+		(unsigned)shaders.compiled, (unsigned)shaders.read);
 	// The display, when there is one; without it, frames still go into the texture.
 	if (create_swapchain() != VK_SUCCESS) {
 		printf("xenon_display: no display; frames go into the texture alone\n");
 		display.image_count = 0;
-	} else if (!ok("pipeline", create_pipeline())) {
+	} else if (!ok("framebuffers", create_framebuffers())) {
 		xenon_display_close();
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
@@ -705,8 +724,10 @@ int xenon_display_open(int width, int height)
 }
 
 // Shows a frame: its rows, row_bytes apart, go into the texture, and the quad over the next swapchain image, which
-// is presented; 0, or a VkResult below 0.
-int xenon_display_present(const void *pixels, int row_bytes)
+// is presented; 0, or a VkResult below 0. With capture set, what the frame put on the swapchain image is read back
+// before it's presented, as vulkan4xenon's harness reads its images (or, without a display, the texture), for
+// xenon_display_capture; slow, as it reads the GPU's write-combined memory.
+int xenon_display_present(const void *pixels, int row_bytes, int capture)
 {
 	if (!display.open || !pixels || row_bytes < (int)(display.width * TEXEL_BYTES))
 		return VK_ERROR_INITIALIZATION_FAILED;
@@ -725,6 +746,14 @@ int xenon_display_present(const void *pixels, int row_bytes)
 	if (!ok("frame submit", result))
 		return result;
 	uint64_t drawn = now_us();
+	if (capture) {
+		display.captured_width = 0;
+		result = run_once(record_readback, display.swapchain ? &display.images[index] : NULL);
+		if (!ok("read-back", result))
+			return result;
+		display.captured_width = display.swapchain ? SCREEN_WIDTH : display.width;
+		display.captured_height = display.swapchain ? SCREEN_HEIGHT : display.height;
+	}
 	if (display.swapchain) {
 		const VkPresentInfoKHR present = {
 			.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -735,7 +764,6 @@ int xenon_display_present(const void *pixels, int row_bytes)
 		result = vkQueuePresentKHR(display.queue, &present);
 		if (!ok("vkQueuePresentKHR", result))
 			return result;
-		display.presented = index;
 	}
 	uint64_t presented = now_us();
 	display.times_us[0] = (uint32_t)(copied - start);
@@ -745,21 +773,14 @@ int xenon_display_present(const void *pixels, int row_bytes)
 	return VK_SUCCESS;
 }
 
-// Reads back what the screen shows, the swapchain image last presented, 1280x720; or, without a display, the
-// texture, the last frame as the GPU holds it. Into pixels, B8G8R8A8 rows tightly packed; how many texels a row, or
-// a VkResult below 0.
+// What the last present with capture set read back: the swapchain image it presented, 1280x720, or, without a
+// display, the texture. Into pixels, B8G8R8A8 rows tightly packed; how many texels a row, or a VkResult below 0.
 int xenon_display_capture(void *pixels)
 {
-	if (!display.open || !pixels)
+	if (!display.open || !pixels || !display.captured_width)
 		return VK_ERROR_INITIALIZATION_FAILED;
-	const bool screen = display.swapchain && display.presented < display.image_count;
-	VkResult result = run_once(record_readback, screen ? &display.images[display.presented] : NULL);
-	if (!ok("read-back", result))
-		return result;
-	const uint32_t width = screen ? SCREEN_WIDTH : display.width;
-	const uint32_t height = screen ? SCREEN_HEIGHT : display.height;
-	memcpy(pixels, display.readback_bytes, (size_t)width * height * TEXEL_BYTES);
-	return (int)width;
+	memcpy(pixels, display.readback_bytes, (size_t)display.captured_width * display.captured_height * TEXEL_BYTES);
+	return (int)display.captured_width;
 }
 
 // The last frame's times in microseconds: the rows copied in, the acquire, the GPU's work, the present.
@@ -802,7 +823,7 @@ void xenon_display_close(void)
 	if (display.surface)
 		vkDestroySurfaceKHR(display.instance, display.surface, NULL);
 	vkDestroyInstance(display.instance, NULL);
-	display = (typeof(display)){ .presented = MAX_IMAGES };
+	memset(&display, 0, sizeof display);
 }
 
 // Controller 0's buttons (xsdk/kernel.h's INPUT_GAMEPAD_*), or -1 when it isn't connected.

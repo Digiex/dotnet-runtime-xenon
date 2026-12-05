@@ -29,7 +29,7 @@ public static class AvaloniaXenon
     const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
 
     [DllImport("__Internal")] static extern int xenon_display_open(int width, int height);
-    [DllImport("__Internal")] static extern int xenon_display_present(IntPtr pixels, int rowBytes);
+    [DllImport("__Internal")] static extern int xenon_display_present(IntPtr pixels, int rowBytes, int capture);
     [DllImport("__Internal")] static extern int xenon_display_capture(byte[] pixels);
     [DllImport("__Internal")] static extern void xenon_display_times(uint[] timesUs);
     [DllImport("__Internal")] static extern void xenon_display_close();
@@ -98,11 +98,12 @@ public static class AvaloniaXenon
         Console.WriteLine($"frame {width}x{height} -> {path}");
     }
 
-    // Presents a frame Avalonia drew; the times of the copy in, the acquire, the GPU's work and the present.
-    static bool Present(WriteableBitmap frame, uint[] times)
+    // Presents a frame Avalonia drew, read back first with capture (xenon_display_capture); the times of the copy in,
+    // the acquire, the GPU's work and the present.
+    static bool Present(WriteableBitmap frame, uint[] times, bool capture = false)
     {
         using ILockedFramebuffer buffer = frame.Lock();
-        int result = xenon_display_present(buffer.Address, buffer.RowBytes);
+        int result = xenon_display_present(buffer.Address, buffer.RowBytes, capture ? 1 : 0);
         if (result != 0)
             Console.WriteLine($"xenon_display_present returned {result}");
         xenon_display_times(times);
@@ -167,7 +168,7 @@ public static class AvaloniaXenon
         // The frame through the GPU and back: the screen shows what Avalonia drew, texel for texel.
         var times = new uint[4];
         byte[] captured = new byte[Width * Height * TexelBytes], drawn = new byte[captured.Length];
-        Check("a frame presented", Present(frame, times));
+        Check("a frame presented", Present(frame, times, capture: true));
         int width = xenon_display_capture(captured);
         Check($"{shown} read back", width == Width);
         int differences = Differences(frame, captured, drawn);
@@ -232,8 +233,7 @@ public static class AvaloniaXenon
             Console.WriteLine($"live: {frames} frames in {live.ElapsedMilliseconds} ms, {frames / live.Elapsed.TotalSeconds:F1} fps; " +
                 $"a frame's drawing {drawUs / frames} us, copy in {presentUs[0] / (ulong)frames} us, acquire {presentUs[1] / (ulong)frames} us, " +
                 $"GPU {presentUs[2] / (ulong)frames} us, present {presentUs[3] / (ulong)frames} us");
-            width = xenon_display_capture(captured);
-            if (width == Width)
+            if (Present(frame, times, capture: true) && xenon_display_capture(captured) == Width)
                 SaveRaw(Path.Combine(outFolder, "presented_last.raw"), Width, Height, captured);
         }
         frame?.Dispose();
