@@ -1,0 +1,483 @@
+// How fast Avalonia animates on the console: scenes run for <seconds> each, drawn by the stock headless platform with
+// Skia on the CPU and put on the screen by tests/xenon_display.c, as tests/AvaloniaXenon.cs does. A counter in the top
+// right corner, drawn by Avalonia in every frame, shows the frame rate over the last second, the last frame's time and
+// where it went; after the scenes, a table of every scene's results shows for <seconds>. The same numbers go to the
+// log. A skips to the next scene and BACK ends the run.
+//
+// The headless platform's render timer runs on a stopwatch, so Avalonia's animations move at their own speed however
+// fast frames come; the scenes driven from code here take the time from a stopwatch too.
+//
+// Built with AvaloniaScene.cs (its SceneApp and Build) and AVALONIA_XENON, linked with xenon_display.c
+// (Run-Smoke -V4X -Extra xenon_display.c,xenon_display_shaders.c). Arguments: the out folder (a last frame of every
+// scene goes there as <scene>.raw) and the seconds a scene runs (default 8).
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Avalonia;
+using Avalonia.Animation;
+using Avalonia.Controls;
+using Avalonia.Controls.Shapes;
+using Avalonia.Headless;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Styling;
+using Avalonia.Threading;
+
+public static class AvaloniaBench
+{
+    const int Width = 1280, Height = 720, TexelBytes = 4;
+    const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
+    // xsdk/kernel.h's INPUT_GAMEPAD_* buttons.
+    const int Back = 0x0020, A = 0x1000;
+
+    [DllImport("__Internal")] static extern int xenon_display_open(int width, int height);
+    [DllImport("__Internal")] static extern int xenon_display_present(IntPtr pixels, int rowBytes, int capture);
+    [DllImport("__Internal")] static extern int xenon_display_capture(byte[] pixels);
+    [DllImport("__Internal")] static extern void xenon_display_times(uint[] timesUs);
+    [DllImport("__Internal")] static extern void xenon_display_close();
+    [DllImport("__Internal")] static extern int xenon_pad_buttons();
+
+    sealed class Scene
+    {
+        public string Name;
+        public string What;
+        public Func<Control> Build;
+        // Called each frame with the scene's seconds so far, for scenes driven from code.
+        public Action<double> Update;
+        // Avalonia animations the scene starts on its controls, stopped as it ends.
+        public Action<Control, CancellationToken> Animate;
+    }
+
+    // One scene's frames: whole frame times in milliseconds, and the sums of each part in microseconds.
+    sealed class Result
+    {
+        public string Name;
+        public readonly List<double> FrameMs = new();
+        public double Seconds;
+        public long JobsUs, RenderUs, CopyUs, AcquireUs, GpuUs, PresentUs;
+        public int Frames => FrameMs.Count;
+        public double Fps => Frames / Seconds;
+        public double Percentile(double p)
+        {
+            if (Frames == 0)
+                return 0;
+            var sorted = FrameMs.OrderBy(x => x).ToList();
+            return sorted[Math.Min(Frames - 1, (int)(p * Frames))];
+        }
+    }
+
+    static Animation Loop(double seconds, AvaloniaProperty property, object from, object to, bool alternate = false) => new Animation
+    {
+        Duration = TimeSpan.FromSeconds(seconds),
+        IterationCount = IterationCount.Infinite,
+        PlaybackDirection = alternate ? PlaybackDirection.Alternate : PlaybackDirection.Normal,
+        Children =
+        {
+            new KeyFrame { Cue = new Cue(0), Setters = { new Setter(property, from) } },
+            new KeyFrame { Cue = new Cue(1), Setters = { new Setter(property, to) } },
+        },
+    };
+
+    static IBrush Gradient(Color from, Color to) => new LinearGradientBrush
+    {
+        StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+        EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
+        GradientStops = { new GradientStop(from, 0), new GradientStop(to, 1) },
+    };
+
+    static Border Card(string title, double width, double height, Color from, Color to) => new Border
+    {
+        Width = width,
+        Height = height,
+        CornerRadius = new CornerRadius(12),
+        Padding = new Thickness(16),
+        Background = Gradient(from, to),
+        BoxShadow = BoxShadows.Parse("0 4 12 0 #80000000"),
+        Child = new StackPanel
+        {
+            Spacing = 6,
+            Children =
+            {
+                new TextBlock { Text = title, Foreground = Brushes.White, FontSize = 20 },
+                new TextBlock { Text = "Rounded, gradient, shadow", Foreground = Brushes.White },
+            },
+        },
+    };
+
+    static Color Hue(double degrees)
+    {
+        double h = ((degrees % 360) + 360) % 360 / 60, x = 1 - Math.Abs(h % 2 - 1);
+        (double r, double g, double b) = h < 1 ? (1.0, x, 0.0) : h < 2 ? (x, 1.0, 0.0) : h < 3 ? (0.0, 1.0, x) : h < 4 ? (0.0, x, 1.0) : h < 5 ? (x, 0.0, 1.0) : (1.0, 0.0, x);
+        return Color.FromRgb((byte)(r * 255), (byte)(g * 255), (byte)(b * 255));
+    }
+
+    static List<Scene> Scenes()
+    {
+        var scenes = new List<Scene>();
+
+        // The controls of tests/AvaloniaScene.cs standing still: only the counter changes.
+        scenes.Add(new Scene { Name = "static", What = "the control scene standing still", Build = AvaloniaScene.Build });
+
+        // Small parts of the screen change: squares turning, each a RotateTransform animated by Avalonia.
+        scenes.Add(new Scene
+        {
+            Name = "spin",
+            What = "8 squares turning (Avalonia animations)",
+            Build = () =>
+            {
+                var row = new WrapPanel { Margin = new Thickness(40, 120, 40, 0), ItemWidth = 150, ItemHeight = 150 };
+                for (int i = 0; i < 8; i++)
+                    row.Children.Add(new Border
+                    {
+                        Width = 100,
+                        Height = 100,
+                        CornerRadius = new CornerRadius(16),
+                        Background = new SolidColorBrush(Hue(i * 45)),
+                        RenderTransform = new RotateTransform(),
+                    });
+                return row;
+            },
+            Animate = (root, token) =>
+            {
+                int i = 0;
+                foreach (Control square in ((Panel)root).Children)
+                    _ = Loop(1.5 + 0.25 * i++, RotateTransform.AngleProperty, 0d, 360d).RunAsync(square, token);
+            },
+        });
+
+        // Cards sliding back and forth across the screen, TranslateTransforms animated by Avalonia.
+        scenes.Add(new Scene
+        {
+            Name = "slide",
+            What = "5 cards sliding (Avalonia animations)",
+            Build = () =>
+            {
+                var column = new StackPanel { Spacing = 16, Margin = new Thickness(40, 40, 0, 0) };
+                for (int i = 0; i < 5; i++)
+                    column.Children.Add(new Border
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        RenderTransform = new TranslateTransform(),
+                        Child = Card($"Card {i + 1}", 300, 104, Hue(120 + i * 30), Color.FromRgb(0x1E, 0x3A, 0x8A)),
+                    });
+                return column;
+            },
+            Animate = (root, token) =>
+            {
+                int i = 0;
+                foreach (Control card in ((Panel)root).Children)
+                    _ = Loop(2 + 0.3 * i++, TranslateTransform.XProperty, 0d, 860d, alternate: true).RunAsync(card, token);
+            },
+        });
+
+        // A large part of the screen blending: a big card's opacity going up and down.
+        scenes.Add(new Scene
+        {
+            Name = "fade",
+            What = "an 800x440 card fading (Avalonia animation)",
+            Build = () => new Border
+            {
+                Margin = new Thickness(0, 60, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Child = Card("Fading", 800, 440, Color.FromRgb(0x10, 0x7C, 0x10), Color.FromRgb(0x1E, 0x3A, 0x8A)),
+            },
+            Animate = (root, token) => _ = Loop(1.5, Visual.OpacityProperty, 0.1, 1.0, alternate: true).RunAsync(root, token),
+        });
+
+        // Text moving: a long list scrolling at 240 pixels a second, set from code.
+        ScrollViewer scroller = null;
+        scenes.Add(new Scene
+        {
+            Name = "scroll",
+            What = "a 300-row list scrolling 240 px/s",
+            Build = () =>
+            {
+                var rows = new StackPanel { Spacing = 2 };
+                for (int i = 0; i < 300; i++)
+                    rows.Children.Add(new DockPanel
+                    {
+                        Height = 36,
+                        Background = i % 2 == 0 ? Brushes.WhiteSmoke : Brushes.White,
+                        Children =
+                        {
+                            new Border { Width = 24, Height = 24, Margin = new Thickness(8, 0), CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Hue(i * 7)) },
+                            new TextBlock { Text = $"Row {i + 1}: The quick brown fox jumps over the lazy dog", VerticalAlignment = VerticalAlignment.Center, FontSize = 16 },
+                        },
+                    });
+                scroller = new ScrollViewer { Content = rows, Margin = new Thickness(40, 20, 420, 20) };
+                return scroller;
+            },
+            Update = t => scroller.Offset = new Vector(0, t * 240 % Math.Max(1, scroller.Extent.Height - scroller.Viewport.Height)),
+        });
+
+        // Every pixel changing: the whole window's gradient turning through the hues, set from code.
+        LinearGradientBrush wash = null;
+        scenes.Add(new Scene
+        {
+            Name = "full",
+            What = "the whole window's gradient changing",
+            Build = () =>
+            {
+                wash = (LinearGradientBrush)Gradient(Hue(0), Hue(120));
+                return new Border
+                {
+                    Background = wash,
+                    Child = new TextBlock { Text = "Every pixel, every frame", FontSize = 48, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+                };
+            },
+            Update = t =>
+            {
+                wash.GradientStops[0].Color = Hue(t * 90);
+                wash.GradientStops[1].Color = Hue(t * 90 + 120);
+            },
+        });
+
+        // Many small things moving: 120 dots on circles, their TranslateTransforms set from code.
+        var dots = new List<(TranslateTransform move, double phase, double radius)>();
+        scenes.Add(new Scene
+        {
+            Name = "dots",
+            What = "120 dots circling",
+            Build = () =>
+            {
+                dots.Clear();
+                var canvas = new Canvas();
+                for (int i = 0; i < 120; i++)
+                {
+                    var move = new TranslateTransform();
+                    var dot = new Ellipse { Width = 20, Height = 20, Fill = new SolidColorBrush(Hue(i * 3)), RenderTransform = move };
+                    Canvas.SetLeft(dot, 120 + i % 12 * 80);
+                    Canvas.SetTop(dot, 80 + i / 12 * 58);
+                    canvas.Children.Add(dot);
+                    dots.Add((move, i * 0.37, 12 + i % 5 * 4));
+                }
+                return canvas;
+            },
+            Update = t =>
+            {
+                foreach ((TranslateTransform move, double phase, double radius) in dots)
+                {
+                    move.X = radius * Math.Cos(t * 3 + phase);
+                    move.Y = radius * Math.Sin(t * 3 + phase);
+                }
+            },
+        });
+        return scenes;
+    }
+
+    static TextBlock Hud(out Border box)
+    {
+        var text = new TextBlock { Foreground = Brushes.White, FontSize = 16, LineHeight = 22 };
+        box = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 16, 16, 0),
+            Padding = new Thickness(12, 8),
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(0xC0, 0, 0, 0)),
+            Width = 380,
+            Child = text,
+        };
+        return text;
+    }
+
+    static Control Table(List<Result> results)
+    {
+        var grid = new Grid { Margin = new Thickness(60, 40), HorizontalAlignment = HorizontalAlignment.Left };
+        string[] headers = { "Scene", "fps", "Mean ms", "95% ms", "Max ms", "Render ms", "Jobs ms" };
+        foreach (string _ in headers)
+            grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+        for (int row = 0; row <= results.Count + 1; row++)
+            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        void Cell(int row, int column, string text, bool bold = false)
+        {
+            var block = new TextBlock { Text = text, FontSize = 22, Margin = new Thickness(0, 6, 36, 6), FontWeight = bold ? FontWeight.Bold : FontWeight.Normal };
+            Grid.SetRow(block, row);
+            Grid.SetColumn(block, column);
+            grid.Children.Add(block);
+        }
+        Cell(0, 0, "Results", true);
+        for (int c = 0; c < headers.Length; c++)
+            Cell(1, c, headers[c], true);
+        for (int i = 0; i < results.Count; i++)
+        {
+            Result r = results[i];
+            int f = Math.Max(1, r.Frames);
+            Cell(i + 2, 0, r.Name);
+            Cell(i + 2, 1, r.Fps.ToString("F1"));
+            Cell(i + 2, 2, r.FrameMs.DefaultIfEmpty(0).Average().ToString("F1"));
+            Cell(i + 2, 3, r.Percentile(0.95).ToString("F1"));
+            Cell(i + 2, 4, r.FrameMs.DefaultIfEmpty(0).Max().ToString("F1"));
+            Cell(i + 2, 5, (r.RenderUs / f / 1000.0).ToString("F1"));
+            Cell(i + 2, 6, (r.JobsUs / f / 1000.0).ToString("F1"));
+        }
+        return grid;
+    }
+
+    static void SaveRaw(string path, byte[] pixels)
+    {
+        using var file = File.Create(path);
+        Span<byte> header = stackalloc byte[12];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header, Width);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.Slice(4), Height);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.Slice(8), 6);
+        file.Write(header);
+        file.Write(pixels, 0, Width * Height * TexelBytes);
+    }
+
+    public static int Main(string[] args)
+    {
+        string outFolder = args.Length > 0 ? args[0] : ".";
+        double seconds = args.Length > 1 ? double.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture) : 8;
+        Directory.CreateDirectory(outFolder);
+        AppBuilder.Configure<SceneApp>()
+            .UseSkia()
+            .UseHarfBuzz()
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false, FrameBufferFormat = PixelFormat.Bgra8888 })
+            .WithInterFont()
+            .With(new FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
+            .LogToTextWriter(Console.Out, Avalonia.Logging.LogEventLevel.Warning)
+            .SetupWithoutStarting();
+        Dispatcher.UIThread.UnhandledException += (_, e) => Console.WriteLine($"dispatcher: {e.Exception}");
+
+        var stage = new Panel();
+        TextBlock hud = Hud(out Border hudBox);
+        var window = new Window { Width = Width, Height = Height, Background = Brushes.White, Content = new Panel { Children = { stage, hudBox } } };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        WriteableBitmap frame = null;
+        for (int tick = 0; frame == null && tick < 20; tick++)
+        {
+            frame = window.CaptureRenderedFrame();
+            Dispatcher.UIThread.RunJobs();
+        }
+        if (frame == null)
+        {
+            Console.WriteLine("FAIL: no frame");
+            return 1;
+        }
+        int opened = xenon_display_open(Width, Height);
+        Console.WriteLine($"xenon_display_open: {opened}");
+        if (opened != OpenedWithDisplay && opened != OpenedWithoutDisplay)
+        {
+            Console.WriteLine("FAIL: no GPU");
+            return 1;
+        }
+
+        var times = new uint[4];
+        byte[] captured = new byte[Width * Height * TexelBytes];
+        var results = new List<Result>();
+        var recent = new Queue<double>();
+        var clock = Stopwatch.StartNew();
+        int previous = Math.Max(xenon_pad_buttons(), 0);
+        bool quit = false;
+        List<Scene> scenes = Scenes();
+        // The scenes, then the table of results as one more screen whose frames aren't counted.
+        for (int index = 0; index <= scenes.Count && !quit; index++)
+        {
+            bool table = index == scenes.Count;
+            Scene scene = table ? null : scenes[index];
+            var result = new Result { Name = table ? "results" : scene.Name };
+            var cancel = new CancellationTokenSource();
+            Control root = table ? Table(results) : scene.Build();
+            stage.Children.Clear();
+            stage.Children.Add(root);
+            hudBox.IsVisible = !table;
+            scene?.Animate?.Invoke(root, cancel.Token);
+            Console.WriteLine(table ? "results screen" : $"scene {scene.Name}: {scene.What}");
+            var sceneClock = Stopwatch.StartNew();
+            double last = clock.Elapsed.TotalMilliseconds;
+            bool skip = false;
+            var part = new Stopwatch();
+            while (sceneClock.Elapsed.TotalSeconds < seconds && !skip)
+            {
+                int buttons = xenon_pad_buttons();
+                if (buttons >= 0)
+                {
+                    int pressed = buttons & ~previous;
+                    previous = buttons;
+                    quit = (pressed & Back) != 0;
+                    skip = quit || (pressed & A) != 0;
+                }
+                part.Restart();
+                scene?.Update?.Invoke(sceneClock.Elapsed.TotalSeconds);
+                if (!table && result.Frames > 0)
+                {
+                    double now = clock.Elapsed.TotalMilliseconds;
+                    while (recent.Count > 0 && now - recent.Peek() > 1000)
+                        recent.Dequeue();
+                    Result r = result;
+                    int f = r.Frames;
+                    hud.Text = $"{recent.Count} fps    frame {r.FrameMs[^1]:F1} ms\n" +
+                        $"jobs {r.JobsUs / f / 1000.0:F1}  render {r.RenderUs / f / 1000.0:F1}  copy {r.CopyUs / f / 1000.0:F1}\n" +
+                        $"GPU {r.GpuUs / f / 1000.0:F1}  present {(r.AcquireUs + r.PresentUs) / f / 1000.0:F1} ms (means)\n" +
+                        $"{index + 1}/{scenes.Count} {scene.Name}: {seconds - sceneClock.Elapsed.TotalSeconds:F0} s left\n" +
+                        "A next scene, BACK quit";
+                }
+                Dispatcher.UIThread.RunJobs();
+                long jobsUs = part.Elapsed.Ticks / 10;
+                part.Restart();
+                // Each capture is a new bitmap in memory of its own, which the GC doesn't count: disposed at once.
+                frame?.Dispose();
+                frame = window.CaptureRenderedFrame();
+                long renderUs = part.Elapsed.Ticks / 10;
+                if (frame == null)
+                {
+                    Console.WriteLine("FAIL: no frame");
+                    quit = true;
+                    break;
+                }
+                bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
+                using (ILockedFramebuffer buffer = frame.Lock())
+                {
+                    int presented = xenon_display_present(buffer.Address, buffer.RowBytes, lastOfScene ? 1 : 0);
+                    if (presented != 0)
+                    {
+                        Console.WriteLine($"FAIL: xenon_display_present returned {presented}");
+                        quit = true;
+                        break;
+                    }
+                }
+                xenon_display_times(times);
+                if (lastOfScene && xenon_display_capture(captured) == Width)
+                    SaveRaw(System.IO.Path.Combine(outFolder, scene.Name + ".raw"), captured);
+                double end = clock.Elapsed.TotalMilliseconds;
+                if (!table)
+                {
+                    result.FrameMs.Add(end - last);
+                    result.JobsUs += jobsUs;
+                    result.RenderUs += renderUs;
+                    result.CopyUs += times[0];
+                    result.AcquireUs += times[1];
+                    result.GpuUs += times[2];
+                    result.PresentUs += times[3];
+                    recent.Enqueue(end);
+                }
+                last = end;
+            }
+            cancel.Cancel();
+            result.Seconds = sceneClock.Elapsed.TotalSeconds;
+            if (table)
+                break;
+            results.Add(result);
+            int n = Math.Max(1, result.Frames);
+            Console.WriteLine($"  {result.Frames} frames in {result.Seconds:F1} s, {result.Fps:F1} fps; frame mean {result.FrameMs.DefaultIfEmpty(0).Average():F1} ms, " +
+                $"95% {result.Percentile(0.95):F1} ms, max {result.FrameMs.DefaultIfEmpty(0).Max():F1} ms; " +
+                $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, copy {result.CopyUs / n} us, " +
+                $"acquire {result.AcquireUs / n} us, GPU {result.GpuUs / n} us, present {result.PresentUs / n} us");
+            recent.Clear();
+        }
+        frame?.Dispose();
+        xenon_display_close();
+        Console.WriteLine($"PASS {results.Count} scenes");
+        return 0;
+    }
+}

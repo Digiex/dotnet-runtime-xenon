@@ -87,3 +87,30 @@ The XDK's `xbcapture.exe /X:<console> file.bmp` saves the front buffer at the ou
   black. So a capture shows what the display reads from memory, not what reaches the screen.
 - **At 720p** its image came out enlarged and banded, while the frame read back on the console was whole and the TV
   showed it right. So treat its 720p captures as the tool's own artefact.
+
+## AvaloniaBench on the devkit, 1080p output (2026-12-05)
+
+The first run had 8 s per scene. The 1280x720 frames were scaled to 1920x1080, and the times are the console's. Means
+are per frame; render is `CaptureRenderedFrame`, which is Skia drawing plus the frame's copy out; jobs is
+`Dispatcher.UIThread.RunJobs`.
+
+| Scene | Frames | fps | Mean ms | 95% ms | Jobs ms | Render ms | Copy in ms | GPU ms |
+|---|---|---|---|---|---|---|---|---|
+| static | 49 | 5.9 | 170 | 213 | 140 | 19 | 3.4 | 1.8 |
+| spin (Avalonia animations) | 3 | 0.3 | 2860 | 2988 | 50 | 2716 | 3.6 | 1.8 |
+| slide (Avalonia animations) | 1 | 0.1 | 11862 | — | 81 | 11509 | 3.6 | 1.4 |
+| fade (Avalonia animation) | 1 | 0.0 | 23695 | — | 403 | 23028 | 3.6 | 2.1 |
+| scroll | 44 | 5.3 | 189 | 184 | 137 | 41 | 3.4 | 1.8 |
+| full | 11 | 1.3 | 781 | 1025 | 723 | 29 | 3.4 | 2.1 |
+| dots | 48 | 5.8 | 174 | 185 | 130 | 32 | 3.4 | 1.9 |
+
+Every scene drew, and the run ended with exit 0.
+
+- **The scenes that Avalonia's `Animation` drives take seconds a frame, nearly all in render.** The same kinds of
+  change set from code are far cheaper. For example, `dots` moves 120 TranslateTransforms from code and renders in
+  32 ms. Xenia shows the same pattern (spin 1.6 s of render a frame, full 18 ms), so the cause is in the work done,
+  not the console. What that work is isn't known yet.
+- **Jobs is the bigger part of every other scene**: 130-140 ms where only the counter's text or a few transforms
+  change, and 723 ms in `full`. AvaloniaXenon's live loop did all of a frame in 81 ms. Whether jobs renders a frame
+  of its own (the headless render timer firing inside `RunJobs`) as well as `CaptureRenderedFrame` isn't checked.
+- **The GPU side stays small**: the copy in is 3.4 ms, the GPU 1.8-2.1 ms, and present a few ms.

@@ -1,0 +1,135 @@
+# Building and running the xsdk port
+
+How the runtime, the native libraries and the test titles under `tests/` are built, staged and run, in Xenia and on a
+console. CONSOLE.md has what the console runs found.
+
+## What's needed
+
+- **WSL Ubuntu-24.04** (or Linux), with xsdk checked out and built (`make`) at `~/xsdk` and its GCC at `~/xsdk-gcc`
+  (xsdk's `tools/toolchain/build.sh`).
+- **Git:** commit in this repository through WSL's git, not Windows git.
+- **The repository's own SDK** (`.dotnet\`, from `build.cmd` or `dotnet.cmd`) on Windows, for the managed side.
+- **For Avalonia:** SkiaSharp's native halves (`build_skia.sh`) and vulkan4xenon, built with its `make` at
+  `~/build/vulkan4xenon`.
+- **For crypto:** OpenSSL (`build_openssl.sh`).
+
+## The native side, in WSL
+
+| Step | Command | Output |
+|---|---|---|
+| The runtime | `XSDK=~/xsdk bash src/mono/xsdk/build.sh` | `~/build/dotnet-xenon-mono/` (`libmonosgen-2.0.a`, `System.Native`, the crypto shim when OpenSSL is there) |
+| Skia and HarfBuzz | `XSDK=~/xsdk bash src/mono/xsdk/build_skia.sh <mono/skia source>` | `~/build/skia-xsdk/` |
+| OpenSSL | `bash src/mono/xsdk/build_openssl.sh <openssl source>` | `~/build/openssl-xsdk/` |
+| A title | `TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | `~/build/dotnet-xenon-mono/link_check.elf` |
+| Its XEX | `python3 ~/xsdk/tools/elf2xex.py link_check.elf <stage>/default.xex` | the XEX |
+
+The scripts' headers describe their options. `link_check.sh` takes these:
+- `SKIA=1` links Skia and HarfBuzz;
+- `V4X=1` links vulkan4xenon;
+- `CRYPTO=1` links OpenSSL and the crypto shim;
+- `EXTRA='a.c b.c'` adds a check's native half from `tests/`.
+
+An Avalonia title is `host.c` with `SKIA=1 V4X=1 EXTRA='xenon_display.c xenon_display_shaders.c'`.
+
+`host.c` is the one host for managed tests. It starts the runtime over the assemblies beside the XEX, then runs the
+app that `app.txt` names: the first line is the app's name, and each later line is one of Main's arguments.
+
+## The managed side, on Windows
+
+A test app is compiled from `tests/*.cs` against the repository's reference assemblies. It goes into a stage folder
+with `System.Private.CoreLib` and the linux-ppc builds of the libraries it uses; each library is built with the
+repository's SDK where it's missing. NuGet packages' DLLs, Avalonia's among them, are copied in as they are, from a
+PC build of `tests/AvaloniaScene.cs` (Avalonia 12.2.1, headless, Skia, the Simple theme and Inter).
+
+The workspace's `Stage-Managed.ps1` does this. It takes these parameters:
+- `-Source`: the C# files;
+- `-App`: the app's name;
+- `-Defines`: preprocessor symbols;
+- `-Arguments`: written to `app.txt`;
+- `-Assemblies`: the NuGet DLLs;
+- `-References`: the reference assemblies to compile against;
+- `-Stage`: the folder.
+
+`Run-Smoke.ps1` relinks a title through `link_check.sh`, packs it into the stage as `default.xex`, runs it in
+headless Xenia, and prints `default.log`. With `-NoBuild` it skips the runtime build and only relinks.
+
+AvaloniaXenon, for example:
+
+```powershell
+$dlls = Get-ChildItem .\avalonia-pc\bin\Release\net10.0 -Filter *.dll | ? Name -ne 'AvaloniaScene.dll' | % FullName
+.\Stage-Managed.ps1 -Source AvaloniaScene.cs,AvaloniaXenon.cs -App AvaloniaXenon -Defines AVALONIA_XENON -Stage $stage `
+    -Arguments '/game:/out','15' -Assemblies $dlls -References System.Runtime,System.Console,System.Runtime.InteropServices,`
+System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentModel,System.ComponentModel.Primitives,System.Memory
+.\Run-Smoke.ps1 -Title host.c -NoBuild -Skia -V4X -Extra xenon_display.c,xenon_display_shaders.c -Stage $stage -Seconds 560 -IdleSeconds 240
+```
+
+AvaloniaBench is built the same way, with these changes:
+- `-Source AvaloniaScene.cs,AvaloniaBench.cs -App AvaloniaBench`;
+- `System.Linq` and `System.Threading` added to `-References`;
+- the arguments are the out folder and the seconds each scene runs.
+
+Xenia runs need `--writable_code_segments=true` for the JIT. Treat Xenia's timings and pixels as Xenia's: it doesn't
+check alignment, model GPU time or need a real display (CONSOLE.md).
+
+## On a devkit
+
+The devkit takes XEXes re-packed as devkit ones:
+
+```
+xextool -r a -m d -o <devkit stage>\default.xex <stage>\default.xex
+```
+
+The workspace's `devkit_stage.py` runs a whole stage over XBDM:
+
+```
+python devkit_stage.py <console> <devkit stage> <remote name> <local out folder>
+```
+
+It does the following:
+1. reboots the console;
+2. sends every file to `HDD:\XSDK\<remote name>\`;
+3. reboots again and starts `default.xex` with `magicboot` at once;
+4. waits for `default.log` to show the exit;
+5. fetches the log and the `out` folder.
+
+The second reboot matters: a title started about a minute after a reboot left a 1080p TV black (CONSOLE.md).
+
+Some limits and tools:
+- **Long file names:** FATX names stop at 42 characters, so longer ones are skipped.
+- **Kernel stops:** the devkit kernel stops a title where retail goes on ("Invalid handle specified"). The workspace's
+  `rip_go.py` resumes it.
+- **Screen captures:** `xbcapture.exe /X:<console> f.bmp` saves the front buffer. Run it with `MSYS_NO_PATHCONV=1`
+  from Git Bash.
+
+## The tests
+
+| App | What it does | Native half |
+|---|---|---|
+| `Hello.cs`, the regression and ABI checks | runtime phases | `link_check.c`, `native_*.c` |
+| `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
+| `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
+| `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |
+| `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table | `xenon_display.c` |
+
+AvaloniaBench runs seven scenes, each for the given seconds:
+1. `static`: AvaloniaScene's controls standing still;
+2. `spin`: 8 squares turning;
+3. `slide`: 5 cards sliding;
+4. `fade`: an 800x440 card fading;
+5. `scroll`: a 300-row list scrolling;
+6. `full`: the whole window's gradient changing;
+7. `dots`: 120 dots circling.
+
+`spin`, `slide` and `fade` move by Avalonia animations, and the other changes are driven from code. The counter in the
+top right is drawn by Avalonia in every frame. It shows the frame rate over the last second, the last frame's time and
+the means of each part:
+- jobs: `Dispatcher.UIThread.RunJobs`, which is layout, animation and input;
+- render: `CaptureRenderedFrame`, which is Skia drawing plus the frame's copy out;
+- copy: the rows into the staging buffer;
+- GPU;
+- acquire and present.
+
+The log has the same numbers per scene, plus the 95th percentile and the longest frame. Each scene's last frame is
+written to `out/<scene>.raw`.
+
+A skips to the next scene and BACK ends the run.
