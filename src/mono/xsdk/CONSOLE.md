@@ -249,7 +249,71 @@ What changed:
   opacity, and Skia's scalar raster pipeline takes 230-640 ms for them. `full`'s whole-frame gradient alone is about
   the 623 ms the gradient probe takes.
 
-`static.raw` wasn't written on the console (the other six were); not looked into yet.
+`static.raw` wasn't written on the console (the other six were). The fifth run (below) wrote all seven.
 
 The next big step is the second change from the list above: **a VMX backend for Skia's raster pipeline**, with lowp.
 The copy in (3 ms) could also go, if the framebuffer were the buffer the GPU reads.
+
+### Skia's raster pipeline on VMX (2026-12-05)
+
+`skia-xsdk.patch` now gives `SkRasterPipeline_opts.h` a VMX backend (`JUMPER_IS_VMX`), chosen when GCC builds with
+AltiVec on. `build_skia.sh` builds Skia with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize` (BUILDING.md).
+It's highp only: four float lanes, the eight colour channels in v2-v9. The backend:
+- **Types:** GCC's generic vectors, through AltiVec's intrinsics (`vec_madd`, `vec_sel`, `vec_re`, `vec_rsqrte`,
+  `vec_floor`, `vec_perm`). Upstream Skia's GCC spellings fill the gaps: splats (`F_`, `I32_`, `U32_`) and
+  float-operand overloads.
+- **Integer multiplies:** VMX128 has none. The integer multiplies (the gather index, SkSL's `mul_n_ints`, the mirror
+  tile's bias) go lane by lane. So do SkVx's integer `operator*` and skcms's `clut` index, which also emit dropped
+  instructions under `-maltivec`.
+- **Division:** AltiVec has no vector divide, and GCC splits one into four `fdivs` through memory, a load-hit-store
+  each way. `div_` is the reciprocal estimate refined twice, then the quotient corrected once. A zero or infinite
+  divisor goes the IEEE way.
+- **Splats:** by brace list, not `x - F()`. VMX flushes denormals to zero, and SkSL keeps integer uniforms as floats'
+  bits, which are denormals for small integers.
+- **Unaligned loads and stores:** `lvlx` and `lvrx`, `stvlx` and `stvrx`. The big-endian byte swap of 8888 and 1616
+  pixels is one `vperm`.
+- **Tail calls:** every stage tail-calls the next through `[[gnu::musttail]]`. Under `-mcall-xsdk`, GCC's heuristic
+  never tail-calls by itself: it counts the ABI's 64-byte register parameter area against the call. So every stage
+  pushed a frame and called the next. The scalar build gets this too.
+
+`build_skia.sh` fails the build if any library holds an instruction VMX128 dropped.
+
+**Pixels on the devkit:** SkiaScene's 18 scenes with the VMX build against the scalar build (same patch,
+`SKIA_SIMD=scalar`). 17 are byte for byte the same. `frame` differs by 1 in one channel of one pixel. Xenia's frames
+are the same as the devkit's.
+
+**SkiaScene's 1280x720 frame** takes 620 ms on the devkit, against 999 ms scalar.
+
+AvaloniaBench's fifth devkit run was at 1080p with 8 s per scene, the same runtime as the fourth, with VMX:
+
+| Scene | fps (4th, scalar) | fps (5th, VMX) | Mean ms | Render ms |
+|---|---|---|---|---|
+| static | 36.2 | 36.1 | 28 | 6.4 |
+| spin | 39.1 | 41.8 | 24 | 12 |
+| slide | 4.0 | 5.4 | 187 | 170 |
+| fade | 1.8 | 2.9 | 343 | 322 |
+| scroll | 18.5 | 18.4 | 54 | 35 |
+| full | 1.5 | 8.2 | 122 | 108 |
+| dots | 16.2 | 14.1 | 71 | 49 |
+
+| Probe | scalar ms | VMX ms |
+|---|---|---|
+| Skia: draw an image, SrcOver | 42 | 42 |
+| Skia: a half-transparent rectangle | 103-106 | 73 |
+| Skia: a linear gradient rectangle | 625 | 85 |
+| Skia: an 800x440 rounded rectangle's blurred shadow | 44 | 42 |
+| Skia: an 800x440 layer at half opacity | 254 | 47 |
+
+What the run shows:
+- **Shading got much faster.** The gradient is 7.4 times faster, and `full` went from 1.5 to 8.2 fps. The layer at
+  half opacity is 5.4 times faster.
+- **Plain blending barely moved.** That's SrcOver of an image, the half-transparent rectangle and the blur. Those take
+  Skia's legacy blitters or the lowp pipeline's place, not highp stages.
+- **`dots` got slower** (49 ms render, was 41). Its antialiased circles go through the A8 mask blitters (Sk4px, SkVx).
+  Their 16-bit multiplies now go lane by lane out of vector registers, through memory. Under `-mno-altivec` they were
+  scalar code in GPRs.
+
+Still to do:
+- **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
+- **SkVx's integer multiply:** the same emulation.
+- **The frame's copy in.**

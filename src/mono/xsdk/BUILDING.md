@@ -25,8 +25,22 @@ console. CONSOLE.md has what the console runs found.
 | A title | `TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | `~/build/dotnet-xenon-mono/link_check.elf` |
 | Its XEX | `python3 ~/xsdk/tools/elf2xex.py link_check.elf <stage>/default.xex` | the XEX |
 
+`build_skia.sh` builds Skia's raster pipeline with its VMX backend:
+- **Flags:** Skia is compiled with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize`, every file, since GCC
+  won't mix `-maltivec` and `-mno-altivec` objects' vector ABIs.
+- **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`, into another out folder. That's
+  for comparisons.
+- **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
+  `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
+  vector multiply, so code that multiplies integer vectors must do it lane by lane.
+- **Changing the patch:** edit the patched mono/skia tree and regenerate the patch with `git diff`.
+
+The landaire/xenon-forge toolchain (LLVM with VMX128 and PPC64 ILP32, built with buck2) is another way to reach Xenon
+from C and C++. It's a reference for VMX128's own instructions (`vmulfp128`, 128 registers), which GCC doesn't know.
+xsdk stays on GCC.
+
 The scripts' headers describe their options. `link_check.sh` takes these:
-- `SKIA=1` links Skia and HarfBuzz;
+- `SKIA=1` links Skia and HarfBuzz (`SKIA_OUT` names another `build_skia.sh` out folder);
 - `V4X=1` links vulkan4xenon;
 - `CRYPTO=1` links OpenSSL and the crypto shim;
 - `EXTRA='a.c b.c'` adds a check's native half from `tests/`.
@@ -54,7 +68,7 @@ The workspace's `Stage-Managed.ps1` does this. It takes these parameters:
 
 `Run-Smoke.ps1` relinks a title through `link_check.sh`, packs it into the stage as `default.xex`, runs it in
 headless Xenia, and prints `default.log`. With `-NoBuild` it skips the runtime build and only relinks. With `-Gui`
-Xenia shows its window, for runs that test rendering.
+Xenia shows its window, for runs that test rendering. `-SkiaOut` links another Skia build (`SKIA_OUT`).
 
 AvaloniaXenon, for example:
 

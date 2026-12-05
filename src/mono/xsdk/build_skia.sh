@@ -11,7 +11,8 @@
 # each one's commit). skia-xsdk.patch is applied to it: Skia doesn't support big-endian CPUs, and the patch keeps every
 # pixel format's bytes in memory as they are on a little-endian one (BGRA is B, G, R, A at rising addresses), fixing
 # the places that read pixels or colours through integers (SkColor values, the raster pipeline's and skcms's packed
-# loads and stores, the swizzlers), plus build fixes for a GPU-less, dlopen-less target. Fonts come from game:\fonts\
+# loads and stores, the swizzlers), plus build fixes for a GPU-less, dlopen-less target, and a VMX backend for the
+# raster pipeline (CONSOLE.md). Fonts come from game:\fonts\
 # (the custom directory font manager) and from streams, which is how Avalonia loads its own.
 set -euo pipefail
 
@@ -26,9 +27,17 @@ if [ -f "$here/skia-xsdk.patch" ] && ! git -C "$src" apply --reverse --check "$h
 	git -C "$src" apply "$here/skia-xsdk.patch"
 fi
 
-# No AltiVec: at -O3 GCC vectorises integer multiply-adds (vmladduhm and the like), which Xenon's VMX128 is said not
-# to have and xenia doesn't implement. Skia's raster pipeline is scalar on PowerPC anyway.
-cflags='"-mcpu=cell", "-mno-altivec", "-fno-pic", "-mstrict-align", "-I'"$xsdk"'/include", "-DI_ACKNOWLEDGE_SKIA_DOES_NOT_SUPPORT_BIG_ENDIAN", "-DSK_FONT_FILE_PREFIX=\"/game:/fonts/\""'
+# AltiVec, for the raster pipeline's VMX backend (the patch's JUMPER_IS_VMX, in SkRasterPipeline_opts.h), but no
+# auto-vectorising: VMX128 dropped AltiVec's integer vector multiplies and sums (vmule*, vmulo*, vmladduhm, vmsum*,
+# vmhadd*, vsum*), which GCC's vectoriser reaches for, and the backend writes its vectors by hand. The whole build has
+# AltiVec on, not only that file: -mno-altivec passes vectors by reference, another ABI, and GCC won't mix the two.
+# SKIA_SIMD=scalar builds the scalar pipeline instead, AltiVec off (to compare the two).
+case ${SKIA_SIMD:-vmx} in
+	vmx) simd='"-maltivec", "-fno-tree-vectorize", "-fno-tree-slp-vectorize"' ;;
+	scalar) simd='"-mno-altivec"' ;;
+	*) echo "SKIA_SIMD is vmx or scalar" >&2; exit 1 ;;
+esac
+cflags='"-mcpu=cell", '"$simd"', "-fno-pic", "-mstrict-align", "-I'"$xsdk"'/include", "-DI_ACKNOWLEDGE_SKIA_DOES_NOT_SUPPORT_BIG_ENDIAN", "-DSK_FONT_FILE_PREFIX=\"/game:/fonts/\""'
 mkdir -p "$out"
 cat > "$out/args.gn" << EOF
 target_os = "linux"
@@ -74,4 +83,14 @@ skia_use_system_harfbuzz = false
 EOF
 "$src/bin/gn" gen "$out" --root="$src"
 ninja -C "$out" SkiaSharp HarfBuzzSharp
+
+# The gate: an instruction VMX128 dropped would be an illegal instruction on the console, and GCC emits them for any
+# multiply of integer vectors. Every library is checked (the pipeline is in libskia.a, skcms has vectors of its own).
+dropped=$("$gcc/powerpc-xsdk-elf-objdump" -d --no-show-raw-insn "$out"/*.a |
+	awk -F'\t' '/^[0-9a-f]+ <.*>:$/ {f=$0} NF>=2 {split($2,a," "); if (a[1] ~ /^(vmule|vmulo|vmladduhm|vmsum|vmhadd|vmhradd|vsum)/) print a[1], f}')
+if [ -n "$dropped" ]; then
+	echo "build_skia.sh: instructions Xenon's VMX128 doesn't have:" >&2
+	sort <<< "$dropped" | uniq -c | head -20 >&2
+	exit 1
+fi
 echo "skia (xsdk): $out/libSkiaSharp.a $out/libHarfBuzzSharp.a"
