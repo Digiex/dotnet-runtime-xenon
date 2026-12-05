@@ -5148,6 +5148,11 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 				ppc_mr (code, ins->dreg, ins->sreg1);
 			break;
 #else
+		/* .NET's Mono keeps R4 values as singles (r4_* in cpu-ppc.mdesc); the FPRs hold either. */
+		case OP_RCONV_TO_R4:
+		case OP_RCONV_TO_R8:
+			ppc_fmr (code, ins->dreg, ins->sreg1);
+			break;
 		case OP_ICONV_TO_R4:
 		case OP_ICONV_TO_R8: {
 			if (cpu_hw_caps & PPC_ISA_64) {

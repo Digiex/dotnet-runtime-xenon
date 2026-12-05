@@ -205,6 +205,34 @@ float_clt_un: dest:i src1:f src2:f len:20
 float_cneq: dest:i src1:f src2:f len:16
 float_cge: dest:i src1:f src2:f len:16
 float_cle: dest:i src1:f src2:f len:16
+# Single precision (R4) values, which .NET's Mono keeps as floats: the same code as the double ops above (mini-ppc.c
+# shares their cases). Conversions to 64-bit and unsigned 32-bit integers are emulated on 32-bit PowerPC (mini-ppc.h).
+r4_conv_to_i1: dest:i src1:f len:40
+r4_conv_to_u1: dest:i src1:f len:40
+r4_conv_to_i2: dest:i src1:f len:40
+r4_conv_to_u2: dest:i src1:f len:40
+r4_conv_to_i4: dest:i src1:f len:40
+r4_conv_to_r8: dest:f src1:f len:4
+r4_conv_to_r4: dest:f src1:f len:4
+r4_add: dest:f src1:f src2:f len:4
+r4_sub: dest:f src1:f src2:f len:4
+r4_mul: dest:f src1:f src2:f len:4
+r4_div: dest:f src1:f src2:f len:4
+r4_rem: dest:f src1:f src2:f len:16
+r4_neg: dest:f src1:f len:4
+r4_ceq: dest:i src1:f src2:f len:16
+r4_cgt: dest:i src1:f src2:f len:16
+r4_cgt_un: dest:i src1:f src2:f len:20
+r4_clt: dest:i src1:f src2:f len:16
+r4_clt_un: dest:i src1:f src2:f len:20
+r4_cneq: dest:i src1:f src2:f len:16
+r4_cge: dest:i src1:f src2:f len:16
+r4_cle: dest:i src1:f src2:f len:16
+rmove: dest:f src1:f len:4
+rcompare: src1:f src2:f len:12
+rcall: dest:g len:16 clob:c
+rcall_reg: dest:g src1:i len:16 clob:c
+rcall_membase: dest:g src1:b len:16 clob:c
 call_handler: len:12 clob:c
 endfilter: src1:i len:32
 aotconst: dest:i len:8
