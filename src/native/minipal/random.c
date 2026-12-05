@@ -95,6 +95,16 @@ int32_t minipal_get_cryptographically_secure_random_bytes(uint8_t* buffer, int32
     {
         return 0;
     }
+#elif defined(__XSDK__)
+    // The kernel's XeCryptRandom, through xsdk's getentropy, which takes 256 bytes at a time. (Xenia's gives 0xFD
+    // bytes, not random ones.)
+    for (int32_t done = 0; done < bufferLength; done += 256)
+    {
+        int32_t chunk = bufferLength - done < 256 ? bufferLength - done : 256;
+        if (getentropy(buffer + done, (size_t)chunk) != 0)
+            return -1;
+    }
+    return 0;
 #elif HAVE_BCRYPT_H
     NTSTATUS status = BCryptGenRandom(NULL, buffer, (ULONG)bufferLength, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     return BCRYPT_SUCCESS(status) ? 0 : -1;

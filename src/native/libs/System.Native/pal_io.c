@@ -28,6 +28,9 @@
 #if !HAVE_MAKEDEV_FILEH && HAVE_MAKEDEV_SYSMACROSH
 #include <sys/sysmacros.h>
 #endif
+#ifdef TARGET_XSDK
+#include "pal_xsdk.h"
+#endif
 #ifndef TARGET_XSDK // newlib has no iovec; without preadv/pwritev the fallback below reads one buffer at a time
 #include <sys/uio.h>
 #endif
@@ -353,6 +356,10 @@ intptr_t SystemNative_Open(const char* path, int32_t flags, int32_t mode)
 
 int32_t SystemNative_Close(intptr_t fd)
 {
+#ifdef TARGET_XSDK
+    // A socket's event port registration goes with it, as epoll's does (pal_networking_xsdk.c).
+    SystemNative_XsdkForgetSocket(ToFileDescriptor(fd));
+#endif
     int result = close(ToFileDescriptor(fd));
     if (result < 0 && errno == EINTR) result = 0; // on all supported platforms, close(2) returning EINTR still means it was released
     return result;
@@ -1571,7 +1578,18 @@ int32_t SystemNative_GetPeerID(intptr_t socket, uid_t* euid)
 char* SystemNative_RealPath(const char* path)
 {
     assert(path != NULL);
-#if !defined(TARGET_WASI)
+#if defined(TARGET_XSDK)
+    // As "/game:/dir/file" (pal_xsdk.h).
+    char* resolved = realpath(path, NULL);
+    char* longer = resolved != NULL ? (char*)realloc(resolved, strlen(resolved) + 2) : NULL;
+    if (longer == NULL)
+    {
+        free(resolved);
+        return NULL;
+    }
+    SystemNative_XsdkPosixPath(longer, strlen(longer) + 2);
+    return longer;
+#elif !defined(TARGET_WASI)
     return realpath(path, NULL);
 #else /* TARGET_WASI */
     return NULL;

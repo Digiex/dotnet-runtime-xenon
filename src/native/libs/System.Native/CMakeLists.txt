@@ -22,10 +22,11 @@ set(NATIVE_SOURCES
 )
 
 if (CLR_CMAKE_TARGET_XSDK)
-    # xsdk's sockets are IPv4 only, with no Unix domain sockets and no interface list: until the networking port
-    # (phase 4 of the .NET 10 port), generated stand-ins (src/mono/xsdk/gen_native_stubs.py) answer ENOTSUP.
-    list (REMOVE_ITEM NATIVE_SOURCES pal_interfaceaddresses.c pal_maphardwaretype.c pal_networking.c)
-    list (APPEND NATIVE_SOURCES pal_networking_xsdk.c)
+    # xsdk's sockets are IPv4 Winsock: pal_networking_xsdk.c fills in what pal_networking.c needs and they lack, and
+    # paths are "/game:/dir" to managed code (pal_xsdk.c). There are no interface lists or network change
+    # notifications: generated stand-ins (src/mono/xsdk/gen_native_stubs.py) answer ENOTSUP.
+    list (REMOVE_ITEM NATIVE_SOURCES pal_interfaceaddresses.c pal_maphardwaretype.c)
+    list (APPEND NATIVE_SOURCES pal_networking_xsdk.c pal_unported_xsdk.c pal_xsdk.c)
     # The console has threads, but no dlopen, mounts, processes, signals or users: WASI's stand-ins answer those.
     list (APPEND NATIVE_SOURCES
         pal_dynamicload_wasi.c

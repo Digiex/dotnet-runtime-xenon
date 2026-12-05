@@ -45,7 +45,11 @@
 #if HAVE_SYS_SOCKIO_H
 #include <sys/sockio.h>
 #endif
+#ifdef TARGET_XSDK
+#include "pal_networking_xsdk.h"
+#else
 #include <sys/un.h>
+#endif
 #if defined(__APPLE__) && __APPLE__
 #include <sys/socketvar.h>
 #endif
@@ -678,7 +682,7 @@ int32_t SystemNative_GetDomainName(uint8_t* name, int32_t nameLength)
 
 int32_t SystemNative_GetHostName(uint8_t* name, int32_t nameLength)
 {
-#if HAVE_GETHOSTNAME
+#if HAVE_GETHOSTNAME || defined(TARGET_XSDK) // xsdk: pal_networking_xsdk.c's
     assert(name != NULL);
     assert(nameLength > 0);
 
@@ -3394,6 +3398,31 @@ static int32_t WaitForSocketEventsInner(int32_t port, SocketEvent* buffer, int32
 
     *count = numEvents;
     return Error_SUCCESS;
+}
+
+#elif defined(TARGET_XSDK)
+
+// The console has neither epoll nor kqueue: pal_networking_xsdk.c waits with poll and reports events as epoll's
+// edge-triggered mode does, which the managed socket engine expects.
+static const size_t SocketEventBufferElementSize = sizeof(SocketEvent);
+
+static int32_t CreateSocketEventPortInner(int32_t* port)
+{
+    return SystemNative_XsdkCreateSocketEventPort(port);
+}
+static int32_t CloseSocketEventPortInner(int32_t port)
+{
+    return SystemNative_XsdkCloseSocketEventPort(port);
+}
+static int32_t TryChangeSocketEventRegistrationInner(
+    int32_t port, int32_t socket, SocketEvents currentEvents, SocketEvents newEvents, uintptr_t data)
+{
+    (void)currentEvents;
+    return SystemNative_XsdkChangeSocketEventRegistration(port, socket, newEvents, data);
+}
+static int32_t WaitForSocketEventsInner(int32_t port, SocketEvent* buffer, int32_t* count)
+{
+    return SystemNative_XsdkWaitForSocketEvents(port, buffer, count);
 }
 
 #else // !HAVE_KQUEUE !HAVE_EPOLL

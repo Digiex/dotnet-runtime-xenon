@@ -16,6 +16,9 @@
 #include <unistd.h>
 
 #include <minipal/getexepath.h>
+#ifdef TARGET_XSDK
+#include "pal_xsdk.h"
+#endif
 
 int32_t SystemNative_ForkAndExecProcess(const char* filename,
                                       char* const argv[],
@@ -106,7 +109,18 @@ char* SystemNative_GetCwd(char* buffer, int32_t bufferSize)
         return NULL;
     }
 
+#ifdef TARGET_XSDK
+    // As "/game:/dir", a byte longer than xsdk's "game:\dir" (pal_xsdk.h); too small a buffer is ERANGE, and managed
+    // code tries a bigger one.
+    if (bufferSize < 2 || getcwd(buffer, Int32ToSizeT(bufferSize) - 1) == NULL ||
+        SystemNative_XsdkPosixPath(buffer, Int32ToSizeT(bufferSize)) != 0)
+    {
+        return NULL;
+    }
+    return buffer;
+#else
     return getcwd(buffer, Int32ToSizeT(bufferSize));
+#endif
 }
 
 int32_t SystemNative_SchedSetAffinity(int32_t pid, intptr_t* mask)
