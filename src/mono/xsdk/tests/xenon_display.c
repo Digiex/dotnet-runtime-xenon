@@ -64,6 +64,9 @@ static struct {
 	VkQueue queue;
 	VkCommandPool pool;
 	VkFence fence;
+	// A frame submitted and not yet waited for: present waits for it before the next frame's copy, so the GPU's
+	// upload and draw overlap the title's next frame.
+	bool pending;
 	// The frame: rows tightly packed in memory of type 0, write-combined, which the GPU copies into the texture
 	// itself (vulkan4xenon's docs/SUPPORT.md, Commands); then the texture, B8G8R8A8 as Avalonia's frames are.
 	VkBuffer staging;
@@ -98,8 +101,8 @@ static struct {
 	// What the read-back buffer holds, for xenon_display_capture: 0 wide for nothing.
 	uint32_t captured_width;
 	uint32_t captured_height;
-	// The last frame's times, in microseconds: the rows copied in, the acquire, the GPU's work submitted and waited
-	// for, and the present.
+	// The last frame's times, in microseconds: the rows copied in, the acquire, the GPU (the submit, and the wait for
+	// the frame before), and the present.
 	uint32_t times_us[4];
 } display;
 
@@ -578,7 +581,18 @@ static VkResult record_frames(void)
 	return result;
 }
 
-static VkResult submit_and_wait(VkCommandBuffer commands)
+// Waits for the frame present submitted last, if it hasn't yet.
+static VkResult wait_pending(void)
+{
+	if (!display.pending)
+		return VK_SUCCESS;
+	display.pending = false;
+	VkResult result = vkWaitForFences(display.device, 1, &display.fence, VK_TRUE, FENCE_TIMEOUT_NS);
+	(void)vkResetFences(display.device, 1, &display.fence);
+	return result;
+}
+
+static VkResult submit(VkCommandBuffer commands)
 {
 	const VkSubmitInfo submit = {
 		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -586,9 +600,18 @@ static VkResult submit_and_wait(VkCommandBuffer commands)
 		.pCommandBuffers = &commands,
 	};
 	VkResult result = vkQueueSubmit(display.queue, 1, &submit, display.fence);
+	display.pending = result == VK_SUCCESS;
+	return result;
+}
+
+static VkResult submit_and_wait(VkCommandBuffer commands)
+{
+	VkResult result = wait_pending();
+	if (result != VK_SUCCESS)
+		return result;
+	result = submit(commands);
 	if (result == VK_SUCCESS)
-		result = vkWaitForFences(display.device, 1, &display.fence, VK_TRUE, FENCE_TIMEOUT_NS);
-	(void)vkResetFences(display.device, 1, &display.fence);
+		result = wait_pending();
 	return result;
 }
 
@@ -647,15 +670,37 @@ static void record_readback(VkCommandBuffer commands, void *context)
 		NULL, 1, &barrier);
 }
 
-static void copy_rows(const uint8_t *pixels, int row_bytes)
+// Skia's band pool (skia-xsdk.patch's SkXsdkParallelRows), when the title links Skia: fn(ctx, y, h) over bands of
+// rows on the hardware threads at once. Weak, for titles without Skia.
+extern void sk_xsdk_parallel_rows(int y, int h, int w, void (*fn)(void *ctx, int y, int h), void *ctx)
+	__asm__("_Z18SkXsdkParallelRowsiiiPFvPviiES_") __attribute__((weak));
+
+struct copy_job {
+	const uint8_t *pixels;
+	uint32_t row_bytes;
+};
+
+static void copy_band(void *context, int y, int h)
 {
+	const struct copy_job *const job = context;
 	const uint32_t packed = display.width * TEXEL_BYTES;
-	if ((uint32_t)row_bytes == packed) {
-		memcpy(display.staging_bytes, pixels, (size_t)packed * display.height);
+	if (job->row_bytes == packed) {
+		memcpy(display.staging_bytes + (size_t)y * packed, job->pixels + (size_t)y * packed, (size_t)packed * h);
 		return;
 	}
-	for (uint32_t y = 0; y < display.height; y++)
-		memcpy(display.staging_bytes + y * packed, pixels + (size_t)y * (uint32_t)row_bytes, packed);
+	for (int row = y; row < y + h; row++)
+		memcpy(display.staging_bytes + (size_t)row * packed, job->pixels + (size_t)row * job->row_bytes, packed);
+}
+
+// The frame into the staging buffer. One thread's memcpy runs at about 1 GB/s (4 ms a 1280x720 frame), so with
+// Skia linked the rows go in bands across the hardware threads.
+static void copy_rows(const uint8_t *pixels, int row_bytes)
+{
+	struct copy_job job = { pixels, (uint32_t)row_bytes };
+	if (sk_xsdk_parallel_rows)
+		sk_xsdk_parallel_rows(0, (int)display.height, (int)display.width, copy_band, &job);
+	else
+		copy_band(&job, 0, (int)display.height);
 }
 
 void xenon_display_close(void);
@@ -732,6 +777,11 @@ int xenon_display_present(const void *pixels, int row_bytes, int capture)
 {
 	if (!display.open || !pixels || row_bytes < (int)(display.width * TEXEL_BYTES))
 		return VK_ERROR_INITIALIZATION_FAILED;
+	// The last frame's upload reads the staging buffer: wait for it before the copy overwrites it.
+	uint64_t waiting = now_us();
+	VkResult waited = wait_pending();
+	if (!ok("last frame", waited))
+		return waited;
 	uint64_t start = now_us();
 	copy_rows(pixels, row_bytes);
 	uint64_t copied = now_us();
@@ -743,11 +793,15 @@ int xenon_display_present(const void *pixels, int row_bytes, int capture)
 	if (!ok("vkAcquireNextImageKHR", result))
 		return result;
 	uint64_t acquired = now_us();
-	result = submit_and_wait(display.swapchain ? display.frames[index] : display.upload);
+	// Not waited for here: the next present (or a capture, or close) waits for it.
+	result = submit(display.swapchain ? display.frames[index] : display.upload);
 	if (!ok("frame submit", result))
 		return result;
 	uint64_t drawn = now_us();
 	if (capture) {
+		result = wait_pending();
+		if (!ok("frame", result))
+			return result;
 		display.captured_width = 0;
 		result = run_once(record_readback, display.swapchain ? &display.images[index] : NULL);
 		if (!ok("read-back", result))
@@ -769,7 +823,7 @@ int xenon_display_present(const void *pixels, int row_bytes, int capture)
 	uint64_t presented = now_us();
 	display.times_us[0] = (uint32_t)(copied - start);
 	display.times_us[1] = (uint32_t)(acquired - copied);
-	display.times_us[2] = (uint32_t)(drawn - acquired);
+	display.times_us[2] = (uint32_t)(drawn - acquired + start - waiting);
 	display.times_us[3] = (uint32_t)(presented - drawn);
 	return VK_SUCCESS;
 }
@@ -795,6 +849,7 @@ void xenon_display_close(void)
 {
 	if (!display.device)
 		return;
+	(void)wait_pending();
 	(void)vkDeviceWaitIdle(display.device);
 	const VkDevice device = display.device;
 	vkDestroyPipeline(device, display.pipeline, NULL);

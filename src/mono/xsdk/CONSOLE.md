@@ -463,6 +463,28 @@ The devkit run (hw1), each scene 30 s:
 The jobs take longer, 8.4 rather than 5.1 ms in `slide`: the UI thread now shares its core with the render thread,
 and hardware thread 0 with a band worker.
 
+The whole bench on hardware thread 1 (bench19), then with the present below (bench20), each scene 30 s:
+
+| | bench17 | bench19 | bench20 |
+|---|---|---|---|
+| `static`, `spin` | 37.6, 50.3 | 53.9, 59.1 | 54.0, 59.3 fps |
+| `slide`, `fade` | 27.4, 34.8 | 32.0, 36.6 | 32.5, 39.3 fps |
+| `scroll`, `full` | 26.5, 32.2 | 30.0, 29.2 | 32.4, 31.9 fps |
+| `dots` | 30.7 | 26.1 | 26.2 fps |
+
+`full` and `dots` render longer with the render thread beside the UI thread on core 0 than they did alone on
+hardware thread 0. The render thread on hardware thread 2 (beside a band worker) measured the same within a frame.
+
+#### The present: the copy in bands, the GPU not waited for (2026-12-06)
+
+`xenon_display_present` copied the frame into the staging buffer on one thread (3 ms; one thread's memcpy runs at
+about 1 GB/s) and then waited for the GPU's upload and draw (1.9 ms). The copy now runs in bands on Skia's band pool
+(`SkXsdkParallelRows`, declared weak so titles without Skia copy on one thread): 1.5 ms. And the frame isn't waited
+for: the next present waits for it before its copy overwrites the staging buffer (a capture or close waits at once),
+so the GPU's work overlaps the next frame's render. xsdk's present queues a frame and shows it once the GPU has
+finished it, so the present needs no wait. The GPU column is now the submit and that wait: 0.1 ms. The renders took
+3 to 4 ms longer, though, likely the GPU's upload taking memory bandwidth from them.
+
 #### Profiling on the devkit (2026-12-06)
 
 `xbdm_profile.py` samples a running title through XBDM: it suspends each thread in turn, reads where it stopped and
@@ -489,6 +511,6 @@ The first profile of `slide` (render thread still on 0): the render thread spent
 thread 14% in managed code and the rest waiting for the render thread, spinning in `Thread.Yield`.
 
 Still to do:
-- **`scroll` past 30 fps.**
+- **`dots` past 30 fps.**
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**
