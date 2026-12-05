@@ -31,9 +31,12 @@ fi
 # auto-vectorising: VMX128 dropped AltiVec's integer vector multiplies and sums (vmule*, vmulo*, vmladduhm, vmsum*,
 # vmhadd*, vsum*), which GCC's vectoriser reaches for, and the backend writes its vectors by hand. The whole build has
 # AltiVec on, not only that file: -mno-altivec passes vectors by reference, another ABI, and GCC won't mix the two.
+# SKNX_NO_SIMD keeps SkVx (Skia's small vectors, in geometry, blitters and blurs) scalar, as it was with AltiVec off:
+# as VMX vectors, each value moving between them and scalar code goes through memory (a load-hit-store stall), and
+# that made antialiased shapes about twice as slow. The raster pipeline doesn't use SkVx.
 # SKIA_SIMD=scalar builds the scalar pipeline instead, AltiVec off (to compare the two).
 case ${SKIA_SIMD:-vmx} in
-	vmx) simd='"-maltivec", "-fno-tree-vectorize", "-fno-tree-slp-vectorize"' ;;
+	vmx) simd='"-maltivec", "-fno-tree-vectorize", "-fno-tree-slp-vectorize", "-DSKNX_NO_SIMD"' ;;
 	scalar) simd='"-mno-altivec"' ;;
 	*) echo "SKIA_SIMD is vmx or scalar" >&2; exit 1 ;;
 esac

@@ -263,8 +263,12 @@ It's highp only: four float lanes, the eight colour channels in v2-v9. The backe
   `vec_floor`, `vec_perm`). Upstream Skia's GCC spellings fill the gaps: splats (`F_`, `I32_`, `U32_`) and
   float-operand overloads.
 - **Integer multiplies:** VMX128 has none. The integer multiplies (the gather index, SkSL's `mul_n_ints`, the mirror
-  tile's bias) go lane by lane. So do SkVx's integer `operator*` and skcms's `clut` index, which also emit dropped
-  instructions under `-maltivec`.
+  tile's bias) go lane by lane. So does skcms's `clut` index, which also emits dropped instructions under
+  `-maltivec`.
+- **SkVx stays scalar** (`SKNX_NO_SIMD`). SkVx is Skia's small-vector type, used in geometry, the legacy blitters and
+  blurs. As VMX vectors, every value moving between them and scalar code goes through memory, a load-hit-store stall.
+  That made antialiased shapes about twice as slow (below). With AltiVec off it was scalar anyway. The raster pipeline
+  doesn't use SkVx.
 - **Division:** AltiVec has no vector divide, and GCC splits one into four `fdivs` through memory, a load-hit-store
   each way. `div_` is the reciprocal estimate refined twice, then the quotient corrected once. A zero or infinite
   divisor goes the IEEE way.
@@ -282,38 +286,42 @@ It's highp only: four float lanes, the eight colour channels in v2-v9. The backe
 `SKIA_SIMD=scalar`). 17 are byte for byte the same. `frame` differs by 1 in one channel of one pixel. Xenia's frames
 are the same as the devkit's.
 
-**SkiaScene's 1280x720 frame** takes 620 ms on the devkit, against 999 ms scalar.
+**SkiaScene's 1280x720 frame** takes 270 ms on the devkit, against 999 ms scalar.
 
-AvaloniaBench's fifth devkit run was at 1080p with 8 s per scene, the same runtime as the fourth, with VMX:
+AvaloniaBench on the devkit, 1080p, 8 s per scene, the same runtime throughout. Three builds:
+- **scalar:** `SKIA_SIMD=scalar`;
+- **VMX, SkVx on:** the first VMX build, SkVx as AltiVec vectors;
+- **VMX:** as committed, SkVx scalar.
 
-| Scene | fps (4th, scalar) | fps (5th, VMX) | Mean ms | Render ms |
-|---|---|---|---|---|
-| static | 36.2 | 36.1 | 28 | 6.4 |
-| spin | 39.1 | 41.8 | 24 | 12 |
-| slide | 4.0 | 5.4 | 187 | 170 |
-| fade | 1.8 | 2.9 | 343 | 322 |
-| scroll | 18.5 | 18.4 | 54 | 35 |
-| full | 1.5 | 8.2 | 122 | 108 |
-| dots | 16.2 | 14.1 | 71 | 49 |
+| Scene | fps scalar | fps VMX, SkVx on | fps VMX | Mean ms | Render ms |
+|---|---|---|---|---|---|
+| static | 35.2 | 35.9 | 38.4 | 26 | 5.1 |
+| spin | 40.0 | 41.4 | 44.3 | 23 | 11 |
+| slide | 4.2 | 5.4 | 12.1 | 83 | 72 |
+| fade | 1.9 | 2.9 | 6.6 | 152 | 136 |
+| scroll | 18.4 | 18.1 | 19.6 | 51 | 32 |
+| full | 1.6 | 8.2 | 8.3 | 120 | 106 |
+| dots | 16.2 | 14.1 | 17.6 | 57 | 36 |
 
-| Probe | scalar ms | VMX ms |
-|---|---|---|
-| Skia: draw an image, SrcOver | 42 | 42 |
-| Skia: a half-transparent rectangle | 103-106 | 73 |
-| Skia: a linear gradient rectangle | 625 | 85 |
-| Skia: an 800x440 rounded rectangle's blurred shadow | 44 | 42 |
-| Skia: an 800x440 layer at half opacity | 254 | 47 |
+| Probe | scalar ms | VMX, SkVx on, ms | VMX ms |
+|---|---|---|---|
+| Skia: draw an image, SrcOver | 42 | 42 | 42 |
+| Skia: a half-transparent rectangle | 107 | 72 | 42 |
+| Skia: a linear gradient rectangle | 575 | 78 | 79 |
+| Skia: an 800x440 rounded rectangle's blurred shadow | 43 | 41 | 20 |
+| Skia: an 800x440 layer at half opacity | 234 | 45 | 45 |
+| Skia: 120 antialiased 20 px circles | 11.9 | 21.3 | 9.2 |
+| Skia: the same, each clipped and over a clear | 14.4 | 23.0 | 11.6 |
 
-What the run shows:
-- **Shading got much faster.** The gradient is 7.4 times faster, and `full` went from 1.5 to 8.2 fps. The layer at
-  half opacity is 5.4 times faster.
-- **Plain blending barely moved.** That's SrcOver of an image, the half-transparent rectangle and the blur. Those take
-  Skia's legacy blitters or the lowp pipeline's place, not highp stages.
-- **`dots` got slower** (49 ms render, was 41). Its antialiased circles go through the A8 mask blitters (Sk4px, SkVx).
-  Their 16-bit multiplies now go lane by lane out of vector registers, through memory. Under `-mno-altivec` they were
-  scalar code in GPRs.
+What the runs show:
+- **Shading got much faster.** The gradient is 7.3 times faster, and the layer at half opacity 5.2 times. `full` went
+  from 1.6 to 8.3 fps, `slide` from 4.2 to 12.1, `fade` from 1.9 to 6.6.
+- **SkVx as VMX vectors made shapes slower.** With it, the circles took 21.3 ms, nearly twice the scalar build's 11.9,
+  and `dots` fell to 14.1 fps. Each circle's setup moves small vectors between vector and scalar registers, and each
+  move goes through memory.
+- **SrcOver of an image didn't move** (42 ms). It takes Skia's legacy `SkBlitRow` path, not the pipeline.
 
 Still to do:
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
-- **SkVx's integer multiply:** the same emulation.
+- **SrcOver of an image:** find which blitter takes it, and why it's 11 ns a pixel.
 - **The frame's copy in.**

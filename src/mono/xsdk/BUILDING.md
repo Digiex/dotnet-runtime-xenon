@@ -27,7 +27,8 @@ console. CONSOLE.md has what the console runs found.
 
 `build_skia.sh` builds Skia's raster pipeline with its VMX backend:
 - **Flags:** Skia is compiled with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize`, every file, since GCC
-  won't mix `-maltivec` and `-mno-altivec` objects' vector ABIs.
+  won't mix `-maltivec` and `-mno-altivec` objects' vector ABIs. `-DSKNX_NO_SIMD` keeps SkVx scalar: as VMX vectors
+  it made shapes slower (CONSOLE.md).
 - **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`, into another out folder. That's
   for comparisons.
 - **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
@@ -156,6 +157,7 @@ Before the scenes, AvaloniaBench logs its probes, each a frame's building block 
 - copies and fills of a frame;
 - a new framebuffer;
 - Skia's clear, image draws, a half-transparent rectangle, a gradient, a blurred shadow and a layer at half opacity;
+- 120 antialiased circles, as the `dots` scene draws them, alone and each under a clip;
 - the counter's text layout.
 
 `BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison; a capture there reads the

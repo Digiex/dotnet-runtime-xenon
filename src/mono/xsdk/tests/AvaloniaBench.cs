@@ -412,6 +412,28 @@ public static class AvaloniaBench
             canvas.DrawRect(100, 100, 800, 440, gradient);
             canvas.Restore();
         });
+        // What the dots scene draws: 120 antialiased 20 px circles, then the same each under its own clip and over a
+        // white clear of it, as Avalonia redraws a dot's dirty rectangle.
+        using var dot = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0xE0, 0x40, 0x20, 0xFF), IsAntialias = true };
+        Probe("Skia: 120 antialiased 20 px circles", 5, () =>
+        {
+            for (int i = 0; i < 120; i++)
+            {
+                canvas.DrawOval(new SkiaSharp.SKRect(120.3f + i % 12 * 80, 80.6f + i / 12 * 58, 140.3f + i % 12 * 80, 100.6f + i / 12 * 58), dot);
+            }
+        });
+        Probe("Skia: 120 circles, each clipped and over a clear", 5, () =>
+        {
+            for (int i = 0; i < 120; i++)
+            {
+                var r = new SkiaSharp.SKRect(120.3f + i % 12 * 80, 80.6f + i / 12 * 58, 140.3f + i % 12 * 80, 100.6f + i / 12 * 58);
+                canvas.Save();
+                canvas.ClipRect(SkiaSharp.SKRect.Inflate(r, 2, 2));
+                canvas.Clear(SkiaSharp.SKColors.White);
+                canvas.DrawOval(r, dot);
+                canvas.Restore();
+            }
+        });
 
         const string text = "12 fps    frame 81.2 ms\njobs 81.2  render 58.9  copy 3.3\nGPU 2.0  present 4.1 ms (means)\n" +
             "1/7 static: 5 s left\nA next scene, BACK quit";
