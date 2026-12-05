@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -63,13 +64,16 @@ static size_t jit_pool_bytes;
 static size_t jit_used;
 
 /* What Mono's class libraries P/Invoke in "libc" that xsdk has: System's Platform.CheckOS, and its network interfaces,
- * which a socket asks for. */
+ * which a socket asks for; and what libraries written for Linux do: Avalonia's UnmanagedBlob maps its pixel buffers
+ * with mmap (anonymous and private, the only maps xsdk's mmap makes, with Linux's flag values). */
 static const struct {
 	const char *name;
 	void *address;
 } libc_functions [] = {
 	{ "freeifaddrs", (void *)freeifaddrs },
 	{ "getifaddrs", (void *)getifaddrs },
+	{ "mmap", (void *)mmap },
+	{ "munmap", (void *)munmap },
 	{ "uname", (void *)uname },
 };
 
