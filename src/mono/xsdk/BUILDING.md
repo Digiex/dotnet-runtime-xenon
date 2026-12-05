@@ -53,7 +53,8 @@ The workspace's `Stage-Managed.ps1` does this. It takes these parameters:
 - `-Stage`: the folder.
 
 `Run-Smoke.ps1` relinks a title through `link_check.sh`, packs it into the stage as `default.xex`, runs it in
-headless Xenia, and prints `default.log`. With `-NoBuild` it skips the runtime build and only relinks.
+headless Xenia, and prints `default.log`. With `-NoBuild` it skips the runtime build and only relinks. With `-Gui`
+Xenia shows its window, for runs that test rendering.
 
 AvaloniaXenon, for example:
 
@@ -62,11 +63,11 @@ $dlls = Get-ChildItem .\avalonia-pc\bin\Release\net10.0 -Filter *.dll | ? Name -
 .\Stage-Managed.ps1 -Source AvaloniaScene.cs,AvaloniaXenon.cs -App AvaloniaXenon -Defines AVALONIA_XENON -Stage $stage `
     -Arguments '/game:/out','15' -Assemblies $dlls -References System.Runtime,System.Console,System.Runtime.InteropServices,`
 System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentModel,System.ComponentModel.Primitives,System.Memory
-.\Run-Smoke.ps1 -Title host.c -NoBuild -Skia -V4X -Extra xenon_display.c,xenon_display_shaders.c -Stage $stage -Seconds 560 -IdleSeconds 240
+.\Run-Smoke.ps1 -Title host.c -NoBuild -Skia -V4X -Extra xenon_display.c,xenon_display_shaders.c -Stage $stage -Seconds 560 -IdleSeconds 240 -Gui
 ```
 
 AvaloniaBench is built the same way, with these changes:
-- `-Source AvaloniaScene.cs,AvaloniaBench.cs -App AvaloniaBench`;
+- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs -App AvaloniaBench`;
 - `System.Linq` and `System.Threading` added to `-References`;
 - the arguments are the out folder and the seconds each scene runs.
 
@@ -88,7 +89,7 @@ python devkit_stage.py <console> <devkit stage> <remote name> <local out folder>
 ```
 
 It does the following:
-1. reboots the console;
+1. reboots the console, unless it's at the XDK dashboard already (XBDM's `xbeinfo running` names `xshell.xex`);
 2. sends every file to `HDD:\XSDK\<remote name>\`;
 3. reboots again and starts `default.xex` with `magicboot` at once;
 4. waits for `default.log` to show the exit;
@@ -111,7 +112,8 @@ Some limits and tools:
 | `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
 | `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |
-| `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table | `xenon_display.c` |
+| `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table, on `XsdkPlatform.cs` | `xenon_display.c` |
+| `XsdkPlatform.cs` | an Avalonia platform of xsdk's own (below), used by AvaloniaBench | — |
 
 AvaloniaBench runs seven scenes, each for the given seconds:
 1. `static`: AvaloniaScene's controls standing still;
@@ -126,9 +128,8 @@ AvaloniaBench runs seven scenes, each for the given seconds:
 top right is drawn by Avalonia in every frame. It shows the frame rate over the last second, the last frame's time and
 the means of each part:
 - jobs: `Dispatcher.UIThread.RunJobs`, which is layout, animation and input;
-- render: one `AvaloniaHeadlessPlatform.ForceRenderTimerTick()`, which is Skia drawing the frame;
-- grab: taking the framebuffer the headless window rendered into (`_lastRenderedFrame`, through reflection; no copy);
-- copy: the rows into the staging buffer;
+- render: one `XsdkPlatform.Render()`, which is Skia drawing what changed into the window's framebuffer;
+- copy: the framebuffer's rows into the staging buffer;
 - GPU;
 - acquire and present.
 
@@ -143,6 +144,31 @@ Before the scenes, AvaloniaBench logs its probes, each a frame's building block 
 - Skia's clear, image draws, a half-transparent rectangle, a gradient, a blurred shadow and a layer at half opacity;
 - the counter's text layout.
 
-`BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison. The workspace's
-`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs` and `AvaloniaBench.cs` with `AVALONIA_XENON` and
-`BENCH_PC`, and `AllowUnsafeBlocks`. Run it as `dotnet AvaloniaBench.dll <out> <seconds>`.
+`BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison; a capture there reads the
+framebuffer last presented, so the PC run writes `out/<scene>.raw` too. The workspace's
+`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs` and `XsdkPlatform.cs` with
+`AVALONIA_XENON` and `BENCH_PC`, and `AllowUnsafeBlocks`, against Avalonia's `lib\` assemblies (next section). Run it as
+`dotnet AvaloniaBench.dll <out> <seconds>`.
+
+## XsdkPlatform
+
+`XsdkPlatform.cs` is an Avalonia 12.2.1 platform for one full-screen window, in place of Avalonia.Headless. An app
+sets it up with `AppBuilder.Configure<App>().UseSkia().UseXsdk(width, height)`; the first window it shows is
+`XsdkPlatform.Window`. A frame is three calls on the app's own thread:
+1. `Dispatcher.UIThread.RunJobs()`: layout, animations, input;
+2. `XsdkPlatform.Render()`: the compositor draws into `Window.Framebuffer`;
+3. present `Window.Framebuffer` with `Window.RowBytes` (`xenon_display_present`).
+
+The window keeps one framebuffer for its life: native memory, BGRA premultiplied, rows aligned to 128 bytes. Its
+render target says it keeps the last frame (`RetainsFrameContents`, `PreviousFrameIsRetained`), so Avalonia's
+compositor draws straight into it, and only where something changed. The headless platform hands each render a new
+framebuffer, so the compositor there keeps a layer of its own and blends all of it over the new framebuffer each
+frame. The render timer fires only from `Render`; animations take their time from its stopwatch. Controller input goes
+in as keys through `Window.KeyPress` and `KeyRelease`. Popups are drawn in the window's overlay layer.
+
+Avalonia's reference assemblies (`ref\` in its NuGet packages) lock `ITopLevelImpl`, `IWindowImpl` and
+`IPlatformRenderSurface` against implementations outside Avalonia: each has an internal member no C# can name, and some
+of their members are internal there. Its runtime assemblies (`lib\`) have neither, so the platform compiles against
+those. `Stage-Managed.ps1` does that already, since it compiles against the DLLs it stages. The PC project swaps
+`ref\` for `lib\` in a target of its own (`CompileAgainstAvaloniaLib`). This ties the platform to Avalonia's internals,
+so check it on each Avalonia update.

@@ -1,13 +1,13 @@
-// How fast Avalonia animates on the console: scenes run for <seconds> each, drawn by the stock headless platform with
-// Skia on the CPU and put on the screen by tests/xenon_display.c, as tests/AvaloniaXenon.cs does. A counter in the top
+// How fast Avalonia animates on the console: scenes run for <seconds> each, drawn by XsdkPlatform.cs (Avalonia's
+// compositor straight into one kept framebuffer) with Skia on the CPU and put on the screen by tests/xenon_display.c. A counter in the top
 // right corner, drawn by Avalonia in every frame, shows the frame rate over the last second, the last frame's time and
 // where it went; after the scenes, a table of every scene's results shows for <seconds>. The same numbers go to the
 // log. A skips to the next scene and BACK ends the run.
 //
-// The headless platform's render timer runs on a stopwatch, so Avalonia's animations move at their own speed however
+// XsdkPlatform's render timer runs on a stopwatch, so Avalonia's animations move at their own speed however
 // fast frames come; the scenes driven from code here take the time from a stopwatch too.
 //
-// Built with AvaloniaScene.cs (its SceneApp and Build) and AVALONIA_XENON, linked with xenon_display.c
+// Built with AvaloniaScene.cs (its SceneApp and Build), XsdkPlatform.cs and AVALONIA_XENON, linked with xenon_display.c
 // (Run-Smoke -V4X -Extra xenon_display.c,xenon_display_shaders.c). Arguments: the out folder (a last frame of every
 // scene goes there as <scene>.raw) and the seconds a scene runs (default 8).
 using System;
@@ -21,7 +21,6 @@ using Avalonia;
 using Avalonia.Animation;
 using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
-using Avalonia.Headless;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -37,10 +36,22 @@ public static class AvaloniaBench
     const int Back = 0x0020, A = 0x1000;
 
 #if BENCH_PC
-    // On a PC, for comparison: the frames go nowhere and there's no controller.
+    // On a PC, for comparison: there's no screen or controller, but a capture still reads the frame last presented.
+    static IntPtr presentedPixels;
+    static int presentedRowBytes;
     static int xenon_display_open(int width, int height) => OpenedWithoutDisplay;
-    static int xenon_display_present(IntPtr pixels, int rowBytes, int capture) => 0;
-    static int xenon_display_capture(byte[] pixels) => 0;
+    static int xenon_display_present(IntPtr pixels, int rowBytes, int capture)
+    {
+        presentedPixels = pixels;
+        presentedRowBytes = rowBytes;
+        return 0;
+    }
+    static int xenon_display_capture(byte[] pixels)
+    {
+        for (int y = 0; y < Height; y++)
+            Marshal.Copy(presentedPixels + y * presentedRowBytes, pixels, y * Width * TexelBytes, Width * TexelBytes);
+        return Width;
+    }
     static void xenon_display_times(uint[] timesUs) => Array.Clear(timesUs);
     static void xenon_display_close() { }
     static int xenon_pad_buttons() => -1;
@@ -70,7 +81,7 @@ public static class AvaloniaBench
         public string Name;
         public readonly List<double> FrameMs = new();
         public double Seconds;
-        public long JobsUs, RenderUs, GrabUs, CopyUs, AcquireUs, GpuUs, PresentUs;
+        public long JobsUs, RenderUs, CopyUs, AcquireUs, GpuUs, PresentUs;
         public int Frames => FrameMs.Count;
         public double Fps => Frames / Seconds;
         public double Percentile(double p)
@@ -343,17 +354,6 @@ public static class AvaloniaBench
         file.Write(pixels, 0, Width * Height * TexelBytes);
     }
 
-    // Avalonia.Headless 12.2.1 keeps the framebuffer last rendered into in HeadlessWindowImpl's _lastRenderedFrame and
-    // hands out only copies of it. Read once through reflection: no copy.
-    static System.Reflection.FieldInfo lastFrameField;
-
-    static WriteableBitmap LastFrame(Window window)
-    {
-        object impl = window.PlatformImpl;
-        lastFrameField ??= impl.GetType().GetField("_lastRenderedFrame", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        return (WriteableBitmap)lastFrameField?.GetValue(impl);
-    }
-
     // The building blocks of a frame, each timed alone: the mean of a few runs after one to warm it up, logged.
     static void Probe(string what, int runs, Action action)
     {
@@ -364,7 +364,7 @@ public static class AvaloniaBench
         Console.WriteLine($"probe {what}: {watch.Elapsed.TotalMilliseconds / runs:F2} ms");
     }
 
-    static unsafe void Probes(Window window)
+    static unsafe void Probes()
     {
         const int bytes = Width * Height * TexelBytes;
         byte* a = (byte*)NativeMemory.Alloc(bytes), b = (byte*)NativeMemory.Alloc(bytes);
@@ -383,8 +383,7 @@ public static class AvaloniaBench
             for (int i = 0; i < bytes; i += 4096)
                 p[i] = 1;
         });
-        Probe("GetLastRenderedFrame (the grab)", 5, () => window.GetLastRenderedFrame()?.Dispose());
-        Probe("ForceRenderTimerTick with nothing changed", 5, () => AvaloniaHeadlessPlatform.ForceRenderTimerTick());
+        Probe("XsdkPlatform.Render with nothing changed", 5, XsdkPlatform.Render);
 
         var info = new SkiaSharp.SKImageInfo(Width, Height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul);
         using var target = SkiaSharp.SKSurface.Create(info);
@@ -414,7 +413,7 @@ public static class AvaloniaBench
             canvas.Restore();
         });
 
-        const string text = "12 fps    frame 81.2 ms\njobs 81.2  render 58.9  grab 19.1\ncopy 3.3  GPU 2.0  present 4.1 ms (means)\n" +
+        const string text = "12 fps    frame 81.2 ms\njobs 81.2  render 58.9  copy 3.3\nGPU 2.0  present 4.1 ms (means)\n" +
             "1/7 static: 5 s left\nA next scene, BACK quit";
         Probe("TextLayout of the counter's text (5 lines)", 5, () =>
             new Avalonia.Media.TextFormatting.TextLayout(text, new Typeface(FontFamily.Default), 16, Brushes.White).Dispose());
@@ -428,8 +427,7 @@ public static class AvaloniaBench
         AppBuilder.Configure<SceneApp>()
             .UseSkia()
             .UseHarfBuzz()
-            // Fps 1: the headless render timer would otherwise render inside RunJobs too, 60 times a second.
-            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false, FrameBufferFormat = PixelFormat.Bgra8888, Fps = 1 })
+            .UseXsdk(Width, Height)
             .WithInterFont()
             .With(new FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTextWriter(Console.Out, Avalonia.Logging.LogEventLevel.Warning)
@@ -440,14 +438,13 @@ public static class AvaloniaBench
         TextBlock hud = Hud(out Border hudBox);
         var window = new Window { Width = Width, Height = Height, Background = Brushes.White, Content = new Panel { Children = { stage, hudBox } } };
         window.Show();
-        Dispatcher.UIThread.RunJobs();
-        WriteableBitmap frame = null;
-        for (int tick = 0; frame == null && tick < 20; tick++)
+        XsdkWindowImpl screen = XsdkPlatform.Window;
+        for (int tick = 0; screen.Frames == 0 && tick < 20; tick++)
         {
-            frame = window.CaptureRenderedFrame();
             Dispatcher.UIThread.RunJobs();
+            XsdkPlatform.Render();
         }
-        if (frame == null)
+        if (screen.Frames == 0)
         {
             Console.WriteLine("FAIL: no frame");
             return 1;
@@ -460,7 +457,7 @@ public static class AvaloniaBench
             return 1;
         }
 
-        Probes(window);
+        Probes();
 
         var times = new uint[4];
         byte[] captured = new byte[Width * Height * TexelBytes];
@@ -507,40 +504,24 @@ public static class AvaloniaBench
                     Result r = result;
                     int f = r.Frames;
                     hud.Text = $"{recent.Count} fps    frame {r.FrameMs[^1]:F1} ms\n" +
-                        $"jobs {r.JobsUs / f / 1000.0:F1}  render {r.RenderUs / f / 1000.0:F1}  grab {r.GrabUs / f / 1000.0:F1}\n" +
-                        $"copy {r.CopyUs / f / 1000.0:F1}  GPU {r.GpuUs / f / 1000.0:F1}  present {(r.AcquireUs + r.PresentUs) / f / 1000.0:F1} ms (means)\n" +
+                        $"jobs {r.JobsUs / f / 1000.0:F1}  render {r.RenderUs / f / 1000.0:F1}  copy {r.CopyUs / f / 1000.0:F1}\n" +
+                        $"GPU {r.GpuUs / f / 1000.0:F1}  present {(r.AcquireUs + r.PresentUs) / f / 1000.0:F1} ms (means)\n" +
                         $"{index + 1}/{scenes.Count} {scene.Name}: {seconds - sceneClock.Elapsed.TotalSeconds:F0} s left\n" +
                         "A next scene, BACK quit";
                 }
                 Dispatcher.UIThread.RunJobs();
                 long jobsUs = part.Elapsed.Ticks / 10;
                 part.Restart();
-                // One render a frame. CaptureRenderedFrame runs jobs and forces a render up to 10 times before and
-                // again after taking the frame, for as long as jobs are left, which a running animation always leaves:
-                // up to 20 renders a frame.
-                AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+                // Draws what changed into the window's framebuffer, which then goes to the screen as it is.
+                XsdkPlatform.Render();
                 long renderUs = part.Elapsed.Ticks / 10;
-                part.Restart();
-                // The frame rendered, as the headless window keeps it: GetLastRenderedFrame would copy it, 3.6 MB, into
-                // a bitmap of its own (19-40 ms on the console). Rendering runs on this thread, so it holds still.
-                WriteableBitmap rendered = LastFrame(window);
-                long grabUs = part.Elapsed.Ticks / 10;
-                if (rendered == null)
+                bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
+                int presented = xenon_display_present(screen.Framebuffer, screen.RowBytes, lastOfScene ? 1 : 0);
+                if (presented != 0)
                 {
-                    Console.WriteLine("FAIL: no frame");
+                    Console.WriteLine($"FAIL: xenon_display_present returned {presented}");
                     quit = true;
                     break;
-                }
-                bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
-                using (ILockedFramebuffer buffer = rendered.Lock())
-                {
-                    int presented = xenon_display_present(buffer.Address, buffer.RowBytes, lastOfScene ? 1 : 0);
-                    if (presented != 0)
-                    {
-                        Console.WriteLine($"FAIL: xenon_display_present returned {presented}");
-                        quit = true;
-                        break;
-                    }
                 }
                 xenon_display_times(times);
                 if (lastOfScene && xenon_display_capture(captured) == Width)
@@ -551,7 +532,6 @@ public static class AvaloniaBench
                     result.FrameMs.Add(end - last);
                     result.JobsUs += jobsUs;
                     result.RenderUs += renderUs;
-                    result.GrabUs += grabUs;
                     result.CopyUs += times[0];
                     result.AcquireUs += times[1];
                     result.GpuUs += times[2];
@@ -568,11 +548,10 @@ public static class AvaloniaBench
             int n = Math.Max(1, result.Frames);
             Console.WriteLine($"  {result.Frames} frames in {result.Seconds:F1} s, {result.Fps:F1} fps; frame mean {result.FrameMs.DefaultIfEmpty(0).Average():F1} ms, " +
                 $"95% {result.Percentile(0.95):F1} ms, max {result.FrameMs.DefaultIfEmpty(0).Max():F1} ms; " +
-                $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, grab {result.GrabUs / n} us, copy {result.CopyUs / n} us, " +
+                $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, copy {result.CopyUs / n} us, " +
                 $"acquire {result.AcquireUs / n} us, GPU {result.GpuUs / n} us, present {result.PresentUs / n} us");
             recent.Clear();
         }
-        frame?.Dispose();
         xenon_display_close();
         Console.WriteLine($"PASS {results.Count} scenes");
         return 0;

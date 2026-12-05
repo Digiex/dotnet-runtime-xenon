@@ -218,3 +218,38 @@ What's left would be cut by these two changes:
    staging buffer the GPU copies from.
 2. **A SIMD backend for Skia's raster pipeline.** The Xenon has VMX, and that backend would bring the lowp pipeline
    with it.
+
+### XsdkPlatform: one kept framebuffer (2026-12-05)
+
+AvaloniaBench now runs on `tests/XsdkPlatform.cs` (BUILDING.md). That's an Avalonia platform of xsdk's own, whose
+window keeps one framebuffer and says so to the compositor. The compositor then draws straight into it, and only
+where something changed. There's no layer, no full-frame SrcOver, no new framebuffer each render and no render timer
+inside `RunJobs`. The framebuffer goes to `xenon_display_present` as it is.
+
+The fourth devkit run was at 1080p with 8 s per scene, with the same runtime as the third:
+
+| Scene | fps (3rd run) | fps (4th run) | Mean ms | 95% ms | Jobs ms | Render ms | Copy in ms | GPU ms |
+|---|---|---|---|---|---|---|---|---|
+| static | 7.9 | 36.2 | 28 | 20 | 14 | 7.6 | 3.3 | 1.8 |
+| spin | 10.0 | 39.1 | 26 | 28 | 5.6 | 14 | 3.2 | 1.7 |
+| slide | 2.6 | 4.0 | 249 | 251 | 6.1 | 230 | 3.0 | 1.8 |
+| fade | 1.1 | 1.8 | 543 | 795 | 5.6 | 516 | 3.0 | 1.9 |
+| scroll | 7.0 | 18.5 | 54 | 52 | 13 | 35 | 3.0 | 1.8 |
+| full | 1.3 | 1.5 | 671 | 906 | 7.0 | 639 | 3.0 | 1.7 |
+| dots | 7.1 | 16.2 | 62 | 63 | 14 | 41 | 3.0 | 1.9 |
+
+On the TV the animations were visibly smoother. The frames fetched from the console are right, with no trails left
+behind moving parts. Render with nothing changed takes 0.03 ms.
+
+What changed:
+- **Small changes became cheap.** In `static` only the counter changes, and render fell from 61 to 7.6 ms. `spin`
+  redraws 8 squares in 14 ms (was 76).
+- **Jobs fell to 6-14 ms** (was 15-326). The headless render timer had been rendering inside `RunJobs`.
+- **Large blended areas are still slow.** `slide`, `fade` and `full` redraw big areas with gradients, shadows or
+  opacity, and Skia's scalar raster pipeline takes 230-640 ms for them. `full`'s whole-frame gradient alone is about
+  the 623 ms the gradient probe takes.
+
+`static.raw` wasn't written on the console (the other six were); not looked into yet.
+
+The next big step is the second change from the list above: **a VMX backend for Skia's raster pipeline**, with lowp.
+The copy in (3 ms) could also go, if the framebuffer were the buffer the GPU reads.
