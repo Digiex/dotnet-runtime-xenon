@@ -415,6 +415,23 @@ method_should_be_regression_tested (MonoMethod *method, gboolean interp)
 		}
 	}
 
+	/* Comma-separated test names to leave out, such as ones a platform deliberately does differently. */
+	static gboolean exclude_init = FALSE;
+	static gchar **exclude_methods = NULL;
+
+	if (!exclude_init) {
+		const char *list = g_getenv ("REGRESSION_EXCLUDE_METHODS");
+		if (list && *list)
+			exclude_methods = g_strsplit (list, ",", -1);
+		exclude_init = TRUE;
+	}
+	for (gchar **excluded = exclude_methods; excluded && *excluded; excluded++) {
+		if (strcmp (method->name, *excluded) == 0) {
+			g_print ("skip %s...\n", method->name);
+			return FALSE;
+		}
+	}
+
 	MonoCustomAttrInfo* ainfo = mono_custom_attrs_from_method_checked (method, error);
 	mono_error_cleanup (error);
 	if (!ainfo)

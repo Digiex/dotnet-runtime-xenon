@@ -77,9 +77,9 @@ mini_emit_inst_for_ctor (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignat
 {
 	MonoInst *ins = NULL;
 
-	/* Required intrinsics are always used even with -O=-intrins */
+	/* Required intrinsics are always used even with -O=-intrins: CoreLib's (mini_emit_inst_for_method) */
 
-	if (!(cfg->opt & MONO_OPT_INTRINS))
+	if (!(cfg->opt & MONO_OPT_INTRINS) && m_class_get_image (cmethod->klass) != mono_defaults.corlib)
 		return ins;
 
 	ins = mono_emit_simd_intrinsics (cfg, cmethod, fsig, args);
@@ -1011,9 +1011,14 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 	MonoImage *cmethod_klass_image = m_class_get_image (cmethod->klass);
 	gboolean in_corlib = cmethod_klass_image == mono_defaults.corlib;
 
-	/* Required intrinsics are always used even with -O=-intrins */
-
-	if (!(cfg->opt & MONO_OPT_INTRINS))
+	/*
+	 * Required intrinsics are always used even with -O=-intrins. CoreLib's are
+	 * required: some [Intrinsic] methods' IL only calls themselves
+	 * (RuntimeHelpers.IsReferenceOrContainsReferences<T>, Vector.IsHardwareAccelerated
+	 * and the like), so without the intrinsic they recurse until the stack runs out,
+	 * or take a path that throws PlatformNotSupportedException.
+	 */
+	if (!(cfg->opt & MONO_OPT_INTRINS) && !in_corlib)
 		return NULL;
 
 	if (cmethod->klass == mono_defaults.string_class) {

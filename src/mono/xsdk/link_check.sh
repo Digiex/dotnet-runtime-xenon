@@ -5,6 +5,7 @@
 #   XSDK=<xsdk checkout> src/mono/xsdk/link_check.sh
 #
 # CRYPTO=1 links the crypto shim and OpenSSL too (build.sh's, over OPENSSL), and compiles the title with HOST_CRYPTO.
+# EXTRA names more files from tests/, C or assembly, compiled and linked with it (a check's native half).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -23,9 +24,15 @@ fi
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
 	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
 	-c "$root/src/mono/xsdk/tests/${TITLE:-link_check.c}" -o "$out/link_check.o"
+extra_objects=()
+for file in ${EXTRA:-}; do
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
+		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
+	extra_objects+=("$out/extra_${file%.*}.o")
+done
 set +e
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
-	"$out/link_check.o" -o "$out/link_check.elf" \
+	"$out/link_check.o" "${extra_objects[@]}" -o "$out/link_check.elf" \
 	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
 status=$?

@@ -16,6 +16,13 @@
 // opens it as it is.
 #define BASE "/game:/"
 
+// 12 MB of the title's .jit pool beside the runtime's own 4 MB (mono-xsdk.c; xsdk:docs/GUIDE.md): `mono --regression`
+// compiles every test again under each of 22 optimisation sets, and Mono's code is never freed.
+__asm__(".section .jit.host,\"awx\",@nobits\n"
+	".balign 0x10000\n"
+	".skip 0xC00000\n"
+	".previous\n");
+
 #ifdef HOST_CRYPTO
 // The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table, and the runtime's
 // hook for a library's DllImports (mono/utils/mono-xsdk.h).
@@ -63,9 +70,19 @@ static char *trusted_platform_assemblies(void)
 
 #define MAX_ARGUMENTS 64
 
+// BASE<name>.dll, newly allocated.
+static char *app_path(const char *name)
+{
+	char *path = malloc(strlen(BASE) + strlen(name) + sizeof ".dll");
+	sprintf(path, "%s%s.dll", BASE, name);
+	return path;
+}
+
 // The app's command line, from app.txt: its first line names the app (BASE<name>.dll, the path being argv[0]), and
-// each line after it is an argument.
-static int app_arguments(char **argv)
+// each line after it is an argument. A line "env:NAME=VALUE" sets an environment variable instead. A first line
+// "--regression" runs Mono's regression driver, as `mono --regression` does, over the assemblies the lines after it
+// name: every test_ method under every optimisation set (*regression is set).
+static int app_arguments(char **argv, int *regression)
 {
 	char line[512] = "Hello";
 	FILE *file = fopen(BASE "app.txt", "r");
@@ -73,17 +90,65 @@ static int app_arguments(char **argv)
 
 	if (file && fgets(line, sizeof line, file))
 		line[strcspn(line, "\r\n")] = '\0';
-	argv[argc] = malloc(strlen(BASE) + strlen(line) + sizeof ".dll");
-	sprintf(argv[argc++], "%s%s.dll", BASE, line);
+	*regression = strcmp(line, "--regression") == 0;
+	if (*regression) {
+		argv[argc++] = "mono";
+		argv[argc++] = "--regression";
+	} else {
+		argv[argc++] = app_path(line);
+	}
 	while (file && argc < MAX_ARGUMENTS && fgets(line, sizeof line, file)) {
 		line[strcspn(line, "\r\n")] = '\0';
-		if (line[0])
-			argv[argc++] = strdup(line);
+		if (strncmp(line, "env:", 4) == 0)
+			putenv(strdup(line + 4));
+		else if (line[0])
+			argv[argc++] = *regression ? app_path(line) : strdup(line);
 	}
 	if (file)
 		fclose(file);
 	argv[argc] = NULL;
 	return argc;
+}
+
+// MONO_API, declared in mini-runtime.h, which only the runtime itself includes.
+int mono_main(int argc, char *argv[]);
+
+// The checks' reporting (Native.cs, from mono-xenon): PASS or FAIL a line, counted for the summary after Main.
+int mono_xsdk_pinvoke_register(const char *module, const char *name, void *address);
+static unsigned passed_count, failed_count;
+
+static void test_check(const char *name, int passed)
+{
+	printf("%s %s\n", passed ? "PASS" : "FAIL", name);
+	fflush(stdout);
+	passed_count += passed != 0;
+	failed_count += passed == 0;
+}
+
+static void test_log(const char *message)
+{
+	printf("     %s\n", message ? message : "(null)");
+	fflush(stdout);
+}
+
+// A title linked with native checks (link_check.sh's EXTRA) registers their functions here.
+__attribute__((weak)) int mono_test_register(void)
+{
+	return 0;
+}
+
+static unsigned long read_r2(void)
+{
+	unsigned long value;
+	__asm__ volatile("mr %0, 2" : "=r"(value));
+	return value;
+}
+
+static unsigned long read_r13(void)
+{
+	unsigned long value;
+	__asm__ volatile("mr %0, 13" : "=r"(value));
+	return value;
 }
 
 int main(void)
@@ -98,7 +163,8 @@ int main(void)
 	};
 	const char *values[] = {trusted_platform_assemblies(), BASE, BASE, "linux-ppc", "true"};
 	char *argv[MAX_ARGUMENTS + 1];
-	int argc = app_arguments(argv);
+	int regression;
+	int argc = app_arguments(argv, &regression);
 	MonoAssembly *assembly;
 	MonoDomain *domain;
 	int status;
@@ -116,6 +182,17 @@ int main(void)
 		printf("host: monovm_initialize failed: 0x%x\n", status);
 		return 1;
 	}
+	if (mono_xsdk_pinvoke_register("__Internal", "mono_test_check", (void *)test_check) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 || mono_test_register() != 0) {
+		printf("host: registering native functions failed\n");
+		return 1;
+	}
+	if (regression) {
+		status = mono_main(argc, argv);
+		printf("host: mono --regression returned %d\n", status);
+		fflush(stdout);
+		return status;
+	}
 	domain = mono_jit_init_version("app", "v4.0.30319");
 	if (!domain) {
 		printf("host: the JIT didn't start\n");
@@ -126,7 +203,16 @@ int main(void)
 		printf("host: can't open %s\n", argv[0]);
 		return 1;
 	}
+	const unsigned long r2 = read_r2(), r13 = read_r13();
 	status = mono_jit_exec(domain, assembly, argc, argv);
+	if (passed_count || failed_count) {
+		// r2 is the small-data pointer xsdk keeps for C, and r13 the kernel's processor block: managed code and the
+		// runtime's trampolines must leave both alone.
+		test_check("r2 and r13 preserved", read_r2() == r2 && read_r13() == r13);
+		printf("host: %u passed, %u failed\n", passed_count, failed_count);
+		if (failed_count && status == 0)
+			status = 1;
+	}
 	printf("host: %s returned %d\n", argv[0], status);
 	fflush(stdout);
 	return status;
