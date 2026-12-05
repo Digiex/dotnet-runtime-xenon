@@ -350,9 +350,61 @@ The devkit run (bench8), with frames from SkiaScene still matching the scalar bu
 its 120 circles take 11.5 ms in Skia, clips and clears included. The rest is Avalonia's own work, managed code, on
 top of 13 ms of jobs.
 
+#### Blits in bands across the hardware threads (2026-12-06)
+
+Skia drew on one of Xenon's six hardware threads. Large blits are now split into bands of rows across all six
+(`src/core/SkParallelRows.h` and the pool at the end of `SkRasterPipelineBlitter.cpp`, both in skia-xsdk.patch):
+
+- **The pool.** The first large blit starts a worker on each hardware thread but the caller's, each waiting on its own
+  semaphore. The caller hands each worker a band, draws the first band itself and waits for every worker's post. A
+  band is at least 16384 pixels and 4 rows, so a hand-off (a kernel semaphore each way) is never most of its time.
+  The pool serves one blit at a time: a blit that finds it busy (another thread's) runs inline.
+- **What runs in bands:**
+  - the pipeline blitter's rectangles (`blitRect`, its memset fills too) and A8 masks (blurred shapes);
+  - the legacy sprite blitters (an image drawn at a whole-pixel offset: SrcOver through `SkBlitRow`, and plain copies);
+  - the legacy solid colour blitter's rectangles (`SkARGB32_Blitter::blitRect`, opaque and translucent);
+  - the image filter blur's two passes (bands of rows, then of columns).
+- **Which pipelines may run in bands.** `SkRasterPipeline::isThreadSafe()` is false when any stage writes its context:
+  SkSL's ops, the samplers' scratch (bilinear, bicubic, mipmaps), decal tiles, `store_src`/`store_dst`, callbacks and
+  the stack rewind. Those blits, and those with a clip shader, still run on one thread.
+
+The image filter blur (Avalonia draws box shadows with one) also got two changes of its own:
+
+- **A VMX inner loop** for its Gauss pass: a pixel's four channel sums in one VMX register, not four scalars through
+  the stack. VMX128 has no integer multiply, so the divide by the window's cube is a float multiply by skvx's own
+  2^32-scaled factor. An exhaustive check over every numerator a pass can produce (`tests/blur_divcheck.c`) gives
+  ScaledDividerU32's quotients exactly for windows 7 to 19 (sigma up to about 10), so only those take it.
+- **Clearing only the padding.** The X pass writes every row it covers; clearing the whole result first was 4 ms of
+  a 1128x656 blur.
+
+The devkit runs (bench9 for the first blitters, bench15 for all of it), frames from SkiaScene still matching the
+scalar build within 1:
+
+| | one thread (bench8) | bands (bench15) |
+|---|---|---|
+| Skia: clear a frame | 5.1 ms | 1.5 ms |
+| Skia: a frame's image, SrcOver | 42 ms | 12.2 ms |
+| Skia: a frame's rectangle, half-transparent colour | 41.6 ms | 11.9 ms |
+| Skia: a frame's rectangle, linear gradient | 42 ms | 10.5 ms |
+| Skia: an 800x440 rounded rectangle's blurred shadow (mask filter, sigma 6) | 19.6 ms | 11.6 ms |
+| Skia: an 800x440 layer at half opacity | 30 ms | 9.2 ms |
+| SkiaScene's 1280x720 frame | 228 ms | 85 ms |
+| `static`, `spin` | 38.4, 44.2 fps | 39.0, 49.2 fps |
+| `slide`, `fade` | 13.0, 7.6 fps | 17.5, 18.1 fps |
+| `scroll`, `full`, `dots` | 19.6, 13.2, 17.6 fps | 24.0, 32.3, 19.9 fps |
+
+What the bands don't fix:
+
+- **The image filter blur scales badly.** Its X pass over 1128x656 takes 19.8 ms on one thread and 13.9 ms on six;
+  the VMX loop took the card's X pass from 11.5 to 7.7 ms and left the Y pass (a column at a time, a new cache line
+  every pixel) at 11.5 ms. Running groups of lines in lockstep (8 rows, or strips of 32 columns) was slower still.
+  Each pixel's four-byte store goes through the write-through L1 to the L2 that all six threads share.
+- **Avalonia's box shadow is an image filter.** `DrawingContextImpl.DrawRectangle` draws the card's rounded rectangle
+  with an `SKImageFilter.CreateBlur` paint under a clip that leaves out the card. Skia then allocates a layer, draws
+  the rectangle into it, blurs all of it and draws it back: 30.5 ms for an 800x440 card. The same shadow through a
+  mask filter's blur (a small nine-patch, cached, blitted only where the clip allows) takes 4.1 ms.
+
 Still to do:
+- **Avalonia's shadows as mask filter blurs** (see above).
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
-- **SrcOver of an image:** find which blitter takes it, and why it's 11 ns a pixel.
-- **More than one hardware thread.** Skia draws on one of Xenon's six hardware threads (three cores, two threads
-  each). Large blits could be split into bands across them.
 - **The frame's copy in.**

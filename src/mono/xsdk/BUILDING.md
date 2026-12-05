@@ -34,7 +34,14 @@ console. CONSOLE.md has what the console runs found.
 - **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
   `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
   vector multiply, so code that multiplies integer vectors must do it lane by lane.
-- **Changing the patch:** edit the patched mono/skia tree and regenerate the patch with `git diff`.
+- **Threads:** under `__XSDK__`, large blits run in bands on all six hardware threads (`src/core/SkParallelRows.h`,
+  the pool at the end of `SkRasterPipelineBlitter.cpp`; CONSOLE.md). A pipeline joins in only when
+  `SkRasterPipeline::isThreadSafe()` says none of its stages writes its context; a new stage that does must be added
+  to its list.
+- **Changing the patch:** edit the patched mono/skia tree and regenerate the patch with `git diff`. New files need
+  `git add -N` first (`src/core/SkParallelRows.h` is one), or `git diff` leaves them out.
+- **The blur's float divide:** `tests/blur_divcheck.c` (any C compiler on the PC) checks the VMX blur loop's float
+  divide against Skia's integer one for every window; the loop's window range comes from it.
 
 The landaire/xenon-forge toolchain (LLVM with VMX128 and PPC64 ILP32, built with buck2) is another way to reach Xenon
 from C and C++. It's a reference for VMX128's own instructions (`vmulfp128`, 128 registers), which GCC doesn't know.

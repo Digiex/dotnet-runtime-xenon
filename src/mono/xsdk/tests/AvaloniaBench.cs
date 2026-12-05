@@ -412,6 +412,57 @@ public static class AvaloniaBench
             canvas.DrawRect(100, 100, 800, 440, gradient);
             canvas.Restore();
         });
+        // A card's box shadow as Avalonia draws it (DrawingContextImpl.DrawRectangle): an image-filter blur (12 px,
+        // sigma 3.96) of the rounded rectangle, under an antialiased clip that leaves out the card itself.
+        var card = new SkiaSharp.SKRoundRect(new SkiaSharp.SKRect(100, 100, 900, 540), 12, 12);
+        using var shadow = new SkiaSharp.SKPaint
+        {
+            IsAntialias = true,
+            Color = new SkiaSharp.SKColor(0, 0, 0, 0x80),
+            ImageFilter = SkiaSharp.SKImageFilter.CreateBlur(3.96f, 3.96f),
+        };
+        Probe("Skia: an 800x440 card's shadow, as Avalonia draws it", 3, () =>
+        {
+            canvas.Save();
+            canvas.ClipRoundRect(card, SkiaSharp.SKClipOperation.Difference, true);
+            canvas.Translate(0, 4);
+            canvas.DrawRoundRect(card, shadow);
+            canvas.Restore();
+        });
+        Probe("Skia: the same shadow without the clip", 3, () =>
+        {
+            canvas.Save();
+            canvas.Translate(0, 4);
+            canvas.DrawRoundRect(card, shadow);
+            canvas.Restore();
+        });
+        // The same shadow with a mask filter's blur instead of an image filter's: Skia blurs a small nine-patch of the
+        // rounded rectangle (and caches it) and blits only what the clip leaves.
+        using var maskShadow = new SkiaSharp.SKPaint
+        {
+            IsAntialias = true,
+            Color = new SkiaSharp.SKColor(0, 0, 0, 0x80),
+            MaskFilter = SkiaSharp.SKMaskFilter.CreateBlur(SkiaSharp.SKBlurStyle.Normal, 3.96f),
+        };
+        Probe("Skia: the same shadow as a mask filter's blur, under the clip", 3, () =>
+        {
+            canvas.Save();
+            canvas.ClipRoundRect(card, SkiaSharp.SKClipOperation.Difference, true);
+            canvas.Translate(0, 4);
+            canvas.DrawRoundRect(card, maskShadow);
+            canvas.Restore();
+        });
+        using var flat = new SkiaSharp.SKPaint { IsAntialias = true, Color = new SkiaSharp.SKColor(0, 0, 0, 0x80) };
+        Probe("Skia: its rounded rectangle unblurred, under the clip", 3, () =>
+        {
+            canvas.Save();
+            canvas.ClipRoundRect(card, SkiaSharp.SKClipOperation.Difference, true);
+            canvas.Translate(0, 4);
+            canvas.DrawRoundRect(card, flat);
+            canvas.Restore();
+        });
+        using var cardFill = new SkiaSharp.SKPaint { IsAntialias = true, Shader = gradient.Shader };
+        Probe("Skia: an 800x440 antialiased rounded rectangle, linear gradient", 3, () => canvas.DrawRoundRect(card, cardFill));
         // What the dots scene draws: 120 antialiased 20 px circles, then the same each under its own clip and over a
         // white clear of it, as Avalonia redraws a dot's dirty rectangle.
         using var dot = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(0xE0, 0x40, 0x20, 0xFF), IsAntialias = true };
