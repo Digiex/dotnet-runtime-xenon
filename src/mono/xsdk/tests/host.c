@@ -311,6 +311,19 @@ static void test_log(const char *message)
 	fflush(stdout);
 }
 
+// The native libraries linked into the title (link_check.sh's NATIVE, such as the Xbox 360 ADK's platform): each
+// NATIVE_REGISTER function registers its library's "__Internal" functions, and natives.c lists them.
+extern int (*const xsdk_native_registers[])(void) __attribute__((weak));
+
+static int register_natives(void)
+{
+	for (int i = 0; xsdk_native_registers && xsdk_native_registers[i]; i++) {
+		if (xsdk_native_registers[i]() != 0)
+			return -1;
+	}
+	return 0;
+}
+
 // A title linked with native checks (link_check.sh's EXTRA) registers their functions here.
 __attribute__((weak)) int mono_test_register(void)
 {
@@ -426,7 +439,8 @@ int main(void)
 		return 1;
 	}
 	if (mono_xsdk_pinvoke_register("__Internal", "mono_test_check", (void *)test_check) != 0 ||
-		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 || mono_test_register() != 0) {
+		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 || register_natives() != 0 ||
+		mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
 		return 1;
 	}

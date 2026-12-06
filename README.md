@@ -1,3 +1,8 @@
+> **This fork, branch `xenon`,** ports .NET 10's Mono to the Xbox 360, based on
+> [xenosworks/mono-xenon](https://github.com/xenosworks/mono-xenon)'s Mono for xsdk.
+> [src/mono/xsdk/README.md](src/mono/xsdk/README.md) says what it is and how to build it. The rest of this page is
+> dotnet/runtime's own.
+
 # .NET Runtime
 
 [![Build Status](https://dev.azure.com/dnceng-public/public/_apis/build/status/dotnet/runtime/runtime?branchName=main)](https://dev.azure.com/dnceng-public/public/_build/latest?definitionId=129&branchName=main)

@@ -11,8 +11,8 @@ console. CONSOLE.md has what the console runs found.
   `git status` in about 0.1 s, against about 33 s for WSL's git over `/mnt/c`. Each git rewrites the index with its
   own view of the files, so after using the other one the next `status` is slow again.
 - **The repository's own SDK** (`.dotnet\`, from `build.cmd` or `dotnet.cmd`) on Windows, for the managed side.
-- **For Avalonia:** SkiaSharp's native halves (`build_skia.sh`) and vulkan4xenon, built with its `make` at
-  `~/build/vulkan4xenon`.
+- **For Avalonia:** SkiaSharp's native halves (Digiex/skia-xenon's `xsdk/build_skia.sh`, below) and vulkan4xenon,
+  built with its `make` at `~/build/vulkan4xenon`.
 - **For crypto:** OpenSSL (`build_openssl.sh`).
 
 ## The native side, in WSL
@@ -22,54 +22,45 @@ console. CONSOLE.md has what the console runs found.
 | The runtime | `XSDK=~/xsdk bash src/mono/xsdk/build.sh` | `~/build/dotnet-xenon-mono/` (`libmonosgen-2.0.a`, `System.Native`, the crypto shim when OpenSSL is there) |
 | The runtime with AOT | `AOT=1 XSDK=~/xsdk bash src/mono/xsdk/build.sh` | `~/build/dotnet-xenon-mono-aot/`: the same, plus Mono's AOT compiler and AOT runtime (CONSOLE.md, "Ahead of time") |
 | A title with AOT images | `AOT_ASM='<a.s> <b.s>' OUT=~/build/dotnet-xenon-mono-aot TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | the title, each image assembled and registered |
-| Skia and HarfBuzz | `XSDK=~/xsdk bash src/mono/xsdk/build_skia.sh ~/build/skia-xenon` | `~/build/skia-xsdk/` |
+| Skia and HarfBuzz | `XSDK=~/xsdk ~/build/skia-xenon/xsdk/build_skia.sh` | `~/build/skia-xsdk/` |
 | OpenSSL | `bash src/mono/xsdk/build_openssl.sh <openssl source>` | `~/build/openssl-xsdk/` |
 | A title | `TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | `~/build/dotnet-xenon-mono/link_check.elf` |
 | Its XEX | `python3 ~/xsdk/tools/elf2xex.py link_check.elf <stage>/default.xex` | the XEX |
 
-**Skia's source** is [Digiex/skia-xenon](https://github.com/Digiex/skia-xenon), branch `xenon`: mono/skia at the
-commit SkiaSharp 3.119.4 pins (Skia m119), with the console's changes as commits on it. `build_skia.sh` names the
-skia-xenon commit it was tested with (`skia_pin`) and refuses a tree without it. Get it with its externals:
+**Skia** comes from [Digiex/skia-xenon](https://github.com/Digiex/skia-xenon), branch `xenon`: mono/skia at the
+commit SkiaSharp 3.119.4 pins (Skia m119), with the console's changes as commits on it. Its `xsdk/build_skia.sh`
+builds it, and its `xsdk/README.md` has the build's notes (the VMX pipeline, the threads, the check for VMX128's
+missing instructions) and its checks (the blur's divide, the Ganesh probe). Get it with its externals:
 
 ```sh
 git clone -b xenon https://github.com/Digiex/skia-xenon.git ~/build/skia-xenon
 cd ~/build/skia-xenon && python3 tools/git-sync-deps
 ```
 
-`build_skia.sh` builds Skia's raster pipeline with its VMX backend:
-- **Flags:** Skia is compiled with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize`, every file, since GCC
-  won't mix `-maltivec` and `-mno-altivec` objects' vector ABIs. `-DSKNX_NO_SIMD` keeps SkVx scalar: as VMX vectors
-  it made shapes slower (CONSOLE.md).
-- **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`. That's for comparisons. Name
-  another out folder as the second argument (`... build_skia.sh <source> ~/build/skia-xsdk-scalar`): the default is
-  the VMX build's folder, which it would overwrite.
-- **Shadows:** skia-xenon draws a solid shape whose paint has only a blur image filter (Avalonia's box shadows) with a
-  mask filter's blur of the same sigma, for speed (CONSOLE.md). `SKIA_SHADOW_MASK_BLUR=0` builds without that.
-- **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
-  `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
-  vector multiply, so code that multiplies integer vectors must do it lane by lane.
-- **Threads:** under `__XSDK__`, large blits run in bands on all six hardware threads (`src/core/SkParallelRows.h`,
-  the pool at the end of `SkRasterPipelineBlitter.cpp`; CONSOLE.md). `env:XSDK_BAND_CHUNKS=n` in `app.txt` sets the
-  chunks per thread (default 2). A pipeline joins in only when
-  `SkRasterPipeline::isThreadSafe()` says none of its stages writes its context; a new stage that does must be added
-  to its list.
-- **Changing Skia:** commit to skia-xenon's `xenon` branch and push it, then move `skia_pin` in `build_skia.sh` to
-  the new commit, in the runtime commit that needs it. The changes used to be a patch here, `skia-xsdk.patch`; it
-  has been taken out of this branch's history, and each runtime commit that changed it names its skia-xenon commit.
-- **The blur's float divide:** `tests/blur_divcheck.c` (any C compiler on the PC) checks the VMX blur loop's float
-  divide against Skia's integer one for every window; the loop's window range comes from it.
+`skia-xenon.commit` here names the skia-xenon commit this runtime was tested with. `build_skia.sh` writes the commit
+it built from into its out folder, and `link_check.sh` says so when the two differ. To change Skia, commit to
+skia-xenon's `xenon` branch and push it, then move `skia-xenon.commit` in the runtime commit that needs it. The
+changes used to be a patch here, `skia-xsdk.patch`; it has been taken out of this branch's history, and each runtime
+commit that changed it names its skia-xenon commit.
 
 The landaire/xenon-forge toolchain (LLVM with VMX128 and PPC64 ILP32, built with buck2) is another way to reach Xenon
 from C and C++. It's a reference for VMX128's own instructions (`vmulfp128`, 128 registers), which GCC doesn't know.
 xsdk stays on GCC.
 
 The scripts' headers describe their options. `link_check.sh` takes these:
-- `SKIA=1` links Skia and HarfBuzz (`SKIA_OUT` names another `build_skia.sh` out folder);
+- `SKIA=1` links Skia and HarfBuzz (`SKIA_OUT` names another out folder of skia-xenon's `build_skia.sh`);
 - `V4X=1` links vulkan4xenon;
 - `CRYPTO=1` links OpenSSL and the crypto shim;
-- `EXTRA='a.c b.c'` adds a check's native half from `tests/`.
+- `EXTRA='a.c b.c'` adds a check's native half from `tests/`;
+- `NATIVE='<path>/a.c <path>/b.c'` adds a native library's files from anywhere, and `NATIVE_REGISTER='f'` names the
+  functions that register its `__Internal` functions, which `host.c` calls once the runtime has started.
 
-An Avalonia title is `host.c` with `SKIA=1 V4X=1 EXTRA='xenon_display.c xenon_display_shaders.c'`.
+An Avalonia title is `host.c` with `SKIA=1 V4X=1` and the Xbox 360 ADK's native platform (its `native/`: the GPU's
+device and swapchain over vulkan4xenon, frames drawn on the CPU, the controller), as
+`NATIVE='<ADK>/native/xenon_display.c <ADK>/native/xenon_display_shaders.c' NATIVE_REGISTER=adk_native_register`.
+The ADK's `tools\New-RuntimeProfile.ps1` links it so. The runtime itself knows nothing of the screen: a title draws
+through whichever renderer it links (Skia's Ganesh here, a game framework's own Vulkan code just as well), over the
+handles that platform hands out.
 
 `host.c` is the one host for managed tests. It starts the runtime over the assemblies beside the XEX, then runs the
 app that `app.txt` names: the first line is the app's name, and each later line is one of Main's arguments.
@@ -109,15 +100,8 @@ The workspace's `Stage-Managed.ps1` does this. It takes these parameters:
 headless Xenia, and prints `default.log`. With `-NoBuild` it skips the runtime build and only relinks. With `-Gui`
 Xenia shows its window, for runs that test rendering. `-SkiaOut` links another Skia build (`SKIA_OUT`).
 
-AvaloniaXenon, for example:
-
-```powershell
-$dlls = Get-ChildItem .\avalonia-pc\bin\Release\net10.0 -Filter *.dll | ? Name -ne 'AvaloniaScene.dll' | % FullName
-.\Stage-Managed.ps1 -Source AvaloniaScene.cs,AvaloniaXenon.cs -App AvaloniaXenon -Defines AVALONIA_XENON -Stage $stage `
-    -Arguments '/game:/out','15' -Assemblies $dlls -References System.Runtime,System.Console,System.Runtime.InteropServices,`
-System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentModel,System.ComponentModel.Primitives,System.Memory
-.\Run-Smoke.ps1 -Title host.c -NoBuild -Skia -V4X -Extra xenon_display.c,xenon_display_shaders.c -Stage $stage -Seconds 560 -IdleSeconds 240 -Gui
-```
+AvaloniaXenon, the first Avalonia title here (frames drawn on the CPU and shown through `tests/xenon_display.c`), is
+gone; the display code is now the ADK's `native/`. Git history has both.
 
 AvaloniaBench, the Avalonia platform it ran on (`XsdkPlatform.cs`, `XsdkGpu.cs`, `GamePad.cs`) and the Silverdash
 controls ported for it (`TileGrid.cs`, `Hub.cs`, `Pages.cs`) moved to the Xbox 360 Homebrew App Development Kit
@@ -167,4 +151,3 @@ Some limits and tools:
 | `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
 | `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
-| `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |

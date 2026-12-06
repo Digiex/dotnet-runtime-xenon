@@ -111,7 +111,7 @@ public static class AvaloniaScene
     }
 
 #if !AVALONIA_XENON
-    // AvaloniaXenon.cs, built with AVALONIA_XENON, has its own Main and takes Build and Save from here.
+    // An app built with AVALONIA_XENON brings its own Main and takes Build and Save from here (AvaloniaXenon.cs did).
     public static int Main(string[] args)
     {
         string outFolder = args.Length > 0 ? args[0] : ".";

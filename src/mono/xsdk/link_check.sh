@@ -6,9 +6,14 @@
 #
 # CRYPTO=1 links the crypto shim and OpenSSL too (build.sh's, over OPENSSL), and compiles the title with HOST_CRYPTO.
 # EXTRA names more files from tests/, C or assembly, compiled and linked with it (a check's native half).
-# SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (build_skia.sh's, over SKIA_OUT), with P/Invoke tables
-# pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA.
-# V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA with its headers.
+# NATIVE names a native library's files from anywhere, by path, C or assembly, compiled and linked the same way, with
+# their own folders' headers; NATIVE_REGISTER names its functions that register its "__Internal" functions, which
+# host.c calls once the runtime has started (natives.c lists them). The Xbox 360 ADK's platform library is one.
+# SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (Digiex/skia-xenon's xsdk/build_skia.sh's, over
+# SKIA_OUT), with P/Invoke tables pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA. It says so
+# if they weren't built from the skia-xenon commit in skia-xenon.commit, the one this runtime was tested with.
+# V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
+# headers.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -28,6 +33,11 @@ skia_libraries=()
 skia_objects=()
 if [ -n "${SKIA:-}" ]; then
 	crypto_define+=(-DHOST_SKIA)
+	tested=$(cat "$root/src/mono/xsdk/skia-xenon.commit")
+	built=$(cat "$skia_out/skia-xenon.commit" 2> /dev/null | tr '\n' ' ' || true)
+	if [ "${built% }" != "$tested" ]; then
+		echo "link_check: $skia_out was built from skia-xenon ${built:-(unknown)}; this runtime was tested with $tested" >&2
+	fi
 	skia_libraries=("$skia_out/libSkiaSharp.a" "$skia_out/libskottie.a" "$skia_out/libsksg.a" "$skia_out/libskshaper.a"
 		"$skia_out/libskresources.a" "$skia_out/libskia.a" "$skia_out/libskcms.a" "$skia_out/libpng.a"
 		"$skia_out/libjpeg.a" "$skia_out/libwebp.a" "$skia_out/libwuffs.a" "$skia_out/libzlib.a"
@@ -58,6 +68,20 @@ for file in ${EXTRA:-}; do
 		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" "${v4x_includes[@]}" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
 	extra_objects+=("$out/extra_${file%.*}.o")
 done
+for file in ${NATIVE:-}; do
+	name=$(basename "${file%.*}")
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
+		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" -c "$file" -o "$out/native_$name.o"
+	extra_objects+=("$out/native_$name.o")
+done
+{
+	for function in ${NATIVE_REGISTER:-}; do echo "int $function(void);"; done
+	echo "int (*const xsdk_native_registers[])(void) = {"
+	for function in ${NATIVE_REGISTER:-}; do echo "	$function,"; done
+	echo "	0};"
+} > "$out/natives.c"
+"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/natives.c" -o "$out/natives.o"
+extra_objects+=("$out/natives.o")
 # AOT_ASM names AOT images, assembly text from the runtime's --aot=static,asmonly (CONSOLE.md, "Ahead of time"):
 # each is assembled and linked, and aot_modules.c lists their info symbols for host.c to register.
 aot_objects=()

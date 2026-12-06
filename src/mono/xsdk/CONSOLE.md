@@ -4,6 +4,10 @@ What runs of this port on real Xbox 360 hardware have shown, as against Xenia. X
 console does: it doesn't check alignment, doesn't model GPU time and needs no real display, so each finding here comes
 from a console run, with its log.
 
+Some files named below have moved since (2026-12-06): `build_skia.sh`, `skia-gpu/` and `tests/blur_divcheck.c` to
+Digiex/skia-xenon's `xsdk/` (`skia-gpu/` as `xsdk/gpu-probe/`), and `tests/xenon_display.c` with its shaders to the
+Xbox 360 ADK's `native/`. The runs are told with the paths of the time.
+
 ## AvaloniaXenon on the devkit (2026-12-05)
 
 The devkit is an RGLoader development kit on kernel 17559, reached through XBDM on port 730. Titles built by xsdk's
