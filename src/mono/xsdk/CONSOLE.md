@@ -505,8 +505,25 @@ With every frame drawn (each scene 15 s, render thread on hardware thread 1):
 | `scroll`, `full` | 33.7, 33.9 fps | 35.6, 34.0 fps |
 | `dots` | 25.8 fps | 24.4 fps |
 
-The renders run 1 to 7 ms longer while the UI thread works beside them, which eats what the overlap saves, so the
-bench now waits for each render (`env:BENCH_OVERLAP=1` overlaps). `dots` renders in 29 ms: 120 small ellipses.
+The renders run 1 to 7 ms longer while the UI thread works beside them, which eats most of what the overlap saves.
+`dots` renders in 29 ms: 120 small ellipses, half of it Avalonia's managed composition (matrices, bounds).
+
+#### Structs zeroed inline (2026-12-06)
+
+The render thread's profile in `dots` had 4% in `String.memset`: Mono's JIT zeroes a struct (`initobj`) with inline
+stores only up to 8 pointers, 32 bytes on ppc32, and calls the managed memset past that, so every Avalonia `Matrix`
+(nine doubles, 72 bytes) went through a call. On PowerPC the limit is now 128 bytes (`mini_emit_initobj` in
+method-to-ir.c); the JIT regression tests pass in Xenia. Each scene 15 s:
+
+| | jobs overlap the render | the UI thread waits for each render |
+|---|---|---|
+| `static`, `spin` | 48.2, 58.5 fps | 49.2, 59.5 fps |
+| `slide`, `fade` | 35.4, 45.5 fps | 35.3, 44.9 fps |
+| `scroll`, `full` | 37.3, 34.1 fps | 36.5, 34.2 fps |
+| `dots` | 26.3 fps | 24.4 fps |
+
+Overlapping is as fast or faster in each scene now, and it's how Avalonia renders, so it is the bench's default again
+(`env:BENCH_OVERLAP=0` waits).
 
 #### Profiling on the devkit (2026-12-06)
 

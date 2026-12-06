@@ -2470,7 +2470,14 @@ mini_emit_initobj (MonoCompile *cfg, MonoInst *dest, const guchar *ip, MonoClass
 
 	n = mono_class_value_size (klass, &align);
 
+#ifdef TARGET_POWERPC
+	/* On 32-bit PowerPC the limit below is 32 bytes, so a struct of a few doubles (Avalonia's 72-byte Matrix)
+	 * went through a call to the managed String.memset, a few percent of the Xbox 360's render time; inline
+	 * stores are cheaper up to 128 bytes. */
+	if (n <= 128) {
+#else
 	if (n <= TARGET_SIZEOF_VOID_P * 8) {
+#endif
 		mini_emit_memset (cfg, dest->dreg, 0, n, 0, align);
 	}
 	else {

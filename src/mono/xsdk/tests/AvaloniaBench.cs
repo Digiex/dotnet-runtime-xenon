@@ -34,9 +34,9 @@ public static class AvaloniaBench
     // The render thread's hardware thread (env:BENCH_RENDER_HW=n in app.txt; -1 keeps it on the UI thread's, 0).
     static readonly int RenderHardwareThread =
         int.TryParse(Environment.GetEnvironmentVariable("BENCH_RENDER_HW"), out int hw) ? hw : 1;
-    // Whether the next frame's jobs run while the render thread draws (env:BENCH_OVERLAP=1); by default the UI
-    // thread waits for each render, which measured faster on the devkit (CONSOLE.md).
-    static readonly bool Overlap = Environment.GetEnvironmentVariable("BENCH_OVERLAP") == "1";
+    // Whether the next frame's jobs run while the render thread draws; env:BENCH_OVERLAP=0 has the UI thread wait for
+    // each render instead (CONSOLE.md compares the two).
+    static readonly bool Overlap = Environment.GetEnvironmentVariable("BENCH_OVERLAP") != "0";
     const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
     // xsdk/kernel.h's INPUT_GAMEPAD_* buttons.
     const int Back = 0x0020, A = 0x1000;
