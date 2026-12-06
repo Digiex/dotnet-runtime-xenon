@@ -773,12 +773,12 @@ runs its images far faster than the console does (Fib(24) 1 ms there, 4 ms on th
 | ListIterate | 2288 | 484 | 629 | 478 | 565 |
 | FieldObjects | 2118 | 894 | 933 | 885 | 938 |
 | Mandelbrot | 2743 | 1061 | 1147 | 1060 | 1146 |
-| MathCalls | 993 | 2011 | 2019 | 1210 | 1188 |
+| MathCalls | 993 | 2011 | 2019 | 1210 | 978 |
 
 ("First" is the runtime as committed above; "now" has the changes below, the AOT column with CoreLib and NGenTiming
 images compiled by that runtime, `aot-images-final` in the workspace.) Mono is ahead of Silverlight on XboxNGen's
-images in five loops of six, 2 to 7 times; MathCalls is 1.2 times behind. Direct Math icalls took AOT MathCalls
-1759 -> 1188 ms, a little ahead of the JIT.
+images in all six loops: five 2 to 7 times, MathCalls just (978 against 993 ms). Direct Math icalls took AOT
+MathCalls 1759 -> 1188 ms, branch-free `sin` (below) 1188 -> 978.
 
 `app.txt` lines `<loop> <seconds>` after `NGenTiming` repeat one loop for that long, for `xbdm_profile.py`
 (`Profile-DevkitStage.ps1` in the workspace runs a stage and samples it once it has started). What the profiles
@@ -814,7 +814,12 @@ showed:
   alone (the quadrant by rounding through 1.5 * 2^52, Cody-Waite steps), within 1 ulp of glibc's over 21 million
   arguments. With the direct icalls, `Math.Sin` 440 -> 245 ns and MathCalls 1857 -> 1210 ms. Computing both
   kernels and picking branch-free was slower (1828 against 1742 ms before the direct icalls): on Xenon it's the
-  dependent floating-point chain that costs, not the branches.
+  dependent floating-point chain that costs, not the branches. Then a profile of AOT MathCalls put 82% in `sin`
+  itself, its samples on the branches after each `fcmpu`: on Xenon a branch on a floating-point compare waits for
+  the chain before it. xsdk's `tests/probe_sin.c` times variants on the console over MathCalls' arguments: `sin`
+  now takes one compare for the range (folded by `fsel`), all three Cody-Waite steps (the second's rounding error
+  carried), both kernels, and picks the quadrant's by `fsel`: 204 -> 150 ns a call (an empty call 26, `fsqrt` 57),
+  still within 1 ulp of glibc. Picking by `fsel` is what the earlier branch-free try (by exact products) lacked.
 - **The first probe** a title times right after boot runs slow (`NGenProbe`'s first, whichever it is, about 10x):
   the console is still busy after the reboot the runner does before each launch.
 
