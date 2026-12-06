@@ -16,6 +16,10 @@
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/profiler.h>
 #include <xsdk/jit.h>
+#ifdef HOST_V4X
+#include <xsdk/splash.h>
+#include <xsdk/gpu.h>
+#endif
 
 // How much of the .jit pool the JIT has taken (mono/utils/mono-xsdk.h), printed at the end of a run.
 size_t mono_xsdk_jit_used(void);
@@ -333,8 +337,54 @@ extern void **const xsdk_aot_modules[] __attribute__((weak));
 // A runtime built without AOT (build.sh without AOT=1) has no mono_aot_register_module; it's only called with images.
 #pragma weak mono_aot_register_module
 
+#ifdef HOST_V4X
+// The app's splash screen, as Silverlight's host shows its SplashScreenImage: game:\splash.raw (8 bytes, the width and
+// height, big-endian; then each pixel, 0x00RRGGBB, row by row, at most 1280x720), put up as the title starts and kept
+// until the app's first frame (xsdk's splash: vulkan4xenon's vkCreateDevice keeps one that's up, and present's first
+// frame takes it down). An app without one shows vulkan4xenon's logo once it opens the GPU, as before.
+static void show_splash(void)
+{
+	uint32_t size[2];
+	uint32_t *pixels;
+	FILE *file = fopen(BASE "splash.raw", "rb");
+	NTSTATUS status;
+
+	if (!file)
+		return;
+	if (fread(size, sizeof size, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > 1280 || size[1] > 720) {
+		printf("host: splash.raw: not an image\n");
+		fclose(file);
+		return;
+	}
+	pixels = malloc((size_t)size[0] * size[1] * 4);
+	if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
+		printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
+		free(pixels);
+		fclose(file);
+		return;
+	}
+	fclose(file);
+	// The console's boot animation keeps flipping its own frames until the GPU is taken, so a splash shown before
+	// stays behind it: the GPU opens first. vulkan4xenon's open is then a second one, and the exit closes both.
+	status = xsdk_gpu_open();
+	if (!NT_SUCCESS(status)) {
+		printf("host: splash: the GPU didn't open: 0x%08X\n", (unsigned)status);
+		free(pixels);
+		return;
+	}
+	xsdk_splash_set_image(pixels, size[0], size[1]);
+	status = xsdk_splash_begin();
+	xsdk_splash_set_image(NULL, 0, 0);
+	free(pixels);
+	printf("host: splash %ux%u: 0x%08X\n", (unsigned)size[0], (unsigned)size[1], (unsigned)status);
+}
+#endif
+
 int main(void)
 {
+#ifdef HOST_V4X
+	show_splash();
+#endif
 	const char *keys[] = {
 		"TRUSTED_PLATFORM_ASSEMBLIES",
 		"APP_PATHS",

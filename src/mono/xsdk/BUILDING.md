@@ -71,6 +71,14 @@ and some app names pass. Such a file goes beside the XEX under a short name, and
 reads that as the assembly's file under its long name (`monovm.c`), and the image keeps its assembly name. `app.txt`
 names the app by its long name. The Xbox 360 Homebrew App Development Kit's build does the renaming.
 
+Built with `V4X=1`, `host.c` shows the app's splash screen from `splash.raw` beside the XEX, as Silverlight's host
+shows an app's `SplashScreenImage`. The file holds the width and height (big-endian 32-bit), then each pixel as
+`0x00RRGGBB`, row by row, at most 1280x720. The host opens the GPU and puts the image up before the runtime starts.
+It stays up until the app's first frame: vulkan4xenon's `vkCreateDevice` keeps a splash that is already up, and the
+first present takes it down. The GPU must be open first: until a title takes the GPU, the console's boot animation
+keeps flipping its own frames over anything the title shows. Without `splash.raw`, the app shows vulkan4xenon's logo
+once it opens the GPU, as before. The ADK's build writes `splash.raw` from the app's `SplashScreenImage.png`.
+
 ## The managed side, on Windows
 
 A test app is compiled from `tests/*.cs` against the repository's reference assemblies. It goes into a stage folder

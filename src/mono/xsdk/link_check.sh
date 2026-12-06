@@ -44,6 +44,7 @@ v4x=${V4X_DIR:-$HOME/build/vulkan4xenon}
 v4x_includes=()
 v4x_libraries=()
 if [ -n "${V4X:-}" ]; then
+	crypto_define+=(-DHOST_V4X)
 	v4x_includes=(-I"$v4x/include" -I"$v4x/third_party/vulkan-headers/include")
 	v4x_libraries=("$v4x/build/libvulkan4xenon.a")
 fi
