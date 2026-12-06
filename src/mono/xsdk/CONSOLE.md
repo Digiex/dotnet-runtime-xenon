@@ -21,7 +21,7 @@ The console raises that exception for `lfs`, `lfd`, `stfs` and `stfd` at an addr
 and its kernel doesn't fix them up, while unaligned integer loads and stores run (xsdk's docs/HARDWARE.md, "Floats at
 any address, milestone 23"). Xenia does the access, so the same title ran there.
 
-The fix (2b17640d) is in `mono/mini/memory-access.c`. For xsdk the JIT splits R4 and R8 accesses that the IL marks
+The fix (f15237618) is in `mono/mini/memory-access.c`. For xsdk the JIT splits R4 and R8 accesses that the IL marks
 unaligned into byte copies: the `unaligned.` prefix, `Unsafe.ReadUnaligned` and `Unsafe.WriteUnaligned`. Unaligned
 integer accesses stay single loads and stores. One case is still left: a float at an odd offset in a `Pack=1` struct,
 read with `ldfld`, carries no unaligned flag and still goes through the FPU.
@@ -221,7 +221,7 @@ What's left would be cut by these two changes:
 
 ### XsdkPlatform: one kept framebuffer (2026-12-05)
 
-AvaloniaBench now runs on `tests/XsdkPlatform.cs` (BUILDING.md). That's an Avalonia platform of xsdk's own, whose
+AvaloniaBench now runs on `XsdkPlatform.cs` (now the ADK's `library/Adk360.Platform`). That's an Avalonia platform of xsdk's own, whose
 window keeps one framebuffer and says so to the compositor. The compositor then draws straight into it, and only
 where something changed. There's no layer, no full-frame SrcOver, no new framebuffer each render and no render timer
 inside `RunJobs`. The framebuffer goes to `xenon_display_present` as it is.
@@ -256,7 +256,7 @@ The copy in (3 ms) could also go, if the framebuffer were the buffer the GPU rea
 
 ### Skia's raster pipeline on VMX (2026-12-05)
 
-`skia-xsdk.patch` now gives `SkRasterPipeline_opts.h` a VMX backend (`JUMPER_IS_VMX`), chosen when GCC builds with
+skia-xenon now gives `SkRasterPipeline_opts.h` a VMX backend (`JUMPER_IS_VMX`), chosen when GCC builds with
 AltiVec on. `build_skia.sh` builds Skia with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize` (BUILDING.md).
 It's highp only: four float lanes, the eight colour channels in v2-v9. The backend:
 - **Types:** GCC's generic vectors, through AltiVec's intrinsics (`vec_madd`, `vec_sel`, `vec_re`, `vec_rsqrte`,
@@ -353,7 +353,7 @@ top of 13 ms of jobs.
 #### Blits in bands across the hardware threads (2026-12-06)
 
 Skia drew on one of Xenon's six hardware threads. Large blits are now split into bands of rows across all six
-(`src/core/SkParallelRows.h` and the pool at the end of `SkRasterPipelineBlitter.cpp`, both in skia-xsdk.patch):
+(`src/core/SkParallelRows.h` and the pool at the end of `SkRasterPipelineBlitter.cpp`, both in skia-xenon):
 
 - **The pool.** The first large blit starts a worker on each hardware thread but the caller's, each waiting on its own
   semaphore. A band is at least 16384 pixels and 4 rows, so a hand-off (a kernel semaphore each way) is never most
@@ -862,7 +862,7 @@ gradient took 63.5 ms to render even with no load at all (14.6 fps), dots 34.6 a
 worker spinning on a lock (Skia has spinlocks) beside the thread holding it on its own hardware thread; not looked
 into further.
 
-**The pool now** (skia-xsdk.patch, `SkXsdkParallelRows`):
+**The pool now** (skia-xenon, `SkXsdkParallelRows`):
 - A blit is cut into chunks, two per thread taking part (`env:XSDK_BAND_CHUNKS=n` sets the number, for trying).
   Each thread runs its own chunks.
 - The caller then waits for the rest, but only as long as its own chunks took (at least 0.25 ms). After that it
@@ -875,7 +875,7 @@ into further.
   (`run_chunks`, `state` read back as 0x100).
 - A worker is posted only when it has no wake-up pending, so its semaphore can't pile up posts.
 
-Stealing right away, the first version (f12ef897), cost the bench about 3 fps with no load (dots 34.5 -> 31.6,
+Stealing right away, the first version (7a9f1957c), cost the bench about 3 fps with no load (dots 34.5 -> 31.6,
 copy 1.5 -> 2.7 ms), even at one chunk per thread. It took chunks from workers that were only waking up. With
 stealing off, or delayed as now, the no-load numbers match the old pool's (old pool rebuilt and rerun the same day:
 slide 41.5, full 34.8, dots 34.5 fps; this pool: slide 40.1, full 34.3, dots 34.4, copy about 1.5 ms).
@@ -957,56 +957,9 @@ against 36 and 5.
 
 ## Silverdash's shelf: the `tiles` scene (2026-12-06)
 
-SILVERDASH.md lists what Silverdash360's UI needs; its first step is TileGrid's scrolling. AvaloniaBench's `tiles`
-scene is the library's cover view built as TileGrid builds it: 300 titles in two rows of 176 by 232 tiles on a
-Canvas, moved by a TranslateTransform in 150 ms steps with Silverlight's exponential ease-out (exponent 5), a step
-each 180 ms as a held D-pad repeats. Tiles are made as a scroll shows them and dropped as it leaves them, each as
-CoverTileTemplate makes it: the box front (a JPEG decoded on hardware thread 3 into a cache of 120), a caption on a
-gradient, two lines of text and the selection frame; every seventh tile is dimmed to 0.75. `tests/make_covers.py`
-writes the 24 JPEGs, staged as `game:\covers`.
-
-Avalonia centres a child that's wider than its slot when its alignment is Stretch: the 29130 px Canvas inside the
-1184 px view started 14000 px to the left, off the screen. TileGrid's surface needs Left and Top alignment.
-
-The first run, devkit, 15 s: **9.8 fps**, render 92 ms a frame; with the `alloc-reuse` load as well, 9.1 fps. The
-covers took 6.2 ms each to decode (9.1 under the load). Silverdash's own comment in TileGrid gives Silverlight
-75 ms a frame drawn and 29 ms with the tiles kept as bitmaps (`BitmapCache`) while moving.
-
-Variants leave a part out or change it (`tiles-<variant>` as the third argument; they don't run otherwise):
-
-| variant | fps | render (ms) |
-|---|---|---|
-| as Silverdash draws it | 9.8 | 92 |
-| covers decoded at the tile's width (`small`) | 9.6 | 97 |
-| covers at low interpolation (`low`) | 12.6 | 73 |
-| covers unfiltered (`nearest`) | 16.5 | 55 |
-| no covers (`noart`) | 21.1 | 42 |
-| no captions (`nocaption`) | 19.6 | 46 |
-| captions without text (`notext`) | 15.6 | 58 |
-| no dimmed tiles (`noopacity`) | 13.5 | 68 |
-
-A profile (xbdm_profile.py, 30 s) of the render thread: 22% `portable::gradient` (the captions), 30% bilinear image
-scaling in Skia's legacy bitmap path (`S32_alpha_D32_filter_DX`, `filter_scale`), 4% LCD text, the rest blits. The
-band workers were mostly idle: a tile's draws are each under the pool's two bands, and the legacy image path doesn't
-go through it. The frame is drawn on one hardware thread.
-
-### Tiles kept as bitmaps, and scrolled at whole pixels (2026-12-06)
-
-Avalonia 12 has Silverlight's `BitmapCache` (`Visual.CacheMode = new BitmapCache()`): a cached visual is drawn into a
-layer of its own (`CreateOffscreenRenderTarget`) when it changes, and each frame the layer is drawn with one
-`DrawBitmap` (ServerCompositionVisualCache). More variants, devkit, 15 s:
-
-| variant | fps | render (ms) |
-|---|---|---|
-| as Silverdash draws it | 9.8 | 92 |
-| scrolled at whole pixels (`whole`, set from Update with the same ease) | 12.8 | 72 |
-| dimmed tiles' art and caption at 0.75 rather than the tile (`dimparts`) | 12.8 | 71 |
-| each tile a `BitmapCache` (`cached`) | 15.4 | 60 |
-| both (`cached-whole`) | **24.2** | 37 |
-
-`small` (covers decoded at the tile's width) is no help: `Bitmap.DecodeToWidth` at high quality took 47 ms a cover on
-the decoding thread against 6 for a full decode. A profile of `cached-whole` (70 s run, 20.7 fps): the render thread
-spent 30% in `blit_row_s32a_opaque`, drawing the tiles' layers onto the frame, and 8% in `rect_memset32`, clearing.
+The `tiles` scene, Silverdash's cover shelf built as its TileGrid builds it, and its variants (tiles kept as
+bitmaps, scrolled at whole pixels) are in the Xbox 360 ADK's `docs/console-runs.md`, with AvaloniaBench. On the
+CPU it ran at 9.8 fps as Silverdash draws it and 24.2 fps with each tile a `BitmapCache` and whole-pixel scrolling.
 
 ## The GPU (2026-12-06)
 
@@ -1056,7 +1009,7 @@ for input-attachment usage, and Skia makes a descriptor set layout of input atta
 patch leaves both out (`GrVkGpu.cpp`, `GrVkImage.cpp`, `GrVkCaps.cpp`, `GrVkResourceProvider.cpp`), and Skia then
 reads a destination it blends with by copying it (an overlay blend made one `vkCmdCopyImage`).
 
-With all of it, **all 46 modules compile and nothing is refused** (`skia-xsdk.patch`, xsdk's `xost-position-readback`
+With all of it, **all 46 modules compile and nothing is refused** (skia-xenon, xsdk's `xost-position-readback`
 branch). The probe also dumps the SkSL of each pipeline (`sksl_NNN.txt`, through Skia's persistent cache) to see
 what a refused module was. `build_skia.sh` builds Ganesh on Vulkan for the console with `SKIA_GPU=vulkan`.
 
@@ -1073,7 +1026,7 @@ them), 56 draws, 56 pipeline binds and one 78 KB glyph upload, and matched the C
 ### Ganesh on the console
 
 `skia-gpu/build_probe_xsdk.sh` builds the same probe for the console, against Skia built with `SKIA_GPU=vulkan` (which
-needs SkiaSharp's C API kept off the GL backend it doesn't have: the patch's `SK_ONLY_GL`) and vulkan4xenon, with
+needs SkiaSharp's C API kept off the GL backend it doesn't have: skia-xenon's `SK_ONLY_GL`) and vulkan4xenon, with
 xsdk's `xost-position-readback` branch, into a stage folder (default.xex, fonts\DejaVuSans.ttf, out\). On the
 devkit it draws each step on vulkan4xenon and on Skia's raster backend and compares them, then times the tiles-like
 frame (`dk-gpuprobe4`, 2026-12-06):
@@ -1084,7 +1037,7 @@ frame (`dk-gpuprobe4`, 2026-12-06):
   dp2add adding zero, as `dot` does (`test_length_vec2.py`, Skia's circle shader on the simulator). With it every
   step matches the CPU's pixels, but at the edges of large glyphs and circles, as on the PC.
 - A probe's own bitmap written as `SkColor` integers came out with its bytes reversed, on the GPU and in the CPU's
-  mipmaps alike: the patch keeps BGRA's bytes B, G, R, A in memory, and an integer `0xAARRGGBB` stores A, R, G, B on
+  mipmaps alike: skia-xenon keeps BGRA's bytes B, G, R, A in memory, and an integer `0xAARRGGBB` stores A, R, G, B on
   the console. Pixels have to be written as bytes (codecs do), or with Skia's own packing.
 - Making the 54 shader modules took 2.1 s, nearly all of it xost compiling the two unrolled 1D blurs (0.9 s each);
   the others took 0.2 to 5 ms, and the overlay blend's 70 ms. Pipelines took under a millisecond. A title wants them
@@ -1111,16 +1064,16 @@ So Ganesh on vulkan4xenon is the way to draw on the GPU.
 AvaloniaBench built with `XSDK_GPU` (BUILDING.md) draws through Ganesh on the console. Its parts:
 
 - **SkiaSharp.** `build_skia.sh` with `SKIA_GPU=vulkan` builds SkiaSharp's and HarfBuzzSharp's native halves with
-  Ganesh on Vulkan (`~/build/skia-xsdk-vk`). `GRContext.CreateVulkan` works as it is, with two changes in the patch:
+  Ganesh on Vulkan (`~/build/skia-xsdk-vk`). `GRContext.CreateVulkan` works as it is, with two changes in skia-xenon:
   - With VMA off, Skia makes no memory allocator, and SkiaSharp hands it none: `GrVkGpu::Make` falls back to one of
-    the patch's (`XenosMemoryAllocator`, a `VkDeviceMemory` for each image and buffer).
+    skia-xenon's (`XenosMemoryAllocator`, a `VkDeviceMemory` for each image and buffer).
   - SkiaSharp's options can't turn off the tessellation path renderer, whose shaders xost can't take: the console's
     Vulkan contexts are made without it (`gr_context.cpp`).
 - **The device.** `tests/xenon_display.c`'s `xenon_gpu_open` makes the instance, device and swapchain as
   `xenon_display_open` does, without the quad, and hands Skia the handles and vulkan4xenon's functions
   (`xenon_gpu_handles`, `xenon_gpu_proc`). `xenon_gpu_acquire` and `xenon_gpu_present` take no semaphores:
   vulkan4xenon replays its one queue in order.
-- **Avalonia.** `tests/XsdkGpu.cs` is the GPU `UseXsdk` takes. Avalonia.Skia makes a GPU context only from its own
+- **Avalonia.** `XsdkGpu.cs` (now the ADK's `library/Adk360.Platform`) is the GPU `UseXsdk` takes. Avalonia.Skia makes a GPU context only from its own
   kinds or from an `ISkiaGpu`, which is internal; its Vulkan platform makes its own instance and swapchain through a
   loader, and its context interface has internal members. So `XsdkGpu` implements `ISkiaGpu` itself: it's compiled
   against a copy of Avalonia.Skia.dll with that interface public, and runs against the real one, which Mono allows
@@ -1154,7 +1107,7 @@ with the frames presented a second beside it. Both tiles runs have the covers (`
 | dots | 34.5 | 43.7 (43.7) | 26.9 / 14.6 |
 | **tiles, as Silverdash draws it** | **9.6** | **46.3 (44.2)** | 94.4 / 9.0 |
 
-Silverlight on the console drew the tiles at 75 ms a frame, and 29 ms with `BitmapCache` (TileGrid's comment above).
+Silverlight on the console drew the tiles at 75 ms a frame, and 29 ms with `BitmapCache` (TileGrid's comment; the ADK's `docs/console-runs.md`).
 On the GPU the shelf takes 9 ms to render and 4.6 ms of Skia's flush and submit, which includes each new tile's cover
 upload. Its frames' 95th percentile is 41 ms: a step that makes a column of tiles also decodes and uploads their
 covers.
@@ -1171,160 +1124,8 @@ GPU and CPU captures of the same scenes match, but for the animations' phase and
 ones (`dk-benchgpu2`) had xost make 37 shaders, and one fragment shader of the spin scene's turning squares was refused
 for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one multiply-add (`test_fma.py`).
 
-### TileGrid ported, with gamepad events (2026-12-06)
+### The ported Silverdash controls (2026-12-06)
 
-The `grid` scene is Silverdash's own TileGrid, ported (`tests/TileGrid.cs`), showing the library's 300 covers in two
-rows. It has focus, and it's moved by `tests/GamePad.cs`'s routed events, as Silverdash's pages are. A script stands in
-for the controller, in a 12-second round:
-1. the D-pad held right for 4 s, a move each repeat;
-2. a tap down and a tap up;
-3. RT held 2 s, a page each of TileGrid's own repeats;
-4. the left stick held left 3.5 s, with TileGrid's moves that speed up;
-5. A.
-
-`grid-pad` takes the console's controller instead: A doesn't skip it, BACK ends the run. Unlike `tiles`, whose
-selection steps every 180 ms throughout, the script has pauses, pages and moves that don't scroll.
-
-On the devkit, through the GPU, 15 s:
-- `dk-grid1`: `tiles`, then `grid`, in one run;
-- `dk-gridload1`: `grid` alone under `env:BENCH_LOAD=alloc-reuse`, the catalogue load of "UI under background load".
-
-| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
-|---|---|---|---|---|---|
-| `tiles` | 44.5 | 43.5 | 21.9 / 40.4 / 675 | 86 / 8 | 4.0 / 9.4 / 4.7 |
-| `grid` | 49.7 | 32.3 | 19.7 / 33.2 / 196 | 38 / 17 | 3.1 / 5.9 / 2.8 |
-| `grid`, background load (108 rounds/s) | 42.2 | 26.7 | 23.1 / 39.8 / 815 | 51 / 21 | 4.6 / 6.7 / 3.6 |
-
-How to read it:
-- The two scenes aren't the same work. A frame that changes nothing presents nothing, and `grid`'s script has pauses
-  and moves that don't scroll. So a third of its loop passes present nothing, and its fps and its means of each part
-  count those idle passes too. They're lower than a moving frame's, and not comparable with `tiles`'.
-- In the run alone, `grid`'s max is the scene's first frame: the JIT and the first layout, 748 to 815 ms. In
-  `dk-grid1`, `tiles` ran before it and took that frame.
-- What the other slow frames (over 50 ms) are hasn't been profiled. The likely ones are an RT page, which makes a
-  screen of tiles in one frame and asks for their covers, and a column scrolled in.
-
-The scene itself, in `dk-grid1`:
-- The grid kept focus.
-- The pad's events: 5 downs, 35 repeats, 180 stick moves and 2 trigger moves.
-- The selection went from 0 to 86 by 70 scrolls, with A invoking once.
-- 218 tiles were made, in 251 ms in all, with 18 on the surface at a time. The covers' cache gave 84 and the thread
-  decoded 134.
-- Under the load, the same script ended at 92 with 68 scrolls: the repeats are timed, so the moves differ a little
-  with the frame times.
-- The capture shows the selection on title 86, grown, with its frame, and the margin column clipped at the view's edge.
-
-The same scene runs on the PC build (`BENCH_PC`), focused, with the same button and trigger event counts. Its stick
-counts differ, as the PC's unpaced loop polls the stick on every pass.
-
-`grid-pad`, 6 s on the devkit (`dk-gridpad1`), read the console's controller through `xenon_pad_state`:
-- The controller answered all 300 polls.
-- 4 presses during the run moved the selection 4 columns.
-- The left stick rests at -7807,503: just inside XInput's dead zone of 7849, so it raised nothing.
-
-### The hub ported: section slides and wallpaper fades (2026-12-06)
-
-The `hub` scene is Silverdash's hub, ported (`tests/Hub.cs`; SILVERDASH.md says what's left out). It has five sections,
-each a ported TileGrid:
-- home and apps: a row of big covers;
-- games: two rows of 300;
-- media: two rows of 60;
-- settings: a vertical list of 40 rows, as wide as the grid (`TileWidth = 0`).
-
-It also has four 1280x720 wallpapers, one a section by Silverdash's slots. Moving to a section:
-1. the section's name turns bold;
-2. the section slides 40 px in from its side in 160 ms, with Silverlight's exponential ease-out;
-3. it fades in over 300 ms, kept as a bitmap while it does (Silverdash's `BitmapCache`);
-4. its wallpaper fades in over the last one in 300 ms.
-
-A section is built the first time the user stops on it for 300 ms, then faded in.
-
-A script stands in for the controller in a 16-second round, starting at the hub's first poll (after its first frame):
-1. RB four times, 1.5 s apart;
-2. the D-pad held down in the settings list;
-3. LB three times, 0.2 s apart, so two wallpaper fades are cut short;
-4. the D-pad held right in games;
-5. LB to home;
-6. two D-pad taps, then the D-pad held right from home's second-last tile, whose repeats at the end stay in home
-   (the hub's 400 ms edge cooldown), and a last tap past the end into games.
-
-`hub-nocache` is the same without the bitmap while a section fades in.
-
-The bench also counts the passes that presented a frame, and their own times ("presenting passes"). Without them,
-a scene that stands still between presses has its idle passes in its means: three in five of the hub's.
-
-On the devkit through the GPU, 18 s a scene, each after `grid` in its own run so both are equally warm (`dk-hub6`,
-`dk-hub7`, `dk-hubload1`). The sections' grids didn't keep their tiles as bitmaps while scrolling, TileGrid's
-default then ("Bitmaps on the GPU" below). The times are the presenting passes':
-
-| Scene | Presented a second | Mean / 95% ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
-|---|---|---|---|---|
-| `hub` | 21.8 | 20.4 / 32.9 | 17 / 8 | 2.7 / 4.6 / 2.6 |
-| `hub-nocache` | 22.4 | 19.8 / 26.8 | 18 / 9 | 2.8 / 6.0 / 2.9 |
-| `hub`, background load (114 rounds/s) | 21.2 | 20.9 / 32.6 | 17 / 8 | 3.0 / 4.9 / 2.7 |
-
-Each run did the whole script:
-- 15 presses and 23 or 24 repeats;
-- 11 sections shown, 10 slides, and all 5 sections built;
-- 1 move by an edge, with 4 edge pushes held back;
-- 10 wallpaper fades, 8 ending and 2 cut short.
-
-How to read it:
-- The hub's moving frames average about 50 a second. Their 95th percentile is two vblanks (33 ms), and about one in
-  25 takes longer.
-- Keeping the fading section as a bitmap makes no clear difference on the GPU. Without it the render takes 1.4 ms
-  longer a frame, as the section is drawn on each frame of its fade, but its 95th percentile was lower.
-- The catalogue's background load changes nothing measurable here.
-- What the 8 or 9 frames over 50 ms are hasn't been profiled. The five sections' builds are the likely ones: each
-  makes a screen of tiles at once and asks for their covers.
-- Making the four wallpapers, per pixel in managed code, took 1.5 s, before the scene's clock starts.
-
-The capture (`dk-hub5`) shows games after the push past home's edge:
-- the name in bold;
-- the wallpaper under its shade;
-- title 20 selected, as the D-pad left it.
-
-A GPU capture used to be taken only if the scene's last frame drew something. A frame that changes nothing presents
-nothing, so a still last frame wasn't captured. The bench now asks for one through the scene's last 100 ms and
-changes the counter's box a little each of those frames, so one draws. `InvalidateVisual` on the stage didn't make
-the compositor draw.
-
-### Bitmaps on the GPU (2026-12-06)
-
-Silverdash keeps its grids' tiles as bitmaps (`BitmapCache`) while they scroll. On the CPU that took Silverlight's
-shelf from 75 to 29 ms a frame ("Tiles kept as bitmaps" above has Avalonia's). On the GPU it still pays. The times
-are of the passes that presented a frame, each scene after `tiles` in its own run (`dk-tilesgpu1`, `dk-gridc1`,
-`dk-gridc2`):
-
-| Scene | Presented a second | Mean / 95% ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
-|---|---|---|---|---|
-| `tiles` | 43.1 | 23.1 / 40.5 | 84 / 9 | 4.0 / 9.8 / 5.3 |
-| `tiles-cached` (every tile kept) | 50.6 | 19.0 / 35.1 | 65 / 3 | 2.6 / 4.0 / 2.8 |
-| `grid`, tiles kept while scrolling | 34.5 | 19.7 / 29.0 | 23 / 15 | 3.0 / 3.7 / 3.0 |
-| `grid-nocache` | 32.4 | 21.0 / 40.0 | 36 / 14 | 3.5 / 9.0 / 4.6 |
-
-So the ported TileGrid keeps its tiles as bitmaps while it scrolls, as Silverdash does (`Motion.CacheWhileScrolling`,
-on). The `grid` and `hub` runs above, before this change, drew their tiles each frame. The hub's fading section is
-the exception: there the bitmap made no clear difference.
-
-## Pages and navigation (2026-12-06)
-
-The `pages` scene is Silverdash's frame, ported (`tests/Pages.cs`; SILVERDASH.md): the hub as its first page, with
-stand-ins for a title's page and the settings pages. A opens a page afresh, and B goes back to the page before, made
-again. The script, in a 20-second round from the first poll:
-1. A on home's first cover; the D-pad held down in the title's list; B;
-2. RB to games, two taps right, A on that cover, a tap down, B;
-3. LB twice to settings, round the end; two taps down; A on that row; the D-pad held down; A; B; B;
-4. RB round the end to home.
-
-On the devkit through the GPU, 21 s, after `grid` (`dk-pages1`):
-- **It went where the script went.** 10 pages were made: 6 opened afresh and 4 by B. It arrived at title 0, title 4,
-  settings 2, settings 2.5, settings 2 again (back at row 5, as it was left: `BackSelection`), the hub again, and
-  title 0 in the next round. The same as the PC build.
-- **The hub came back as it was left.** It was made again each time B returned to it, with its section and
-  selection, and the bumpers and edges kept working: its sections outlive its pages.
-- **Times.** 11.7 frames a second presented, as most of the round stands still. The presenting passes: mean
-  22.5 ms, 95th percentile 33.8 ms, 13 over 33 ms and 9 over 50 ms. Jobs took 3.6 ms, the render 4.3 ms and Skia's
-  flush 3.8 ms. What the slow frames are hasn't been profiled. A page's first visit is likely, as its code is compiled
-  by the JIT then and its controls laid out for the first time.
-- The capture shows title 0's page: its box front, its name, and its list focused on the first row.
+Silverdash's TileGrid, hub and page frame, ported to Avalonia, are the Xbox 360 ADK's (`library/Adk360.Controls`).
+Their runs on the devkit (`grid`, `hub`, `pages`, and bitmaps on the GPU) are in the ADK's `docs/console-runs.md`.
+Silverdash360's own `AVALONIA.md` (branch `avalonia-port`) says what its UI needs and the order of the work.

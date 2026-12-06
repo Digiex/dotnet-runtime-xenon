@@ -1031,7 +1031,7 @@ int xenon_pad_buttons(void)
 	return state.gamepad.buttons;
 }
 
-// Controller 0's whole state, for gamepad events (tests/GamePad.cs): out[0] the buttons, out[1] and out[2] the left and
+// Controller 0's whole state, for the Xbox 360 ADK's gamepad events: out[0] the buttons, out[1] and out[2] the left and
 // right triggers (0-255), out[3..6] the left stick's x and y and the right stick's x and y (-32768-32767, y up). 0 when
 // it's read, -1 when the controller isn't connected.
 int xenon_pad_state(int32_t *out)

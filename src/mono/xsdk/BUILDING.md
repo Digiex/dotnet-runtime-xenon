@@ -122,8 +122,9 @@ System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentMo
 AvaloniaBench, the Avalonia platform it ran on (`XsdkPlatform.cs`, `XsdkGpu.cs`, `GamePad.cs`) and the Silverdash
 controls ported for it (`TileGrid.cs`, `Hub.cs`, `Pages.cs`) moved to the Xbox 360 Homebrew App Development Kit
 (`tests\AvaloniaBench`, `library\Adk360.Platform`, `library\Adk360.Controls`; its `docs/bench.md`). There it builds as
-an app on the kit's platform. CONSOLE.md keeps the bench's history; its earlier runs were built from this folder
-(git history has the files).
+an app on the kit's platform. CONSOLE.md keeps the runtime's, Skia's and the GPU's findings from the bench; the
+ADK's `docs/console-runs.md` has the Silverdash controls' runs. The earlier runs were built from this folder (git
+history has the files).
 
 Xenia runs need `--writable_code_segments=true` for the JIT. Treat Xenia's timings and pixels as Xenia's: it doesn't
 check alignment, model GPU time or need a real display (CONSOLE.md).
