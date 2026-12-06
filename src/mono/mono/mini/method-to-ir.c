@@ -54,6 +54,8 @@
 #include <mono/metadata/tokentype.h>
 #include <mono/metadata/tabledefs.h>
 #include <mono/metadata/marshal.h>
+#include <mono/metadata/icall-internals.h>
+#include <mono/metadata/icalls.h>
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/debug-internals.h>
 #include <mono/metadata/gc-internals.h>
@@ -2199,6 +2201,20 @@ direct_icalls_enabled (MonoCompile *cfg, MonoMethod *method)
 
 	if (method && cfg->compile_aot && mono_aot_direct_icalls_enabled_for_method (cfg, method))
 		return TRUE;
+
+#ifdef TARGET_XSDK
+	/*
+	 * Icalls that can't throw (MONO_ICALL_FLAGS_NO_EXCEPTION: Math's and MathF's) are called directly, their
+	 * wrapper's native call inlined. The wrapper builds a full LMF, on PowerPC all 36 callee-saved registers, and
+	 * looks up the thread's LMF address through TLS: about 200 ns a call on Xenon, for a floor that takes a few. They
+	 * are leaves that neither throw nor call back into the runtime, so nothing needs to walk the stack through them.
+	 */
+	if (method && (method->iflags & METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL)) {
+		guint32 icall_flags = 0;
+		if (mono_lookup_internal_call_full_with_flags (method, FALSE, &icall_flags) && (icall_flags & MONO_ICALL_FLAGS_NO_EXCEPTION))
+			return TRUE;
+	}
+#endif
 
 	/* LLVM on amd64 can't handle calls to non-32 bit addresses */
 #ifdef TARGET_AMD64

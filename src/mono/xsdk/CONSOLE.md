@@ -744,18 +744,24 @@ sets CR1), not "sqrt double". Now the plain forms; no difference in Xenia, the c
 
 ### On the devkit (2026-12-06)
 
-NGenTiming on the devkit, warm runs in ms. The first two columns are the runtime as committed above; the last two
-add the CreateSpan and libm changes below. XboxNGen has no devkit numbers yet: its column above is Xenia's, which
-runs its images far faster than the console does (its Fib(24) takes 1 ms there), so it can't stand beside these.
+NGenTiming on the devkit, warm runs in ms, against XboxNGen's NGenBench on the same devkit (Silverlight with its "ours"
+images of mscorlib, the platform and NGenBench: `Run-SilverlightPackage.ps1` in the workspace converts every module
+with `xextool -r a -m d`, as Plex360's build does, uploads the package to `HDD:\Apps\<name>` and collects its debug
+output; NGenBench's summary line carries the timings). Xenia's XboxNGen numbers above can't stand beside these: Xenia
+runs its images far faster than the console does (Fib(24) 1 ms there, 4 ms on the devkit).
 
-| loop | Mono JIT | Mono AOT | Mono JIT, after | Mono AOT, after |
-|---|---|---|---|---|
-| StringBuild | 337 | 798 | 337 | 403 |
-| DictionaryLookups | 243 | 238 | 224 | 239 |
-| ListIterate | 484 | 629 | 478 | 626 |
-| FieldObjects | 894 | 933 | 883 | 932 |
-| Mandelbrot | 1061 | 1147 | 1060 | 1146 |
-| MathCalls | 2011 | 2019 | 1857 | 1868 |
+| loop | XboxNGen | Mono JIT, first | Mono AOT, first | Mono JIT, now | Mono AOT, now |
+|---|---|---|---|---|---|
+| StringBuild | 701 | 337 | 798 | 336 | 384 |
+| DictionaryLookups | 1587 | 243 | 238 | 244 | 239 |
+| ListIterate | 2288 | 484 | 629 | 478 | 565 |
+| FieldObjects | 2118 | 894 | 933 | 885 | 938 |
+| Mandelbrot | 2743 | 1061 | 1147 | 1060 | 1146 |
+| MathCalls | 993 | 2011 | 2019 | 1210 | 1759 |
+
+("First" is the runtime as committed above; "now" has the changes below. The AOT column's MathCalls predates the
+direct Math icalls: its images weren't rebuilt for them yet.) Mono is ahead of Silverlight on XboxNGen's images in
+five loops of six, 2 to 7 times; MathCalls is 1.2 times behind.
 
 `app.txt` lines `<loop> <seconds>` after `NGenTiming` repeat one loop for that long, for `xbdm_profile.py`
 (`Profile-DevkitStage.ps1` in the workspace runs a stage and samples it once it has started). What the profiles
@@ -782,6 +788,16 @@ showed:
   the same machine code for ListIterate itself (`XSDK_JIT_DUMP` against the image's bytes): the difference is in
   what it calls. Both test the same register for null twice in a row before most field loads (explicit null checks
   from inlined `List<T>` members).
+- **Math icalls** went through a wrapper that builds a full LMF (on PowerPC all 18 callee-saved GPRs and all 18
+  callee-saved FPRs stored) and finds the thread's LMF through TLS (`pthread_getspecific`, `KeTlsGetValue`): a
+  `Math.Floor` cost 250 ns. On xsdk, icalls flagged `MONO_ICALL_FLAGS_NO_EXCEPTION` (Math's and MathF's, nothing
+  else) are called directly now (`direct_icalls_enabled`, method-to-ir.c), the wrapper's native call inlined:
+  `Math.Floor` 105 ns. They are leaves that don't throw or call back into the runtime.
+- **sin and cos** of xsdk's `src/math.c` replace newlib's: fdlibm's kernels, the reduction by pi/2 in floating point
+  alone (the quadrant by rounding through 1.5 * 2^52, Cody-Waite steps), within 1 ulp of glibc's over 21 million
+  arguments. With the direct icalls, `Math.Sin` 440 -> 245 ns and MathCalls 1857 -> 1210 ms. Computing both
+  kernels and picking branch-free was slower (1828 against 1742 ms before the direct icalls): on Xenon it's the
+  dependent floating-point chain that costs, not the branches.
 - **The first probe** a title times right after boot runs slow (`NGenProbe`'s first, whichever it is, about 10x):
   the console is still busy after the reboot the runner does before each launch.
 
