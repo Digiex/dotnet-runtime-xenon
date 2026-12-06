@@ -480,6 +480,19 @@ public static class AvaloniaBench
                 canvas.DrawOval(new SkiaSharp.SKRect(120.3f + i % 12 * 80, 80.6f + i / 12 * 58, 140.3f + i % 12 * 80, 100.6f + i / 12 * 58), dot);
             }
         });
+        // env:BENCH_PROBE_CIRCLES=<seconds> draws the circles that long, for a profiler (xbdm_profile.py) to sample.
+        if (double.TryParse(Environment.GetEnvironmentVariable("BENCH_PROBE_CIRCLES"), out double circleSeconds))
+        {
+            var circleClock = Stopwatch.StartNew();
+            int circleRounds = 0;
+            while (circleClock.Elapsed.TotalSeconds < circleSeconds)
+            {
+                for (int i = 0; i < 120; i++)
+                    canvas.DrawOval(new SkiaSharp.SKRect(120.3f + i % 12 * 80, 80.6f + i / 12 * 58, 140.3f + i % 12 * 80, 100.6f + i / 12 * 58), dot);
+                circleRounds++;
+            }
+            Console.WriteLine($"probe loop: {circleRounds} rounds of 120 circles, {circleClock.Elapsed.TotalMilliseconds / circleRounds:F2} ms each");
+        }
         Probe("Skia: 120 circles, each clipped and over a clear", 5, () =>
         {
             for (int i = 0; i < 120; i++)

@@ -525,6 +525,28 @@ method-to-ir.c); the JIT regression tests pass in Xenia. Each scene 15 s:
 Overlapping is as fast or faster in each scene now, and it's how Avalonia renders, so it is the bench's default again
 (`env:BENCH_OVERLAP=0` waits).
 
+#### Mask blits without byte vectors (2026-12-06)
+
+Skia drew 120 antialiased 20 px circles in 9.5 ms. A profile of just that (`env:BENCH_PROBE_CIRCLES=<seconds>` draws
+them in a loop for `xbdm_profile.py`) put 24% in `skvx::approx_scale<16>`, called from `blit_mask_d32_a8_opaque`,
+which blends a colour through a shape's A8 coverage: about 75 ns a pixel. VMX128 has no integer vector multiply, so
+skvx's 16-lane byte multiplies go lane by lane through memory. The patch's `blit_mask_d32_a8_{general,opaque,black}`
+for xsdk multiply two channels at once in a 32-bit register instead, with the same results
+(`approx_scale(x, y) = x*(y+1) >> 8`, checked over every input, and no scene of the Skia test differs on the
+devkit from the scalar build). 120 circles: 5.5 ms; SkiaScene's frame 48.5 to 37.2 ms.
+
+The bench (bench22, each scene 15 s, jobs overlapping the render):
+
+| | before (inline `initobj`) | after |
+|---|---|---|
+| `static`, `spin` | 48.2, 58.5 fps | 48.3, 59.6 fps |
+| `slide`, `fade` | 35.4, 45.5 fps | 40.1, 51.5 fps |
+| `scroll`, `full` | 37.3, 34.1 fps | 38.5, 33.9 fps |
+| `dots` | 26.3 fps | 29.3 fps |
+
+What's left in a `dots` frame (31 ms of render): sorting each circle's edges (10% of the circles' time), the
+supersampled mask (`MaskSuperBlitter`), and Avalonia's managed composition of 120 visuals.
+
 #### Profiling on the devkit (2026-12-06)
 
 `xbdm_profile.py` samples a running title through XBDM: it suspends each thread in turn, reads where it stopped and
@@ -551,6 +573,6 @@ The first profile of `slide` (render thread still on 0): the render thread spent
 thread 14% in managed code and the rest waiting for the render thread, spinning in `Thread.Yield`.
 
 Still to do:
-- **`dots` past 30 fps.**
+- **`dots` past 30 fps** (29.3).
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**
