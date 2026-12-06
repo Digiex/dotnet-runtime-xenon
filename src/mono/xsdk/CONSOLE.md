@@ -558,8 +558,9 @@ once, and struct copies. `env:MONO_INLINELIMIT` changes the limit; on the devkit
 | 100 | 39.6 fps | 34.5 fps (jobs 16.9 ms, render 26.9 ms) |
 
 100 is now xsdk's default (`INLINE_LENGTH_LIMIT` in method-to-ir.c); `MONO_INLINELIMIT` still overrides it. The
-JIT regression tests pass. The UI thread's jobs took longer in `dots` (more to compile, and it overlaps the render),
-but the frame is the render's. 60 and 200 weren't measured: the devkit dropped off the network first.
+JIT regression tests pass. The UI thread's jobs in `dots` took longer, 16.9 ms against 11.7 as a mean over the
+whole 20 s, so not just compiling; not yet explained (a profile of the Main thread at both limits would tell). The
+frame is still the render's, but the UI thread's time matters once there's background load. 60 and 200 weren't measured: the devkit dropped off the network first.
 
 #### Mask blits without byte vectors (2026-12-06)
 
