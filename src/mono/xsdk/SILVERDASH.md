@@ -32,6 +32,7 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
 | `WriteableBitmap` built from raw RGB; `.Pixels` read for palettes | `WriteableBitmap` and `Lock()` | WriteableBitmap run (the bench's frame) |
 | `WriteableBitmap.Render(element)` (colour sampling, debug screenshots) | `RenderTargetBitmap` | not tried |
 | Custom fonts: embedded TTFs per language (Latin, Noto Sans SC), system Segoe Xbox | `FontManagerOptions`, an embedded font collection | Inter embedded and run; CJK fonts not tried |
+| `GamePadButtonDown`, `GamePadThumbStickMoved`, `GamePadTriggerMoved` on the focused control | routed events of `tests/GamePad.cs`, raised by its `GamePadInput` | run (`grid`) |
 | Hand-made ellipsis | `TextTrimming` | — |
 | The `core:Strings.Key` attached property, resx in 24 languages | an attached property of its own; resx works the same | resources not tried |
 | Theme: brushes in `App.xaml` changed in place | `Application.Resources` brushes changed in place, or dynamic resources | not tried |
@@ -43,11 +44,19 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
    key, D-pad and stick navigation with repeat. It ports almost line for line (Canvas, TranslateTransform, Clip,
    ScaleTransform), so it's the first thing to bring over and measure. Its Canvas is wider than its view: Avalonia
    centres such a child when its alignment is Stretch, so it needs Left and Top.
+   **Ported:** `tests/TileGrid.cs`, with the parts of `Motion` and `UiIdle` it uses (namespace `Silverdash.Controls`).
+   Its head comment lists what differs from Silverdash's.
 2. **Input.** Silverdash takes the Xbox runtime's routed events `GamePadButtonDown`, `GamePadThumbStickMoved` and
    `GamePadTriggerMoved`, delivered to the focused control. XsdkPlatform turns the controller into keys today
    (AvaloniaXenon maps the D-pad to Tab and Shift+Tab). A port wants the same three events as Avalonia routed events,
    raised from the controller poll on the focused element. Focus moves are done by hand already (`FocusHelper`,
    `EdgeReached`), which suits Avalonia's `Focus()`.
+   **Done:** `tests/GamePad.cs` has the four events (`GamePad.ButtonDownEvent`, `ButtonUpEvent`,
+   `ThumbStickMovedEvent`, `TriggerMovedEvent`), taken with `AddHandler`, with Silverlight's argument names. Its
+   `GamePadInput` turns a state polled once a frame into them on the focused element. Polled from the console's
+   controller, the state comes from `xenon_pad_state` (`tests/xenon_display.c`). A held D-pad direction repeats its
+   down after 400 ms, then every 180 ms. Whether Silverlight's runtime repeated it isn't known; TileGrid has no D-pad
+   repeat of its own, so it's assumed.
 3. **Pages and navigation.** 16 `XboxApplicationPage`s in an `XboxApplicationFrame`, navigated by URI with query
    strings, recreated on each visit, with B as back and custom transitions (`Microsoft.Xbox.Transitions`). The
    navigation already goes through one place (`DashboardContext.Navigate`). Under Avalonia: a ContentControl and a
@@ -84,7 +93,8 @@ On this runtime two findings from AvaloniaBench apply (CONSOLE.md, "UI under bac
 
 1. TileGrid's scrolling as a bench scene: a grid of cover tiles, moved in 150 ms eased steps as the D-pad would,
    with tiles realized and recycled as they scroll in, under a Silverdash-like load (image decoding plus the
-   catalogue work).
-2. Gamepad routed events in XsdkPlatform, and TileGrid itself ported with them.
+   catalogue work). Done: `tiles`.
+2. Gamepad routed events in XsdkPlatform, and TileGrid itself ported with them. Done: `grid` (CONSOLE.md, "TileGrid
+   ported").
 3. The hub's section slide and the wallpaper crossfade.
 4. Pages, navigation and transitions; then the native layer, page by page.

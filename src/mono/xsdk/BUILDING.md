@@ -95,7 +95,7 @@ System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentMo
 ```
 
 AvaloniaBench is built the same way, with these changes:
-- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs -App AvaloniaBench`;
+- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs,GamePad.cs,TileGrid.cs -App AvaloniaBench`;
 - `System.Linq` and `System.Threading` added to `-References`;
 - the arguments are the out folder and the seconds each scene runs.
 
@@ -150,6 +150,8 @@ Some limits and tools:
 | `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |
 | `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table, on `XsdkPlatform.cs` | `xenon_display.c` |
 | `XsdkPlatform.cs` | an Avalonia platform of xsdk's own (below), used by AvaloniaBench | — |
+| `GamePad.cs` | the Xbox Silverlight runtime's gamepad events as Avalonia routed events, from a polled controller | `xenon_display.c` (`xenon_pad_state`) |
+| `TileGrid.cs` | Silverdash360's TileGrid ported to Avalonia (SILVERDASH.md), used by AvaloniaBench's `grid` scene | — |
 
 AvaloniaBench runs seven scenes, each for the given seconds:
 1. `static`: AvaloniaScene's controls standing still;
@@ -183,7 +185,7 @@ Before the scenes, AvaloniaBench logs its probes, each a frame's building block 
 
 `BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison; a capture there reads the
 framebuffer last presented, so the PC run writes `out/<scene>.raw` too. The workspace's
-`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs` and `XsdkPlatform.cs` with
+`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs`, `XsdkPlatform.cs`, `GamePad.cs` and `TileGrid.cs` with
 `AVALONIA_XENON` and `BENCH_PC`, and `AllowUnsafeBlocks`, against Avalonia's `lib\` assemblies (next section). Run it as
 `dotnet AvaloniaBench.dll <out> <seconds>`.
 

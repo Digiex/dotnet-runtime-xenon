@@ -89,6 +89,8 @@ public static class AvaloniaBench
         public Func<string> Report;
         // Run only when asked for by name (the third argument).
         public bool Variant;
+        // The scene takes the controller's input itself: A doesn't skip it (BACK still ends the run).
+        public bool OwnsPad;
     }
 
     // One scene's frames: whole frame times in milliseconds, and the sums of each part in microseconds.
@@ -615,6 +617,156 @@ public static class AvaloniaBench
         }
     }
 
+    // Silverdash's TileGrid itself (tests/TileGrid.cs, the port), as the library's cover view: 300 titles in two rows,
+    // focused, moved by GamePad.cs's routed events. A script stands in for the controller, in a 12-second round: the
+    // D-pad held right 4 s (a move each repeat), down and up taps, RT held 2 s (a page each repeat), the left stick held
+    // left 3.5 s (moves that speed up), and A. Its "pad" variant takes the console's own controller instead.
+    sealed class CoverGrid : Silverdash.Controls.ITileTemplate
+    {
+        const double TileWidth = 176, TileHeight = 232, Grow = 1.06;
+        static readonly IBrush Panel = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x33));
+        static readonly IBrush Accent = new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10));
+        static readonly IBrush SubText = new SolidColorBrush(Color.FromRgb(0xB8, 0xC0, 0xCC));
+
+        readonly bool scripted;
+        readonly GamePadInput pad = new();
+        readonly HashSet<Image> shown = new();
+        Silverdash.Controls.TileGrid grid;
+        TopLevel window;
+        int invoked, edges;
+
+        public CoverGrid(bool scripted) => this.scripted = scripted;
+
+        public Control Build()
+        {
+            Covers.Start();
+            Covers.Reset(0);
+            Covers.InUse = art => shown.Any(image => image.Source == art);
+            Silverdash.Controls.TileGrid.TilesMade = 0;
+            Silverdash.Controls.TileGrid.TileMakingMs = 0;
+            grid = new Silverdash.Controls.TileGrid
+            {
+                TileWidth = TileWidth,
+                TileHeight = TileHeight,
+                Spacing = 18,
+                Lines = 2,
+                Direction = Silverdash.Controls.ScrollDirection.Horizontal,
+                LeadTiles = 1,
+                PadOutside = 24,
+                TileTemplate = this,
+                Width = 1184,
+                Height = 2 * TileHeight + 18,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(72, 126, 0, 0),
+            };
+            grid.ItemInvoked += (_, _) => invoked++;
+            grid.EdgeReached += (_, _) => edges++;
+            grid.Items = Enumerable.Range(0, 300).Cast<object>().ToList();
+            grid.AttachedToVisualTree += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                window = TopLevel.GetTopLevel(grid);
+                grid.Focus();
+            });
+            return new Grid
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0x14, 0x18, 0x1E)),
+                Children =
+                {
+                    new TextBlock { Text = "Games", FontSize = 34, Foreground = Brushes.White, Margin = new Thickness(72, 40, 0, 0) },
+                    grid,
+                },
+            };
+        }
+
+        // The script's controller at t seconds into the scene.
+        static GamePadState Script(double t)
+        {
+            double r = t % 12;
+            var state = new GamePadState();
+            if (r < 4)
+                state.Buttons = GamePadState.DPadRight;
+            else if (r >= 4.3 && r < 4.4)
+                state.Buttons = GamePadState.DPadDown;
+            else if (r >= 4.6 && r < 4.7)
+                state.Buttons = GamePadState.DPadUp;
+            else if (r >= 5 && r < 7)
+                state.RightTrigger = 255;
+            else if (r >= 7.5 && r < 11)
+                state.LeftX = -32767;
+            else if (r >= 11.5 && r < 11.6)
+                state.Buttons = GamePadState.A;
+            return state;
+        }
+
+        public void Update(double t)
+        {
+            if (window == null)
+                return;
+            GamePadState state;
+            if (scripted)
+                state = Script(t);
+            else if (!GamePadInput.ReadController(out state))
+                return;
+            pad.Update(state, window, Environment.TickCount64);
+        }
+
+        public string Report() =>
+            $"focused {grid.HasFocus}, at {grid.SelectedIndex}; {grid.Scrolls} scrolls, tiles made {Silverdash.Controls.TileGrid.TilesMade} " +
+            $"({Silverdash.Controls.TileGrid.TileMakingMs} ms), {grid.RealizedTiles} on the surface; pad: {pad.ButtonsDown} downs, " +
+            $"{pad.Repeats} repeats, {pad.StickMoves} stick, {pad.TriggerMoves} trigger events; {invoked} invoked, {edges} edges; " +
+            $"covers asked {Covers.Asked}, kept {Covers.Hits}, decoded {Covers.Decoded}";
+
+        public Control Create(object item)
+        {
+            int index = (int)item;
+            var art = new Image { Stretch = Stretch.UniformToFill, VerticalAlignment = VerticalAlignment.Top };
+            art.AttachedToVisualTree += (_, _) => shown.Add(art);
+            art.DetachedFromVisualTree += (_, _) => shown.Remove(art);
+            Covers.Ask(index, bitmap => art.Source = bitmap);
+            return new Grid
+            {
+                Background = Panel,
+                RenderTransform = new ScaleTransform(),
+                RenderTransformOrigin = RelativePoint.Center,
+                Opacity = index % 7 == 3 ? 0.75 : 1,
+                Children =
+                {
+                    art,
+                    new Border
+                    {
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Background = new LinearGradientBrush
+                        {
+                            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+                            EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+                            GradientStops = { new GradientStop(Color.FromArgb(0, 0, 0, 0), 0), new GradientStop(Color.FromArgb(0xE0, 0, 0, 0), 0.55) },
+                        },
+                        Child = new StackPanel
+                        {
+                            Margin = new Thickness(10, 22, 10, 8),
+                            Children =
+                            {
+                                new TextBlock { Text = $"Title {index * 7919 % 1000} ({index})", FontSize = 17, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis },
+                                new TextBlock { Text = index % 7 == 3 ? "Not installed" : $"Installed, {index % 9 + 1}.{index % 10} GB", FontSize = 13, Foreground = SubText },
+                            },
+                        },
+                    },
+                    new Border { BorderBrush = Accent, BorderThickness = new Thickness(4), Opacity = 0 },
+                },
+            };
+        }
+
+        // CoverTileTemplate.SetSelected: the frame shows and the tile grows; dimmer while the grid hasn't focus.
+        public void SetSelected(Control tile, bool selected, bool focused)
+        {
+            var parts = ((Grid)tile).Children;
+            parts[^1].Opacity = selected ? (focused ? 1 : 0.5) : 0;
+            var grow = (ScaleTransform)tile.RenderTransform;
+            grow.ScaleX = grow.ScaleY = selected && focused ? Grow : 1;
+        }
+    }
+
     static List<Scene> Scenes()
     {
         var scenes = new List<Scene>();
@@ -786,6 +938,20 @@ public static class AvaloniaBench
                     shelf.Stop();
                     return shelf.Report();
                 },
+            });
+
+        // TileGrid ported, moved by gamepad events (CoverGrid); "grid-pad" is moved by the console's controller.
+        CoverGrid coverGrid = null;
+        foreach (bool scripted in new[] { true, false })
+            scenes.Add(new Scene
+            {
+                Name = scripted ? "grid" : "grid-pad",
+                What = scripted ? "Silverdash's TileGrid of 300 covers, moved by scripted gamepad events" : "Silverdash's TileGrid of 300 covers, moved by the controller",
+                Variant = !scripted,
+                OwnsPad = !scripted,
+                Build = () => (coverGrid = new CoverGrid(scripted)).Build(),
+                Update = t => coverGrid.Update(t),
+                Report = () => coverGrid.Report(),
             });
         return scenes;
     }
@@ -1111,7 +1277,7 @@ public static class AvaloniaBench
                     int pressed = buttons & ~previous;
                     previous = buttons;
                     quit = (pressed & Back) != 0;
-                    skip = quit || (pressed & A) != 0;
+                    skip = quit || (pressed & A) != 0 && scene?.OwnsPad != true;
                 }
                 part.Restart();
                 scene?.Update?.Invoke(sceneClock.Elapsed.TotalSeconds);

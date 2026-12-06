@@ -1170,3 +1170,38 @@ more (1.3 to 1.6 ms on the CPU path). Most scenes reach the display's rate. What
 GPU and CPU captures of the same scenes match, but for the animations' phase and the HUD. The two runs before the warm
 ones (`dk-benchgpu2`) had xost make 37 shaders, and one fragment shader of the spin scene's turning squares was refused
 for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one multiply-add (`test_fma.py`).
+
+### TileGrid ported, with gamepad events (2026-12-06)
+
+The `grid` scene is Silverdash's own TileGrid, ported (`tests/TileGrid.cs`), showing the library's 300 covers in two
+rows. It has focus, and it's moved by `tests/GamePad.cs`'s routed events, as Silverdash's pages are. A script stands in
+for the controller, in a 12-second round:
+1. the D-pad held right for 4 s, a move each repeat;
+2. a tap down and a tap up;
+3. RT held 2 s, a page each of TileGrid's own repeats;
+4. the left stick held left 3.5 s, with TileGrid's moves that speed up;
+5. A.
+
+`grid-pad` takes the console's controller instead: A doesn't skip it, BACK ends the run. Unlike `tiles`, whose
+selection steps every 180 ms throughout, the script has pauses, pages and moves that don't scroll.
+
+On the devkit, through the GPU, 15 s (`dk-grid1`):
+
+| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Jobs / render / Skia's flush ms |
+|---|---|---|---|---|
+| `tiles` | 44.5 | 43.5 | 21.9 / 40.4 / 675 | 4.0 / 9.4 / 4.7 |
+| `grid` | 49.7 | 32.3 | 19.7 / 33.2 / 196 | 3.1 / 5.9 / 2.8 |
+
+In `grid`:
+- The grid kept focus.
+- The pad's events: 5 downs, 35 repeats, 180 stick moves and 2 trigger moves.
+- The selection went from 0 to 86 by 70 scrolls, with A invoking once.
+- 218 tiles were made, in 251 ms in all, and 18 are on the surface at a time. The covers' cache gave 84 and the thread
+  decoded 134.
+
+A frame that changes nothing presents nothing, so the presented rate counts only the frames that moved.
+- 38 frames took over 33 ms and 17 over 50 ms: frames that make a column of tiles and ask for their covers.
+- The capture shows the selection on title 86, grown, with its frame, and the margin column clipped at the view's
+  edge.
+- The same scene runs on the PC build (`BENCH_PC`), focused, with the same event counts but for the sticks, which
+  are polled every pass of an unpaced loop there.

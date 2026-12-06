@@ -1031,6 +1031,24 @@ int xenon_pad_buttons(void)
 	return state.gamepad.buttons;
 }
 
+// Controller 0's whole state, for gamepad events (tests/GamePad.cs): out[0] the buttons, out[1] and out[2] the left and
+// right triggers (0-255), out[3..6] the left stick's x and y and the right stick's x and y (-32768-32767, y up). 0 when
+// it's read, -1 when the controller isn't connected.
+int xenon_pad_state(int32_t *out)
+{
+	INPUT_STATE state;
+	if (XamInputGetState(0, 0, &state) != ERROR_SUCCESS)
+		return -1;
+	out[0] = state.gamepad.buttons;
+	out[1] = state.gamepad.left_trigger;
+	out[2] = state.gamepad.right_trigger;
+	out[3] = state.gamepad.thumb_lx;
+	out[4] = state.gamepad.thumb_ly;
+	out[5] = state.gamepad.thumb_rx;
+	out[6] = state.gamepad.thumb_ry;
+	return 0;
+}
+
 // Moves the calling thread to the given hardware thread (0-5); the kernel doesn't move threads by itself, and a
 // thread starts on its creator's. 0 when it moved, else the NTSTATUS.
 int xenon_thread_move(int hardware_thread)
@@ -1058,6 +1076,7 @@ int mono_test_register(void)
 		{ "xenon_gpu_shader_counts", (void *)xenon_gpu_shader_counts },
 		{ "xenon_gpu_present_stats", (void *)xenon_gpu_present_stats },
 		{ "xenon_pad_buttons", (void *)xenon_pad_buttons },
+		{ "xenon_pad_state", (void *)xenon_pad_state },
 		{ "xenon_thread_move", (void *)xenon_thread_move },
 	};
 	for (size_t i = 0; i < sizeof functions / sizeof functions[0]; i++) {
