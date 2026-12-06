@@ -890,5 +890,33 @@ Under the register-only load on hardware thread 4, fps (stealing at once on the 
 
 **Under the allocating load** (stealing at once, hardware thread 2): slide 31.9 -> 34.0, full 25.3 -> 29.6, dots
 27.9 -> 28.4 fps. In full most of the remaining loss is CPU share, as with the register-only load. Slide and dots
-lose more to the GC: about 40 gen0 and 6 gen2 collections in 15 s (a 10 to 21 MB heap), each stopping the UI and
-render threads. Their frames over 50 ms went from 3 to 11 and 35 a scene.
+lose more to the GC.
+
+SkiaScene's 18 frames with this pool are byte for byte the same as before it (devkit, 37.1 ms a frame).
+
+#### The GC under the allocating load (2026-12-06)
+
+`env:MONO_LOG_LEVEL=debug` and `env:MONO_LOG_MASK=gc` in `app.txt` log every collection with its pause. On the
+devkit, slide with the allocating load on hardware thread 2:
+- **The majors are already concurrent** (marksweep-conc is the default). Each stops the world for 5 to 9 ms.
+- **The nursery collections are the cost.** There are about 37 a scene (4 MB nursery), each stopping the world for
+  about 20 ms. With no load there are 0 to 8 a scene, 5 ms each, promoting 60 KB.
+- **Each promotes about 1.65 MB, 40% of the nursery.** A load round allocates about 110 KB and keeps none of it, so
+  about 15 rounds' worth is reachable when the collection runs. That isn't explained yet. The pause is mostly that
+  copy, about 10 ms a MB on Xenon.
+
+`MONO_GC_PARAMS` tried, slide (and dots), fps, then frames over 50 ms:
+
+| setting | collections | pause each | promoted each | slide | dots |
+|---|---|---|---|---|---|
+| default (4 MB nursery) | 37 | 20 ms | 1.65 MB | 33.9, 17 | 29.2, 19 |
+| `nursery-size=16m` | 9 | 71 ms | 6.75 MB | 33.8, 12 | 29.7, 13 |
+| `nursery-size=1m` | 137 | 6 ms | 0.4 MB | 33.1, 5 | 27.7, 11 |
+| `minor=split` | 55 | 13 ms | 18 KB | 32.6, 21 | |
+| `major=marksweep` | 31 | 20 ms | 1.67 MB | 33.8, 10 | |
+
+Promotion grows with the nursery: about 4 MB/s survives at every size, so a different size only trades how often the
+pauses come against how long they last. `minor=split` (objects age in the nursery before promotion) promotes almost
+nothing, so the survivors die within a second collection, but copying them inside the nursery costs about as much.
+No setting is a clear win; the defaults stay. Next: find what keeps the load's objects reachable for a collection (a
+heap snapshot at a minor, or `MONO_GC_DEBUG`), which a dashboard's real background work would hit the same way.
