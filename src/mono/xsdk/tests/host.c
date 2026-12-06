@@ -1,7 +1,8 @@
 // A .NET 10 host for the console: starts Mono the way dotnet's own hosts do (monovm_initialize with runtime
 // properties, then the JIT) and runs an app's Main: game:\<name>.dll, the name the first line of game:\app.txt
 // gives (Hello without one), with the lines after it as arguments. Every .dll beside the title is a trusted platform assembly, as the files of a
-// self-contained app are. Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
+// self-contained app are; names.txt maps the ones renamed to fit the drive's 42 characters back to their names.
+// Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +59,57 @@ static int ends_with_dll(const char *name)
 	return length > 4 && strcasecmp(name + length - 4, ".dll") == 0;
 }
 
-// BASE's .dll files, ';'-separated (xsdk's search-path separator, as on Windows).
+// The files renamed to fit the console's drive, whose names stop at 42 characters: game:\names.txt, a line each,
+// "<short name> <long name>" (a build such as the ADK's writes it). Loaded once.
+#define MAX_NAMES 64
+static char *short_names[MAX_NAMES], *long_names[MAX_NAMES];
+static int name_count = -1;
+
+static void load_names(void)
+{
+	char line[256];
+	FILE *file;
+
+	if (name_count >= 0)
+		return;
+	name_count = 0;
+	file = fopen(BASE "names.txt", "r");
+	while (file && name_count < MAX_NAMES && fgets(line, sizeof line, file)) {
+		char *space = strchr(line, ' ');
+		line[strcspn(line, "\r\n")] = '\0';
+		if (!space || !space[1])
+			continue;
+		*space = '\0';
+		short_names[name_count] = strdup(line);
+		long_names[name_count] = strdup(space + 1);
+		name_count++;
+	}
+	if (file)
+		fclose(file);
+}
+
+// The long name of a renamed file, or NULL.
+static const char *long_name(const char *short_name)
+{
+	load_names();
+	for (int i = 0; i < name_count; i++)
+		if (strcasecmp(short_names[i], short_name) == 0)
+			return long_names[i];
+	return NULL;
+}
+
+// The name a file has on the drive: its short name if it was renamed, else the name itself.
+static const char *file_name(const char *name)
+{
+	load_names();
+	for (int i = 0; i < name_count; i++)
+		if (strcasecmp(long_names[i], name) == 0)
+			return short_names[i];
+	return name;
+}
+
+// BASE's .dll files, ';'-separated (xsdk's search-path separator, as on Windows). A renamed one is
+// "<path>*<long name>", which the runtime takes as that assembly's file (monovm.c).
 static char *trusted_platform_assemblies(void)
 {
 	size_t length = 0, size = 4096;
@@ -72,14 +123,16 @@ static char *trusted_platform_assemblies(void)
 	}
 	list[0] = '\0';
 	while ((entry = readdir(folder)) != NULL) {
-		size_t needed = strlen(BASE) + strlen(entry->d_name) + 2;
+		const char *alias = long_name(entry->d_name);
+		size_t needed = strlen(BASE) + strlen(entry->d_name) + (alias ? strlen(alias) + 1 : 0) + 2;
 		if (!ends_with_dll(entry->d_name))
 			continue;
 		if (length + needed >= size) {
 			size = (size + needed) * 2;
 			list = realloc(list, size);
 		}
-		length += (size_t)sprintf(list + length, "%s%s%s", length ? ";" : "", BASE, entry->d_name);
+		length += (size_t)sprintf(list + length, "%s%s%s%s%s", length ? ";" : "", BASE, entry->d_name, alias ? "*" : "",
+			alias ? alias : "");
 	}
 	closedir(folder);
 	return list;
@@ -87,11 +140,14 @@ static char *trusted_platform_assemblies(void)
 
 #define MAX_ARGUMENTS 64
 
-// BASE<name>.dll, newly allocated.
+// BASE<name>.dll (or the short name it was renamed to), newly allocated.
 static char *app_path(const char *name)
 {
-	char *path = malloc(strlen(BASE) + strlen(name) + sizeof ".dll");
-	sprintf(path, "%s%s.dll", BASE, name);
+	char *file = malloc(strlen(name) + sizeof ".dll"), *path;
+	sprintf(file, "%s.dll", name);
+	path = malloc(strlen(BASE) + strlen(file_name(file)) + 1);
+	sprintf(path, "%s%s", BASE, file_name(file));
+	free(file);
 	return path;
 }
 

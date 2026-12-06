@@ -64,6 +64,13 @@ An Avalonia title is `host.c` with `SKIA=1 V4X=1 EXTRA='xenon_display.c xenon_di
 `host.c` is the one host for managed tests. It starts the runtime over the assemblies beside the XEX, then runs the
 app that `app.txt` names: the first line is the app's name, and each later line is one of Main's arguments.
 
+The console's drive (FATX) holds names of up to 42 characters, which `System.Runtime.Serialization.Formatters.dll`
+and some app names pass. Such a file goes beside the XEX under a short name, and `names.txt` lists it, a line each as
+`<short name> <long name>` (for example `System.Runtime.Serialization.Formatt~1.dll System.Runtime.Serialization.Formatters.dll`).
+`host.c` hands the runtime that file as `<path>*<long name>` in its trusted platform assemblies. On xsdk the runtime
+reads that as the assembly's file under its long name (`monovm.c`), and the image keeps its assembly name. `app.txt`
+names the app by its long name. The Xbox 360 Homebrew App Development Kit's build does the renaming.
+
 ## The managed side, on Windows
 
 A test app is compiled from `tests/*.cs` against the repository's reference assemblies. It goes into a stage folder

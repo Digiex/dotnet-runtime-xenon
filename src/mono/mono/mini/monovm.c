@@ -63,6 +63,19 @@ parse_trusted_platform_assemblies (const char *assemblies_paths)
 	a->basenames = g_new0 (char*, asm_count + 1);
 	a->basename_lens = g_new0 (uint32_t, asm_count + 1);
 	for (int i = 0; i < asm_count; ++i) {
+#ifdef HOST_XSDK
+		// "<path>*<file name>": the assembly whose file is <file name> is at <path>, under a shorter name. The console's
+		// drive (FATX) holds names of up to 42 characters, so a host gives longer ones
+		// (System.Runtime.Serialization.Formatters.dll) another file name; '*' can't be in a file name. The image keeps
+		// its assembly name, which the load's name check compares.
+		char *alias = strchr (a->assembly_filepaths [i], '*');
+		if (alias) {
+			*alias = '\0';
+			a->basenames [i] = g_strdup (alias + 1);
+			a->basename_lens [i] = (uint32_t)strlen (a->basenames [i]);
+			continue;
+		}
+#endif
 		a->basenames [i] = g_path_get_basename (a->assembly_filepaths [i]);
 		a->basename_lens [i] = (uint32_t)strlen (a->basenames [i]);
 	}
