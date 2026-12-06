@@ -1,0 +1,15 @@
+#!/bin/bash
+# Builds probe.cpp against the host Skia (build_skia_host.sh), runs it on Mesa's lavapipe and checks every SPIR-V module
+# Skia made with xost's compiler for the PC (xsdk's build/host/libxsc.so, xost_check.py). In WSL:
+#   bash run_probe.sh [skia tree, default ~/build/skia-src] [out folder, default ~/build/spv]
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+SKIA=${1:-~/build/skia-src}
+OUT=${2:-~/build/spv}
+cd "$SKIA"
+EGL=$(ls /usr/lib/x86_64-linux-gnu/libEGL.so* 2>/dev/null | head -1)
+g++ -std=c++17 -O1 -w -DSK_GANESH -DSK_VULKAN -I. -Iinclude/third_party/vulkan "$HERE/probe.cpp" out/host-vk/libskia.a \
+    -o ~/build/gpuprobe -ldl -lpthread $EGL 2>&1 | grep -v "ld: warning" | head -20
+mkdir -p "$OUT" && rm -f "$OUT"/*.spv
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ~/build/gpuprobe "$OUT"
+python3 "$HERE/xost_check.py" "$OUT"

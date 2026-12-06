@@ -989,3 +989,59 @@ A profile (xbdm_profile.py, 30 s) of the render thread: 22% `portable::gradient`
 scaling in Skia's legacy bitmap path (`S32_alpha_D32_filter_DX`, `filter_scale`), 4% LCD text, the rest blits. The
 band workers were mostly idle: a tile's draws are each under the pool's two bands, and the legacy image path doesn't
 go through it. The frame is drawn on one hardware thread.
+
+### Tiles kept as bitmaps, and scrolled at whole pixels (2026-12-06)
+
+Avalonia 12 has Silverlight's `BitmapCache` (`Visual.CacheMode = new BitmapCache()`): a cached visual is drawn into a
+layer of its own (`CreateOffscreenRenderTarget`) when it changes, and each frame the layer is drawn with one
+`DrawBitmap` (ServerCompositionVisualCache). More variants, devkit, 15 s:
+
+| variant | fps | render (ms) |
+|---|---|---|
+| as Silverdash draws it | 9.8 | 92 |
+| scrolled at whole pixels (`whole`, set from Update with the same ease) | 12.8 | 72 |
+| dimmed tiles' art and caption at 0.75 rather than the tile (`dimparts`) | 12.8 | 71 |
+| each tile a `BitmapCache` (`cached`) | 15.4 | 60 |
+| both (`cached-whole`) | **24.2** | 37 |
+
+`small` (covers decoded at the tile's width) is no help: `Bitmap.DecodeToWidth` at high quality took 47 ms a cover on
+the decoding thread against 6 for a full decode. A profile of `cached-whole` (70 s run, 20.7 fps): the render thread
+spent 30% in `blit_row_s32a_opaque`, drawing the tiles' layers onto the frame, and 8% in `rect_memset32`, clearing.
+
+## The GPU (2026-12-06)
+
+The GPU only puts the finished frame on the screen: one textured quad, about 1.2 ms. Two ways for it to do more:
+
+1. **Composite cached layers on the GPU,** as Silverlight did on the console: a `BitmapCache` layer becomes a texture
+   when it changes, and moving, fading or scaling it is a quad. It removes the blit and clear above (a ceiling of about
+   23 to 28 ms a frame for `cached-whole`), but nothing drawn fresh: gradients, image filtering and text stay on the CPU.
+2. **Skia's own GPU backend (Ganesh) on Vulkan,** through vulkan4xenon (which the display already uses): everything
+   Avalonia draws would be drawn by Xenos. vulkan4xenon is a Vulkan 1.0 subset whose shaders go through xost's
+   compiler (SPIR-V to Xenos microcode, on the console at the first use): no bitwise operations, no `switch`, no helper
+   functions with control flow in them, loops of at most 255 passes, no compute; only 8-bit RGBA and BGRA are colour
+   attachments (so no R8 atlases rendered to).
+
+### Skia's GPU shaders under xost
+
+`skia-gpu/` holds a probe. `build_skia_host.sh` builds the same Skia tree for the PC (gcc, Ganesh on Vulkan) and
+`run_probe.sh` builds `probe.cpp` against it and runs it on Mesa's lavapipe at Vulkan 1.0 with no device features or
+extensions. It draws what the bench's scenes draw (rectangles, rounded rectangles, circles, linear and radial
+gradients, images bilinear, nearest, faded and mipmapped, text small and large, an opacity layer, a blurred shadow, a
+rounded clip, a path, strokes) and writes every SPIR-V module Skia makes, through a `vkCreateShaderModule` handed to
+Skia's `fGetProc`. `xost_check.py` then compiles each with xost's PC build, as vulkan4xenon would.
+
+Of the 50 modules, 17 compiled at first: every vertex shader was refused. SkSL appends
+`sk_Position = float4(sk_Position.xy * sk_RTAdjust.xz + sk_Position.ww * sk_RTAdjust.yw, 0, sk_Position.w)` to each
+vertex shader's main, which reads `gl_Position` back after storing it, and xost kept only the last store. xsdk's
+branch `xost-position-readback` has a load read the store before it in the same block (its test runs Skia's shader on
+xost's simulator and checks the exported position); with it **38 of 50 compile**. The rest:
+- the text vertex shaders (2): their glyph coordinates are `ushort2` converted to float (`OpConvertUToF`). Skia
+  declares them `float2` when its caps say integers aren't supported, which also keeps integers out of other shaders;
+  the vertex format then needs to be `R16G16_USCALED`, which vulkan4xenon reads, rather than `R16G16_UINT`.
+- the blurred shadow (6 of its programs): loops of a shape xost refuses, and `gl_FragCoord.zw`;
+- the path (2): Ganesh's tessellating path renderer; with the GPU path renderers off, paths are drawn as masks on the
+  CPU and uploaded.
+
+Still to find out before Ganesh is worth bringing over: what else vulkan4xenon would refuse (formats, attachments,
+limits; lavapipe offers far more), whether Ganesh draws right on a big-endian CPU, xost's compile times on the console,
+and the CPU's cost a frame with the GPU drawing.
