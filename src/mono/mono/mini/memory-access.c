@@ -200,14 +200,19 @@ copy_1:
 /*
  * Copies a struct without references 8 bytes at a time through a floating-point register (lfd/stfd keep the bits
  * as they are), half the loads and stores of a 32-bit copy; on Xenon each load of a word just stored waits for the
- * store (a load-hit-store), so fewer is better. Only when the struct is 8-byte aligned (it holds doubles or longs),
- * since lfd needs at least a word's alignment. FALSE when it doesn't apply.
+ * store (a load-hit-store), so fewer is better. Only between the JIT's own variables (OP_LDADDR), which it lays
+ * out 8-byte aligned when the struct holds doubles or longs: Xenon takes a misaligned lfd as an alignment
+ * exception (0x80000002) where lwz just runs, and a struct read through a pointer can be anywhere (one in the
+ * devkit's Avalonia run was at an odd address). A by-address argument (OP_VTARG_ADDR) is the caller's variable.
+ * FALSE when it doesn't apply.
  */
 gboolean
-mini_emit_memcpy_doubles (MonoCompile *cfg, MonoClass *klass, int destreg, int srcreg, int size, int align)
+mini_emit_memcpy_doubles (MonoCompile *cfg, MonoClass *klass, MonoInst *dest, MonoInst *src, int size, int align)
 {
-	if (align < 8 || size < 16 || size > 256 || m_class_has_references (klass))
+	if (align < 8 || size < 16 || size > 256 || m_class_has_references (klass) ||
+			dest->opcode != OP_LDADDR || src->opcode != OP_LDADDR)
 		return FALSE;
+	int destreg = dest->dreg, srcreg = src->dreg;
 	int offset = 0;
 	for (; size >= 8; size -= 8, offset += 8) {
 		int freg = alloc_freg (cfg);
@@ -494,7 +499,7 @@ mini_emit_memory_copy_internal (MonoCompile *cfg, MonoInst *dest, MonoInst *src,
 		mini_emit_calli (cfg, mono_method_signature_internal (mini_get_memcpy_method ()), iargs, memcpy_ins, NULL, NULL);
 	} else {
 #ifdef MONO_ARCH_XSDK
-		if (!native && mini_emit_memcpy_doubles (cfg, klass, dest->dreg, src->dreg, size, align))
+		if (!native && mini_emit_memcpy_doubles (cfg, klass, dest, src, size, align))
 			return;
 #endif
 		mini_emit_memcpy_const_size (cfg, dest, src, size, align);

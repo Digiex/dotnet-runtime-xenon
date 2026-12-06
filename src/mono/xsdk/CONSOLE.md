@@ -525,6 +525,27 @@ method-to-ir.c); the JIT regression tests pass in Xenia. Each scene 15 s:
 Overlapping is as fast or faster in each scene now, and it's how Avalonia renders, so it is the bench's default again
 (`env:BENCH_OVERLAP=0` waits).
 
+#### Struct arguments read in place (2026-12-06)
+
+Half the render thread's time in `dots` is managed composition code: `Matrix`, `LtrbRect` and `MatrixUtils`. The
+JIT's code for `Matrix.op_Multiply` (from `XSDK_JIT_DUMP`) copied each 72-byte `Matrix` argument word by word into
+its own frame before reading it, though the caller had already made a copy to pass by address. Now (mini-ppc.c,
+xsdk only) a managed method keeps the incoming address in a slot of its own (`OP_VTARG_ADDR`, as arm64 does) and
+reads the struct there; native-ABI methods keep the old copy. Struct copies between the JIT's own variables, for a
+struct without references that is 8-byte aligned (doubles), go through FP registers 8 bytes at a time
+(`mini_emit_memcpy_doubles` in memory-access.c), half the loads and stores, each a likely load-hit-store.
+
+Only between the JIT's variables: the first version also copied through pointers, and the devkit stopped with an
+alignment exception (0x80000002) on an `lfd` from an odd address, where `lwz` would just have run. Xenia doesn't
+raise that, so it passed there. The JIT regression tests pass; on the devkit (bench24), each scene 15 s:
+
+| | bench22 | bench24 |
+|---|---|---|
+| `static`, `spin` | 48.3, 59.6 fps | 48.3, 58.6 fps |
+| `slide`, `fade` | 40.1, 51.5 fps | 40.5, 51.3 fps |
+| `scroll`, `full` | 38.5, 33.9 fps | 39.9, 33.7 fps |
+| `dots` | 29.3 fps (render 31.4 ms) | 29.8 fps (render 31.0 ms) |
+
 #### Mask blits without byte vectors (2026-12-06)
 
 Skia drew 120 antialiased 20 px circles in 9.5 ms. A profile of just that (`env:BENCH_PROBE_CIRCLES=<seconds>` draws
@@ -576,6 +597,6 @@ The first profile of `slide` (render thread still on 0): the render thread spent
 thread 14% in managed code and the rest waiting for the render thread, spinning in `Thread.Yield`.
 
 Still to do:
-- **`dots` past 30 fps** (29.3).
+- **`dots` past 30 fps** (29.8).
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**

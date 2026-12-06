@@ -2309,7 +2309,7 @@ mono_arch_emit_outarg_vt (MonoCompile *cfg, MonoInst *ins, MonoInst *src)
 #ifdef MONO_ARCH_XSDK
 		guint32 value_align = 0;
 		int value_size = mono_class_value_size (src->klass, &value_align);
-		if (vtcopy->backend.is_pinvoke || !mini_emit_memcpy_doubles (cfg, src->klass, load->dreg, src->dreg, value_size, value_align))
+		if (vtcopy->backend.is_pinvoke || !mini_emit_memcpy_doubles (cfg, src->klass, load, src, value_size, value_align))
 #endif
 		mini_emit_memcpy (cfg, load->dreg, 0, src->dreg, 0, size, TARGET_SIZEOF_VOID_P);
 
