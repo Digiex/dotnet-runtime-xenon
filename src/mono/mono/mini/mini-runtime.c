@@ -1585,6 +1585,17 @@ mono_resolve_patch_target_ext (MonoMemoryManager *mem_manager, MonoMethod *metho
 	case MONO_PATCH_INFO_RVA: {
 		guint32 field_index = mono_metadata_token_index (patch_info->data.token->token);
 		guint32 rva;
+		int swizzle = patch_info->data.token->token >> MONO_RVA_TOKEN_SWIZZLE_SHIFT;
+
+		if (swizzle > 1) {
+			/* CreateSpan's data on big-endian, element size in the top nibble (intrinsics.c): swapped once. */
+			MonoClass *klass;
+			MonoClassField *field = mono_field_from_token_checked (patch_info->data.token->image,
+				MONO_TOKEN_FIELD_DEF | field_index, &klass, NULL, error);
+			return_val_if_nok (error, NULL);
+			target = (gpointer)mono_field_get_rva (field, swizzle);
+			break;
+		}
 
 		mono_metadata_field_info (patch_info->data.token->image, field_index - 1, NULL, &rva, NULL);
 		target = mono_image_rva_map (patch_info->data.token->image, rva);

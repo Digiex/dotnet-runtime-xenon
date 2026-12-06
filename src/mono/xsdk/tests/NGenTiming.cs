@@ -27,8 +27,30 @@ static class NGenTiming
         }
     }
 
-    static int Main()
+    static int Main(string[] args)
     {
+        // "<loop> <seconds>" (app.txt lines after the name): runs that one loop over and over, for a profiler.
+        if (args.Length == 2)
+        {
+            Func<int> body = args[0] switch
+            {
+                "StringBuild" => () => Timing.StringBuild(300000),
+                "DictionaryLookups" => () => Timing.DictionaryLookups(20),
+                "ListIterate" => () => Timing.ListIterate(80),
+                "FieldObjects" => () => Timing.FieldObjects(8000),
+                "Mandelbrot" => () => Timing.Mandelbrot(640, 480),
+                _ => () => Timing.MathCalls(4000000),
+            };
+            Stopwatch total = Stopwatch.StartNew();
+            int runs = 0;
+            while (total.Elapsed.TotalSeconds < double.Parse(args[1]))
+            {
+                body();
+                runs++;
+            }
+            Console.WriteLine($"NGenBench: {args[0]} {runs} runs, {total.Elapsed.TotalMilliseconds / runs:F1} ms each");
+            return 0;
+        }
         Time("StringBuild", () => Timing.StringBuild(300000), 3188890);
         Time("DictionaryLookups", () => Timing.DictionaryLookups(20), 335861660);
         Time("ListIterate", () => Timing.ListIterate(80), 1558554624);

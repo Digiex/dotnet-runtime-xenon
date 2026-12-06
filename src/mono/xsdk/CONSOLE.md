@@ -686,6 +686,23 @@ AvaloniaBench is compiled from that same DLL (an image only loads for the assemb
 bench25 the title exited normally (`exit: status 0`). Some time after that, back at the dashboard, the devkit
 dropped off the network, as it had earlier in the day.
 
+Then with the newer bench, 15 s per scene, JIT (bench26) against AOT (bench27; the images above, CoreLib hybrid):
+
+| | JIT | AOT |
+|---|---|---|
+| `static` | 43.2 fps, worst frame 3950 ms | 52.9 fps, worst 1547 ms |
+| `spin` | 58.5 fps | 58.6 fps |
+| `slide` | 40.9 fps (jobs 2.5, render 22.1 ms) | 39.7 fps (jobs 3.0, render 22.8 ms) |
+| `fade` | 51.7 fps | 50.2 fps |
+| `scroll` | 42.7 fps, worst 782 ms | 39.7 fps, worst 1122 ms |
+| `full` | 34.6 fps | 33.7 fps |
+| `dots` | 34.6 fps (jobs 16.9, render 26.9 ms) | 31.0 fps (jobs 21.5, render 29.3 ms) |
+
+Every scene runs at 30 fps or more either way, all 7 pass. Watching it, the only stutters were between scenes. AOT
+shortens the start (the `static` scene's first frame) but its steady frames are a little slower than the JIT's; the
+causes are in "Against Silverlight and XboxNGen" below (`CreateSpan`, then the code itself: AOT StringBuild
+still 403 ms against the JIT's 337). bench27 predates the CreateSpan fix.
+
 Debugging a hang like that one: `env:XSDK_STDOUT_UNBUFFERED=1` in `app.txt` (nothing lost in `default.log`), a first
 line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only the first n AOT methods are used), and
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
@@ -724,3 +741,41 @@ times the slow loops' pieces. What's left behind XboxNGen:
 
 The PowerPC backend emitted `fsqrt.` and `fabs.` for `Math.Sqrt`/`Math.Abs`: `ppc_fsqrtd` is the record form (it
 sets CR1), not "sqrt double". Now the plain forms; no difference in Xenia, the console to tell.
+
+### On the devkit (2026-12-06)
+
+NGenTiming on the devkit, warm runs in ms. The first two columns are the runtime as committed above; the last two
+add the CreateSpan and libm changes below. XboxNGen has no devkit numbers yet: its column above is Xenia's, which
+runs its images far faster than the console does (its Fib(24) takes 1 ms there), so it can't stand beside these.
+
+| loop | Mono JIT | Mono AOT | Mono JIT, after | Mono AOT, after |
+|---|---|---|---|---|
+| StringBuild | 337 | 798 | 337 | 403 |
+| DictionaryLookups | 243 | 238 | 224 | 239 |
+| ListIterate | 484 | 629 | 478 | 626 |
+| FieldObjects | 894 | 933 | 883 | 932 |
+| Mandelbrot | 1061 | 1147 | 1060 | 1146 |
+| MathCalls | 2011 | 2019 | 1857 | 1868 |
+
+`app.txt` lines `<loop> <seconds>` after `NGenTiming` repeat one loop for that long, for `xbdm_profile.py`
+(`Profile-DevkitStage.ps1` in the workspace runs a stage and samples it once it has started). What the profiles
+showed:
+- **AOT StringBuild** spent half its time in `RuntimeHelpers.CreateSpan`'s runtime call: AOT code had called
+  `mono_get_span_data_from_field` on every use of a constant table wider than a byte (number formatting's, on each
+  `int` it formats), for the byte swap. Now the RVA patch carries the element size in its token's top nibble
+  (`MONO_RVA_TOKEN_SWIZZLE_SHIFT`, mini.h) and resolves once, to `mono_field_get_rva`'s swapped copy, the pointer the
+  JIT embeds. 798 -> 403 ms.
+- **MathCalls** spent 69% in newlib's `fabs`, called from `sin`'s argument reduction (`__ieee754_rem_pio2`): newlib
+  moves a double's bits through the stack, a floating-point store an integer load reads straight back, a
+  load-hit-store across the units that stalls Xenon for hundreds of cycles. xsdk's `src/math.c` now has `fabs`,
+  `fabsf`, `floor`, `ceil` and `trunc` that stay in floating-point registers (libxsdk.a comes before `-lm`, so libm's
+  own calls get them too). Less than hoped (2011 -> 1857 ms): the rest of `sin` moves bits the same way.
+- **Mandelbrot** (14.5 million iterations, about 230 cycles each): the JIT keeps every double local on the stack.
+  Each iteration stores `zr` and `zi` and loads them back a few instructions later (load-hit-store again), and
+  converts `int` to `double` through memory. Mono's global register allocator only takes integer variables
+  (`mono_arch_get_global_int_regs`); no backend allocates FP ones but LLVM.
+- **The first probe** a title times right after boot runs slow (`NGenProbe`'s first, whichever it is, about 10x):
+  the console is still busy after the reboot the runner does before each launch.
+
+`NGenProbe` on the devkit (JIT, 200k iterations each): a loop of `s += Math.Sqrt(d)` 13 ms, of `s += d * d` 9 ms,
+`Math.Sin` 88 ms, `Math.Round` 96 ms, `int.ToString` 189 ms, `StringBuilder.Append(int)` 176 ms.

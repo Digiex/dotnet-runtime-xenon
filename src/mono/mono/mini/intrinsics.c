@@ -1221,15 +1221,6 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 			int alignment = 0;
 			const int element_size = mono_type_size (t, &alignment);
 			const int num_elements = mono_type_size (field->type, &alignment) / element_size;
-#if G_BYTE_ORDER != G_LITTLE_ENDIAN
-			/*
-			 * The field's data is little-endian in the assembly; AOT code would point at it as it is (an RVA patch),
-			 * so on big-endian it calls RuntimeHelpers.CreateSpan, which byte-swaps (mono_get_span_data_from_field).
-			 * Without this, HashHelpers.GetPrime's 3 read as 0x03000000 on the Xbox 360.
-			 */
-			if (cfg->compile_aot && element_size > 1)
-				return NULL;
-#endif
 			const int obj_size = MONO_ABI_SIZEOF (MonoObject);
 
 			MonoInst* span = mono_compile_create_var (cfg, fsig->ret, OP_LOCAL);
@@ -1238,7 +1229,18 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 
 			MonoInst* ptr_inst;
 			if (cfg->compile_aot) {
-				NEW_RVACONST (cfg, ptr_inst, mono_class_get_image (mono_field_get_parent (field)), GTMREG_TO_UINT32 (args [0]->inst_c0));
+				guint32 token = GTMREG_TO_UINT32 (args [0]->inst_c0);
+#if G_BYTE_ORDER != G_LITTLE_ENDIAN
+				/*
+				 * The field's data is little-endian in the assembly. The patch carries the element size in the
+				 * token's top nibble (a field token's table, 0x04, is in the next one), and resolving it gives
+				 * mono_field_get_rva's byte-swapped copy, as the JIT embeds (mono_resolve_patch_target). Without the
+				 * swap, HashHelpers.GetPrime's 3 read as 0x03000000 on the Xbox 360.
+				 */
+				if (element_size > 1)
+					token |= (guint32)element_size << MONO_RVA_TOKEN_SWIZZLE_SHIFT;
+#endif
+				NEW_RVACONST (cfg, ptr_inst, mono_class_get_image (mono_field_get_parent (field)), token);
 				MONO_ADD_INS (cfg->cbb, ptr_inst);
 			} else {
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN

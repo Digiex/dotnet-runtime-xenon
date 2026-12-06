@@ -1198,6 +1198,12 @@ typedef enum {
 	MONO_PATCH_INFO_NUM
 } MonoJumpInfoType;
 
+/*
+ * A MONO_PATCH_INFO_RVA token's top nibble: on big-endian, the size of the elements to byte-swap the field's data in
+ * (RuntimeHelpers.CreateSpan in AOT code), 0 for data used as it is.
+ */
+#define MONO_RVA_TOKEN_SWIZZLE_SHIFT 28
+
 typedef struct MonoJumpInfoRgctxEntry MonoJumpInfoRgctxEntry;
 typedef struct MonoJumpInfo MonoJumpInfo;
 typedef struct MonoJumpInfoGSharedVtCall MonoJumpInfoGSharedVtCall;

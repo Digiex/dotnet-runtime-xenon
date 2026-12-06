@@ -17,6 +17,12 @@ static class NGenProbe
     static int Main()
     {
         const int n = 200000;
+        // The parts of a loop like MathCalls: integer work only, a double sum, int-to-double, fsqrt.
+        Time("int sum x200k", () => { int s = 0; for (int i = 1; i <= n; i++) s += i ^ (s >> 3); return s; });
+        Time("double += 1.5 x200k", () => { double s = 0, d = 1.5; for (int i = 1; i <= n; i++) s += d; return s; });
+        Time("double += (double)i x200k", () => { double s = 0; for (int i = 1; i <= n; i++) s += i; return s; });
+        Time("double d += 1, s += Math.Sqrt(d) x200k", () => { double s = 0, d = 0; for (int i = 1; i <= n; i++) { d += 1; s += Math.Sqrt(d); } return s; });
+        Time("double d += 1, s += d * d x200k", () => { double s = 0, d = 0; for (int i = 1; i <= n; i++) { d += 1; s += d * d; } return s; });
         Time("Math.Sqrt x200k", () => { double s = 0; for (int i = 1; i <= n; i++) s += Math.Sqrt(i); return s; });
         Time("Math.Sin x200k", () => { double s = 0; for (int i = 1; i <= n; i++) s += Math.Sin(i * 0.001); return s; });
         Time("Math.Round x200k", () => { double s = 0; for (int i = 1; i <= n; i++) s += Math.Round(i * 0.3); return s; });
