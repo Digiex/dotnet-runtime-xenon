@@ -75,6 +75,14 @@ enum {
 
 #define BREAKPOINT_SIZE (PPC_LOAD_SEQUENCE_LENGTH + 4)
 
+/*
+ * Puts the address of the next instruction in LR, for an mflr to read. bcl 20,31,$+4 rather than bl $+4: processors
+ * that keep a stack of return addresses (Xenon and the Cell PPE, POWER4 on) don't push one for that form, where a bl
+ * pushes one no blr pops, and every return after it in the thread mispredicts until the stack drains. AOT code does
+ * this in each method's prolog (the GOT's address) and for each floating-point constant.
+ */
+#define ppc_get_pc_into_lr(c) ppc_bcl ((c), PPC_BR_ALWAYS, 31, 1)
+
 /* This mutex protects architecture specific caches */
 #define mono_mini_arch_lock() mono_os_mutex_lock (&mini_arch_mutex)
 #define mono_mini_arch_unlock() mono_os_mutex_unlock (&mini_arch_mutex)
@@ -4759,7 +4767,7 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			g_assert (cfg->compile_aot);
 
 			/* FIXME: Optimize this */
-			ppc_bl (code, 1);
+			ppc_get_pc_into_lr (code);
 			ppc_mflr (code, ppc_r12);
 			ppc_b (code, 3);
 			memcpy (code, ins->inst_p0, sizeof (double)); /* code is only word aligned */
@@ -4770,7 +4778,7 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			g_assert (cfg->compile_aot);
 
 			/* As OP_R8CONST: the float sits in the code, after a branch over it; lfs makes it a double */
-			ppc_bl (code, 1);
+			ppc_get_pc_into_lr (code);
 			ppc_mflr (code, ppc_r12);
 			ppc_b (code, 2);
 			memcpy (code, ins->inst_p0, sizeof (float));
@@ -6056,7 +6064,7 @@ mono_arch_emit_prolog (MonoCompile *cfg)
 		ppc_stptr (code, ppc_sp, G_STRUCT_OFFSET(MonoLMF, ebp), ppc_r12);
 		/* save the current IP */
 		if (cfg->compile_aot) {
-			ppc_bl (code, 1);
+			ppc_get_pc_into_lr (code);
 			ppc_mflr (code, ppc_r0);
 		} else {
 			mono_add_patch_info (cfg, code - cfg->native_code, MONO_PATCH_INFO_IP, NULL);
@@ -6693,7 +6701,7 @@ mono_arch_get_patch_offset (guint8 *code)
 guint8*
 mono_arch_emit_load_got_addr (guint8 *start, guint8 *code, MonoCompile *cfg, MonoJumpInfo **ji)
 {
-	ppc_bl (code, 1);
+	ppc_get_pc_into_lr (code);
 	ppc_mflr (code, ppc_r30);
 	if (cfg)
 		mono_add_patch_info (cfg, code - start, MONO_PATCH_INFO_GOT_OFFSET, NULL);

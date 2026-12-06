@@ -774,6 +774,14 @@ showed:
   Each iteration stores `zr` and `zi` and loads them back a few instructions later (load-hit-store again), and
   converts `int` to `double` through memory. Mono's global register allocator only takes integer variables
   (`mono_arch_get_global_int_regs`); no backend allocates FP ones but LLVM.
+- **Each AOT method's prolog** found its GOT with `bl $+4; mflr r30`, and each AOT floating-point constant likewise:
+  a `bl` pushes a return address on the branch unit's stack that no `blr` pops, so returns after it mispredict.
+  `bcl 20,31,$+4` (`ppc_get_pc_into_lr`) is the form processors don't push for: AOT ListIterate 626 -> 565 ms,
+  StringBuild 403 -> 384, the rest the same.
+- **AOT against JIT** is still behind in ListIterate (565 against 478 ms) and StringBuild (384 against 337), with
+  the same machine code for ListIterate itself (`XSDK_JIT_DUMP` against the image's bytes): the difference is in
+  what it calls. Both test the same register for null twice in a row before most field loads (explicit null checks
+  from inlined `List<T>` members).
 - **The first probe** a title times right after boot runs slow (`NGenProbe`'s first, whichever it is, about 10x):
   the console is still busy after the reboot the runner does before each launch.
 
