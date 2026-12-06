@@ -138,6 +138,7 @@ Some limits and tools:
 |---|---|---|
 | `Hello.cs`, the regression and ABI checks | runtime phases | `link_check.c`, `native_*.c` |
 | `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
+| `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
 | `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |
 | `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table, on `XsdkPlatform.cs` | `xenon_display.c` |

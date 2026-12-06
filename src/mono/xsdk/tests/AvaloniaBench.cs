@@ -102,7 +102,8 @@ public static class AvaloniaBench
 
     // Work on another thread while the scenes run, as a dashboard has (env:BENCH_LOAD in app.txt): "alloc" builds and
     // drops a library's worth of strings, lists and dictionaries each round, so the collector runs as the UI draws;
-    // "cpu" computes rows of a Mandelbrot set and allocates nothing; "int" mixes integers in registers, storing nothing.
+    // "alloc-reuse" does the same work with its dictionary and list kept and cleared; "cpu" computes rows of a Mandelbrot
+    // set and allocates nothing; "int" mixes integers in registers, storing nothing.
     // env:BENCH_LOAD_HW picks its hardware thread (default 2, the second core's; the UI thread is on 0 and the render
     // thread on 1).
     static class BackgroundLoad
@@ -117,7 +118,7 @@ public static class AvaloniaBench
 
         public static void Start()
         {
-            if (Kind != "alloc" && Kind != "cpu" && Kind != "int")
+            if (Kind != "alloc" && Kind != "alloc-reuse" && Kind != "cpu" && Kind != "int")
                 return;
             Console.WriteLine($"background load: {Kind} on hardware thread {HardwareThread}");
             new Thread(Run) { IsBackground = true, Name = "background load" }.Start();
@@ -132,16 +133,28 @@ public static class AvaloniaBench
             double sink = 0;
             for (int round = 0; ; round++)
             {
-                sink += Kind == "alloc" ? Library(round) : Kind == "cpu" ? MandelbrotRows(round) : IntegerMix(round);
+                sink += Kind switch
+                {
+                    "alloc" => Library(round, new Dictionary<string, string>(), new List<string>()),
+                    "alloc-reuse" => Library(round, ReusedByKey, ReusedNames),
+                    "cpu" => MandelbrotRows(round),
+                    _ => IntegerMix(round),
+                };
                 Interlocked.Increment(ref rounds);
             }
         }
 
+        // "alloc-reuse" keeps one dictionary and list and clears them each round. A new 500-entry dictionary's entries
+        // array is over SGen's 8000-byte limit, so it starts in the old generation; dead, it keeps the round's young
+        // strings alive through every nursery collection until the next major one (CONSOLE.md).
+        static readonly Dictionary<string, string> ReusedByKey = new Dictionary<string, string>();
+        static readonly List<string> ReusedNames = new List<string>();
+
         // A dashboard's library refresh: 500 titles' names and keys, a lookup by key, a sorted list and a joined text.
-        static double Library(int round)
+        static double Library(int round, Dictionary<string, string> byKey, List<string> names)
         {
-            var byKey = new Dictionary<string, string>();
-            var names = new List<string>();
+            byKey.Clear();
+            names.Clear();
             for (int i = 0; i < 500; i++)
             {
                 string name = $"Title {(i * 7919 + round) % 1000} ({i})";
@@ -801,7 +814,7 @@ public static class AvaloniaBench
                 $"heap {GC.GetTotalMemory(false) / 1024 / 1024} MB");
             // Frames a 30 fps screen would show late, and what the background load got done meanwhile.
             int over33 = result.FrameMs.Count(ms => ms > 1000.0 / 30), over50 = result.FrameMs.Count(ms => ms > 50);
-            string load = BackgroundLoad.Kind is "alloc" or "cpu" or "int"
+            string load = BackgroundLoad.Kind is "alloc" or "alloc-reuse" or "cpu" or "int"
                 ? $"; background {BackgroundLoad.Kind} {(BackgroundLoad.Rounds - loadRounds) / result.Seconds:F1} rounds/s"
                 : "";
             Console.WriteLine($"  frames over 33.3 ms: {over33}, over 50 ms: {over50}{load}");

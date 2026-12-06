@@ -918,5 +918,39 @@ devkit, slide with the allocating load on hardware thread 2:
 Promotion grows with the nursery: about 4 MB/s survives at every size, so a different size only trades how often the
 pauses come against how long they last. `minor=split` (objects age in the nursery before promotion) promotes almost
 nothing, so the survivors die within a second collection, but copying them inside the nursery costs about as much.
-No setting is a clear win; the defaults stay. Next: find what keeps the load's objects reachable for a collection (a
-heap snapshot at a minor, or `MONO_GC_DEBUG`), which a dashboard's real background work would hit the same way.
+No setting is a clear win; the defaults stay.
+
+**What survives: young strings held by dead large arrays.** `tests/GcPromote.cs` runs allocation patterns that keep
+nothing between rounds, each for a few seconds with the GC log on (devkit, means per nursery collection):
+
+| pattern | pause | promoted | a round allocates |
+|---|---|---|---|
+| small objects, short strings, a list of 1000 strings | 0.4 to 0.9 ms | 0 to 50 KB | 23 to 46 KB |
+| the bench's catalogue round | 16.2 ms | 1686 KB | 118 KB |
+| a new `Dictionary<int, string>` of 500 young strings | 17.3 ms | 1113 KB | 55 KB |
+| the same in two dictionaries of 300 | 1.1 ms | 47 KB | 61 KB |
+| one dictionary of 500, kept and cleared each round | 0.6 ms | 6 KB | 23 KB |
+| an array of 500 structs holding young strings | 0.9 ms | 15 KB | 27 KB |
+
+A 500-entry dictionary's entries array (673 entries of 16 bytes, 10.7 KB) is over SGen's 8000-byte limit for small
+objects, so it's allocated in the large object space, the old generation. Each young string stored in it marks a
+card. When the round drops the dictionary, the array is dead, but only a major collection can tell. Until then
+every nursery collection scans its marked cards and keeps its strings, so they are promoted. That's every round's
+strings since the last major collection, about 15 rounds' worth each time. It's how SGen works everywhere, not
+something of this port; Xenon just copies slowly (about 10 ms a MB).
+
+So background work that builds big collections should build them once and clear them, or keep each one's array
+under 8000 bytes. A `List<T>` of references stays under up to 1024 items; it doubles to 2048 (8 KB) after that. A
+`Dictionary` of two references stays under up to 331 entries; it grows to 673 (10.7 KB) after that.
+
+`env:BENCH_LOAD=alloc-reuse` is the catalogue round with one dictionary and one list kept and cleared (devkit,
+hardware thread 2, fps, then frames over 50 ms):
+
+| scene | `alloc` | `alloc-reuse` |
+|---|---|---|
+| slide | 33.5, 11 | 35.6, 3 |
+| full | 28.0, 28 | 29.0, 12 |
+| dots | 29.0, 26 | 30.4, 4 |
+
+The load also did 10% more rounds (96 against 86 a second in slide), with 26 nursery collections and 1 major
+against 36 and 5.
