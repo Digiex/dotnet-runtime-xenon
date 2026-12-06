@@ -131,6 +131,10 @@ static int app_arguments(char **argv, int *regression)
 // "env:XSDK_JIT_MAP=<path>" in app.txt, each method the JIT compiles, and each trampoline or other code buffer, is a
 // line "<start> <size> <name>" (hex start and size, as Linux perf's /tmp/perf-PID.map), written as it is compiled.
 static FILE *jit_map;
+// With "env:XSDK_JIT_DUMP=<text>" as well, <path>.code holds the code, in hex, of the methods whose names hold the
+// text: a line "<start> <name>", then a line of bytes.
+static FILE *jit_dump;
+static const char *jit_dump_filter;
 
 // The runtime raises jit_done again each time a call reaches an icall or P/Invoke through its trampoline (the
 // method's code is its wrapper's): one line per start address is enough. An open-addressed set of starts, guarded by
@@ -159,14 +163,40 @@ static int jit_map_first(unsigned long start)
 	return first;
 }
 
+// Whether name holds one of XSDK_JIT_DUMP's texts, which | separates.
+static int jit_dump_wanted(const char *name)
+{
+	for (const char *text = jit_dump_filter; *text;) {
+		const char *end = strchr(text, '|');
+		size_t length = end ? (size_t)(end - text) : strlen(text);
+		for (const char *at = name; length && *at; at++) {
+			if (!strncmp(at, text, length))
+				return 1;
+		}
+		if (!end)
+			break;
+		text = end + 1;
+	}
+	return 0;
+}
+
 static void jit_map_method(MonoProfiler *prof, MonoMethod *method, MonoJitInfo *jinfo)
 {
 	(void)prof;
 	if (!jit_map_first((unsigned long)mono_jit_info_get_code_start(jinfo)))
 		return;
 	char *name = mono_method_full_name(method, 1);
-	fprintf(jit_map, "%lx %x %s\n", (unsigned long)mono_jit_info_get_code_start(jinfo),
-		(unsigned)mono_jit_info_get_code_size(jinfo), name ? name : "?");
+	const unsigned char *code = mono_jit_info_get_code_start(jinfo);
+	const unsigned size = (unsigned)mono_jit_info_get_code_size(jinfo);
+	fprintf(jit_map, "%lx %x %s\n", (unsigned long)code, size, name ? name : "?");
+	// The code itself, as hex, of the methods whose names hold XSDK_JIT_DUMP's text, to disassemble on the PC.
+	if (jit_dump && name && jit_dump_wanted(name)) {
+		fprintf(jit_dump, "%lx %s\n", (unsigned long)code, name);
+		for (unsigned i = 0; i < size; i++)
+			fprintf(jit_dump, "%02x", code[i]);
+		fputc('\n', jit_dump);
+		fflush(jit_dump);
+	}
 	free(name);
 }
 
@@ -184,6 +214,12 @@ static void jit_map_start(void)
 	const char *path = getenv("XSDK_JIT_MAP");
 	if (!path || !(jit_map = fopen(path, "w"))) {
 		return;
+	}
+	jit_dump_filter = getenv("XSDK_JIT_DUMP");
+	if (jit_dump_filter) {
+		char dump_path[512];
+		snprintf(dump_path, sizeof dump_path, "%s.code", path);
+		jit_dump = fopen(dump_path, "w");
 	}
 	MonoProfilerHandle handle = mono_profiler_create(NULL);
 	mono_profiler_set_jit_done_callback(handle, jit_map_method);

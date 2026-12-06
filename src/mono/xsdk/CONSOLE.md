@@ -564,6 +564,9 @@ python xbdm_profile.py report samples.json --elf link_check.elf --map out\jit.ma
   kernel's; a thread waiting deeper than that shows as `[0x00000000]`. About 15 samples a second for each thread.
 - **The JIT's code.** `host.c` writes each method the JIT compiles, and each code buffer it makes, as
   `start size name` lines to the file `env:XSDK_JIT_MAP=<path>` in `app.txt` names; fetch it with the out folder.
+- **The JIT's machine code.** With `env:XSDK_JIT_DUMP=<text>|<text>` too, each method whose name contains one of
+  the texts is also written to `<map>.code`, a `start name` line followed by its bytes in hex; disassemble them with
+  `powerpc-xsdk-elf-objdump -D -b binary -m powerpc -EB --adjust-vma=<start>`.
 - **Thread names.** XBDM shows the kernel's thread names; xsdk's threads have none, so the report gives thread ids.
   `threadinfo`'s `proc` is the hardware thread a thread is on.
 - **`app.txt`'s third argument** to AvaloniaBench picks the scenes, comma-separated (`slide,scroll`).
