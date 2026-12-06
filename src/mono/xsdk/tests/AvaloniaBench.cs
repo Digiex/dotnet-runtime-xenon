@@ -102,6 +102,10 @@ public static class AvaloniaBench
         public double Seconds;
         public long JobsUs, RenderUs, CopyUs, AcquireUs, GpuUs, PresentUs;
         public int IdleFrames;
+        // On the GPU, the passes whose render presented a frame (a frame that changes nothing presents nothing), and
+        // their parts' sums: what moving frames cost, without the idle passes between them.
+        public readonly List<double> PresentedMs = new();
+        public long PresentedJobsUs, PresentedRenderUs, PresentedGpuUs;
         public int Frames => FrameMs.Count;
         public double Fps => Frames / Seconds;
         public double Percentile(double p)
@@ -822,14 +826,18 @@ public static class AvaloniaBench
     // section as Silverdash's slots give them, made here as 1280x720 bitmaps. A script stands in for the controller in
     // a 16-second round: RB four times, 1.5 s apart from 0.5 s, once the hub has focus (each a slide, a fade and, for a
     // new section, a build); the D-pad held down in settings; LB three times 0.2 s apart (wallpaper fades cut short);
-    // the D-pad held right in games; LB to home; then D-pad right taps, 0.5 s apart, to home's end and past it into
-    // games.
+    // the D-pad held right in games; LB to home; two D-pad right taps, 0.5 s apart, then the D-pad held right from
+    // home's second-last tile to its end (its repeats there stay in home: the hub's edge cooldown), and a last tap past
+    // the end into games.
     sealed class HubScene
     {
         readonly GamePadInput pad = new();
         readonly CoverTiles covers = new();
         readonly ListRows rows = new();
         Silverdash.Pages.Hub hub;
+
+        // Whether a cover is on one of the hub's tiles (Covers.InUse).
+        public bool CoversShow(Bitmap art) => covers.Shows(art);
         TopLevel window;
 
         static unsafe IImage Wallpaper(int index)
@@ -858,7 +866,7 @@ public static class AvaloniaBench
             return bitmap;
         }
 
-        static Silverdash.Controls.HubSection Section(string id, string header, Func<Silverdash.Controls.TileGrid> grid) => new()
+        public static Silverdash.Controls.HubSection Section(string id, string header, Func<Silverdash.Controls.TileGrid> grid) => new()
         {
             Id = id,
             Header = header,
@@ -871,7 +879,7 @@ public static class AvaloniaBench
             },
         };
 
-        Silverdash.Controls.TileGrid CoverRow(int count, int lines, double width, double height) => new()
+        public Silverdash.Controls.TileGrid CoverRow(int count, int lines, double width, double height) => new()
         {
             TileWidth = width,
             TileHeight = height,
@@ -891,9 +899,24 @@ public static class AvaloniaBench
             AvaloniaBench.Covers.Reset(0);
             AvaloniaBench.Covers.InUse = covers.Shows;
             Silverdash.Controls.TileGrid.TilesMade = 0;
+            Silverdash.Pages.Hub.Reset();
+            Silverdash.Controls.Motion.CacheWhileScrolling = true;
+            hub = new Silverdash.Pages.Hub(Sections(), MakeWallpapers());
+            hub.AttachedToVisualTree += (_, _) => window = TopLevel.GetTopLevel(hub);
+            return hub;
+        }
+
+        public static List<IImage> MakeWallpapers()
+        {
             var watch = Stopwatch.StartNew();
             var wallpapers = Enumerable.Range(0, 4).Select(Wallpaper).ToList();
             Console.WriteLine($"hub: 4 wallpapers made in {watch.ElapsedMilliseconds} ms");
+            return wallpapers;
+        }
+
+        // The five sections; invoked, when given, is what A on a section's item does (the section's id and the item).
+        public List<Silverdash.Controls.HubSection> Sections(Action<string, object> invoked = null)
+        {
             var sections = new List<Silverdash.Controls.HubSection>
             {
                 Section("home", "home", () => CoverRow(4, 1, 260, 340)),
@@ -914,9 +937,18 @@ public static class AvaloniaBench
                     Items = Enumerable.Range(0, 40).Cast<object>().ToList(),
                 }),
             };
-            hub = new Silverdash.Pages.Hub(sections, wallpapers);
-            hub.AttachedToVisualTree += (_, _) => window = TopLevel.GetTopLevel(hub);
-            return hub;
+            if (invoked != null)
+                foreach (var section in sections)
+                {
+                    var build = section.Build;
+                    section.Build = s =>
+                    {
+                        Control view = build(s);
+                        s.Grid.ItemInvoked += (_, e) => invoked(s.Id, e.Item);
+                        return view;
+                    };
+                }
+            return sections;
         }
 
         static bool Tap(double r, double at) => r >= at && r < at + 0.1;
@@ -933,7 +965,7 @@ public static class AvaloniaBench
                 state.Buttons = GamePadState.LeftShoulder;
             else if (r >= 10 && r < 12)
                 state.Buttons = GamePadState.DPadRight;
-            else if (Tap(r, 13) || Tap(r, 13.5) || Tap(r, 14) || Tap(r, 14.5) || Tap(r, 15))
+            else if (Tap(r, 13) || Tap(r, 13.5) || r >= 14 && r < 15 || Tap(r, 15.5))
                 state.Buttons = GamePadState.DPadRight;
             return state;
         }
@@ -962,9 +994,207 @@ public static class AvaloniaBench
 
         public string Report() =>
             $"section {hub.Current}, focused {(window?.FocusManager?.GetFocusedElement() as Control)?.GetType().Name}; {hub.Shows} shown, " +
-            $"{hub.Slides} slides, {hub.Builds} built, {hub.EdgeMoves} by an edge; wallpaper fades {hub.Fades} begun, " +
+            $"{hub.Slides} slides, {hub.Builds} built, {hub.EdgeMoves} by an edge, {hub.EdgesHeld} edge pushes held back; wallpaper fades {hub.Fades} begun, " +
             $"{hub.FadesDone} ended, {hub.FadesCut} cut short; tiles made {Silverdash.Controls.TileGrid.TilesMade}; pad {pad.ButtonsDown} downs, " +
             $"{pad.Repeats} repeats; covers decoded {AvaloniaBench.Covers.Decoded}";
+    }
+
+    // Silverdash's pages (tests/Pages.cs, the port): the hub as the first page, and stand-ins for two of its others, in
+    // a PageFrame. A on a cover opens a title's page (its box front, name and a list of what can be done with it); A on
+    // a settings row opens that group's page, a list whose rows open groups within it. B goes back, to the page made
+    // again with its list's row selected again (BackSelection); the hub's sections outlive its pages. A script stands
+    // in for the controller in a 20-second round, from the first poll:
+    // 1. A on home's first cover; the D-pad held down in the title's list; B;
+    // 2. RB to games, two D-pad right taps, A on that cover, a tap down, B;
+    // 3. LB twice, to settings round the end; two taps down; A on that row; the D-pad held down; A on that row; B; B;
+    // 4. RB, round the end to home.
+    sealed class PagesScene
+    {
+        readonly GamePadInput pad = new();
+        readonly HubScene hubParts = new();
+        readonly CoverTiles covers = new();
+        readonly ListRows rows = new();
+        Silverdash.Pages.PageFrame frame;
+        TopLevel window;
+        double? start;
+        // Rows the settings pages came back to (BackSelection), and titles opened.
+        readonly List<string> arrivals = new();
+
+        sealed class HubPage : Silverdash.Pages.XboxPage
+        {
+            public HubPage(IList<Silverdash.Controls.HubSection> sections, IList<IImage> wallpapers) =>
+                Content = new Silverdash.Pages.Hub(sections, wallpapers);
+        }
+
+        // TitlePage's shape: the box front, the name, and a list of actions.
+        sealed class TitlePage : Silverdash.Pages.XboxPage
+        {
+            readonly Silverdash.Controls.TileGrid actions;
+            readonly PagesScene scene;
+
+            public TitlePage(PagesScene scene)
+            {
+                this.scene = scene;
+                actions = new Silverdash.Controls.TileGrid
+                {
+                    TileWidth = 0,
+                    TileHeight = 56,
+                    Spacing = 6,
+                    Direction = Silverdash.Controls.ScrollDirection.Vertical,
+                    TileTemplate = scene.rows,
+                    Width = 640,
+                    Height = 430,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Top,
+                };
+            }
+
+            protected internal override void OnNavigatedTo(Silverdash.Pages.NavigationArgs e)
+            {
+                int id = int.Parse(e.Query["id"]);
+                scene.arrivals.Add($"title {id}");
+                var cover = (Control)scene.covers.Create(id);
+                cover.Width = 300;
+                cover.Height = 396;
+                cover.VerticalAlignment = VerticalAlignment.Top;
+                int row = Silverdash.Controls.BackSelection.Arrived(Address);
+                actions.Items = Enumerable.Range(0, 12).Cast<object>().ToList();
+                Silverdash.Controls.BackSelection.Restore(actions, ref row);
+                Content = new Grid
+                {
+                    Background = new SolidColorBrush(Color.FromRgb(0x14, 0x18, 0x1E)),
+                    Children =
+                    {
+                        new StackPanel
+                        {
+                            Margin = new Thickness(64, 40, 64, 0),
+                            Spacing = 24,
+                            Children =
+                            {
+                                new TextBlock { Text = $"Title {id * 7919 % 1000}", FontSize = 40, Foreground = Brushes.White },
+                                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 40, Children = { cover, actions } },
+                            },
+                        },
+                    },
+                };
+                Silverdash.Controls.FocusHelper.Focus(actions);
+            }
+
+            protected internal override void OnNavigatedFrom() => Silverdash.Controls.BackSelection.Leaving(Address, actions);
+        }
+
+        // SystemSettingsPage's shape: a group's rows, each opening a group within it.
+        sealed class SettingsPage : Silverdash.Pages.XboxPage
+        {
+            readonly Silverdash.Controls.TileGrid list;
+            readonly PagesScene scene;
+
+            public SettingsPage(PagesScene scene)
+            {
+                this.scene = scene;
+                list = new Silverdash.Controls.TileGrid
+                {
+                    TileWidth = 0,
+                    TileHeight = 56,
+                    Spacing = 6,
+                    Direction = Silverdash.Controls.ScrollDirection.Vertical,
+                    TileTemplate = scene.rows,
+                    Width = 900,
+                    Height = 500,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Top,
+                };
+                list.ItemInvoked += (_, e) => Frame.Navigate($"/Pages/SystemSettingsPage.xaml?group={Uri.EscapeDataString(group + "." + e.Item)}");
+            }
+
+            string group;
+
+            protected internal override void OnNavigatedTo(Silverdash.Pages.NavigationArgs e)
+            {
+                group = e.Query["group"];
+                int row = Silverdash.Controls.BackSelection.Arrived(Address);
+                list.Items = Enumerable.Range(0, 30).Cast<object>().ToList();
+                Silverdash.Controls.BackSelection.Restore(list, ref row);
+                scene.arrivals.Add($"settings {group}{(e.Back ? $" back at row {list.SelectedIndex}" : "")}");
+                Content = new Grid
+                {
+                    Background = new SolidColorBrush(Color.FromRgb(0x14, 0x18, 0x1E)),
+                    Children =
+                    {
+                        new StackPanel
+                        {
+                            Margin = new Thickness(64, 40, 64, 0),
+                            Spacing = 24,
+                            Children =
+                            {
+                                new TextBlock { Text = $"Settings {group}", FontSize = 40, Foreground = Brushes.White },
+                                list,
+                            },
+                        },
+                    },
+                };
+                Silverdash.Controls.FocusHelper.Focus(list);
+            }
+
+            protected internal override void OnNavigatedFrom() => Silverdash.Controls.BackSelection.Leaving(Address, list);
+        }
+
+        public Control Build()
+        {
+            AvaloniaBench.Covers.Start();
+            AvaloniaBench.Covers.Reset(0);
+            AvaloniaBench.Covers.InUse = art => covers.Shows(art) || hubParts.CoversShow(art);
+            Silverdash.Pages.Hub.Reset();
+            Silverdash.Controls.Motion.CacheWhileScrolling = true;
+            var wallpapers = HubScene.MakeWallpapers();
+            var sections = hubParts.Sections((id, item) =>
+            {
+                if (id == "settings")
+                    frame.Navigate($"/Pages/SystemSettingsPage.xaml?group={item}");
+                else
+                    frame.Navigate($"/Pages/TitlePage.xaml?id={item}");
+            });
+            frame = new Silverdash.Pages.PageFrame();
+            frame.Register("/Pages/HubPage.xaml", () => new HubPage(sections, wallpapers));
+            frame.Register("/Pages/TitlePage.xaml", () => new TitlePage(this));
+            frame.Register("/Pages/SystemSettingsPage.xaml", () => new SettingsPage(this));
+            frame.AttachedToVisualTree += (_, _) => window = TopLevel.GetTopLevel(frame);
+            frame.Navigate("/Pages/HubPage.xaml");
+            return frame;
+        }
+
+        static bool Tap(double r, double at) => r >= at && r < at + 0.1;
+
+        static GamePadState Script(double t)
+        {
+            double r = t % 20;
+            var state = new GamePadState();
+            if (Tap(r, 0.5) || Tap(r, 6) || Tap(r, 10.5) || Tap(r, 13))
+                state.Buttons = GamePadState.A;
+            else if (r >= 1.5 && r < 2.5 || Tap(r, 7) || Tap(r, 9.5) || Tap(r, 9.8) || r >= 11.5 && r < 12.5)
+                state.Buttons = GamePadState.DPadDown;
+            else if (Tap(r, 3) || Tap(r, 7.5) || Tap(r, 14) || Tap(r, 15))
+                state.Buttons = GamePadState.B;
+            else if (Tap(r, 4) || Tap(r, 16))
+                state.Buttons = GamePadState.RightShoulder;
+            else if (Tap(r, 5) || Tap(r, 5.4))
+                state.Buttons = GamePadState.DPadRight;
+            else if (Tap(r, 8.5) || Tap(r, 8.9))
+                state.Buttons = GamePadState.LeftShoulder;
+            return state;
+        }
+
+        public void Update(double t)
+        {
+            if (window == null)
+                return;
+            start ??= t;
+            pad.Update(Script(t - start.Value), window, Environment.TickCount64);
+        }
+
+        public string Report() =>
+            $"page {frame.Page?.Address}, focused {(window?.FocusManager?.GetFocusedElement() as Control)?.GetType().Name}; pages made {frame.PagesMade}, " +
+            $"{frame.Forwards} afresh, {frame.Backs} back; pad {pad.ButtonsDown} downs, {pad.Repeats} repeats; arrived: {string.Join("; ", arrivals)}";
     }
 
     static List<Scene> Scenes()
@@ -1140,19 +1370,36 @@ public static class AvaloniaBench
                 },
             });
 
-        // TileGrid ported, moved by gamepad events (CoverGrid); "grid-pad" is moved by the console's controller.
+        // TileGrid ported, moved by gamepad events (CoverGrid); "grid-pad" is moved by the console's controller, and
+        // "grid-nocache" doesn't keep the tiles as bitmaps while they scroll.
         CoverGrid coverGrid = null;
-        foreach (bool scripted in new[] { true, false })
+        foreach ((string name, bool scripted, bool cache) in new[] { ("grid", true, true), ("grid-pad", false, true), ("grid-nocache", true, false) })
             scenes.Add(new Scene
             {
-                Name = scripted ? "grid" : "grid-pad",
-                What = scripted ? "Silverdash's TileGrid of 300 covers, moved by scripted gamepad events" : "Silverdash's TileGrid of 300 covers, moved by the controller",
-                Variant = !scripted,
+                Name = name,
+                What = (scripted ? "Silverdash's TileGrid of 300 covers, moved by scripted gamepad events" : "Silverdash's TileGrid of 300 covers, moved by the controller") +
+                    (cache ? "" : " (no bitmaps while scrolling)"),
+                Variant = name != "grid",
                 OwnsPad = !scripted,
-                Build = () => (coverGrid = new CoverGrid(scripted)).Build(),
+                Build = () =>
+                {
+                    Silverdash.Controls.Motion.CacheWhileScrolling = cache;
+                    return (coverGrid = new CoverGrid(scripted)).Build();
+                },
                 Update = t => coverGrid.Update(t),
                 Report = () => coverGrid.Report(),
             });
+
+        // Silverdash's pages and navigation, ported (PagesScene).
+        PagesScene pagesScene = null;
+        scenes.Add(new Scene
+        {
+            Name = "pages",
+            What = "Silverdash's pages: the hub, a title's page and settings pages, A opening and B going back",
+            Build = () => (pagesScene = new PagesScene()).Build(),
+            Update = t => pagesScene.Update(t),
+            Report = () => pagesScene.Report(),
+        });
 
         // Silverdash's hub, ported (HubScene); "hub-nocache" fades sections in without keeping them as a bitmap.
         HubScene hubScene = null;
@@ -1485,8 +1732,9 @@ public static class AvaloniaBench
             double last = clock.Elapsed.TotalMilliseconds;
             bool skip = false;
             var part = new Stopwatch();
-            // Whether this scene's GPU capture is saved.
+            // Whether this scene's GPU capture is saved, and the presented count before the render in flight.
             bool capturedScene = false;
+            int presentedBefore = 0;
             double hudShown = double.NegativeInfinity;
             while (sceneClock.Elapsed.TotalSeconds < seconds && !skip)
             {
@@ -1546,6 +1794,15 @@ public static class AvaloniaBench
                         result.GpuUs += times[2];
                         result.PresentUs += times[3];
                         recent.Enqueue(end);
+#if XSDK_GPU
+                        if (screen.Frames != presentedBefore)
+                        {
+                            result.PresentedMs.Add(end - last);
+                            result.PresentedJobsUs += jobsUs;
+                            result.PresentedRenderUs += frameRenderUs;
+                            result.PresentedGpuUs += times[2];
+                        }
+#endif
                     }
                     last = end;
                 }
@@ -1568,6 +1825,7 @@ public static class AvaloniaBench
                 gpu.CaptureDone = false;
                 gpu.AcquireUs = gpu.FlushUs = gpu.PresentUs = 0;
                 gpu.CaptureNext = capture != null ? captured : null;
+                presentedBefore = screen.Frames;
                 renderer.Begin(renderUs =>
                 {
                     frameRenderUs = renderUs - gpu.FlushUs - gpu.PresentUs - gpu.AcquireUs;
@@ -1654,6 +1912,14 @@ public static class AvaloniaBench
             Console.WriteLine($"  presented {screen.Frames - presentedAtStart} frames ({(screen.Frames - presentedAtStart) / result.Seconds:F1} a second); " +
                 $"display: {displayNow.Vblanks - displayAtStart.Vblanks} vblanks, {displayNow.Flips - displayAtStart.Flips} flips, " +
                 $"{displayNow.Missed - displayAtStart.Missed} showing the last frame again");
+            if (result.PresentedMs.Count > 0)
+            {
+                List<double> shown = result.PresentedMs.OrderBy(ms => ms).ToList();
+                int count = shown.Count;
+                Console.WriteLine($"  presenting passes: {count}, mean {shown.Average():F1} ms, 95% {shown[Math.Min(count - 1, (int)(0.95 * count))]:F1} ms, " +
+                    $"over 33.3 ms {shown.Count(ms => ms > 1000.0 / 30)}, over 50 ms {shown.Count(ms => ms > 50)}; jobs {result.PresentedJobsUs / count / 1000.0:F1}, " +
+                    $"render {result.PresentedRenderUs / count / 1000.0:F1}, GPU {result.PresentedGpuUs / count / 1000.0:F1} ms");
+            }
 #endif
             if (scene.Report?.Invoke() is string report)
                 Console.WriteLine($"  {report}");

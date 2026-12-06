@@ -7,8 +7,10 @@
 //
 // GamePadInput turns a controller's states, polled once a frame, into the events, raised on the window's focused
 // element (or the window when nothing has focus):
-// - A button's down when it's pressed and up when it's let go. A held D-pad direction repeats its down, as a D-pad
-//   repeats on the Xbox's own screens: after 400 ms, then every 180 ms (IsRepeat).
+// - A button's down when it's pressed and up when it's let go. A held D-pad direction repeats its down, as the Xbox
+//   Silverlight runtime's did: after 350 ms, then every 180 ms (IsRepeat). The runtime's timings aren't known. The
+//   first repeat has to come within Silverdash's hub's 400 ms edge cooldown, as its comment says a held D-pad stops at
+//   a shelf's end; the later ones are the shelf's step in AvaloniaBench's tiles scene.
 // - A stick's moved on each poll while it's off centre past the dead zone, and once as it comes back. TileGrid makes
 //   its own repeats from these.
 // - A trigger's moved when its position changes.
@@ -105,7 +107,7 @@ public sealed class GamePadInput
 {
     // XInput's dead zones: 7849 of 32767 for the left stick, 8689 for the right, 30 of 255 for a trigger.
     const double LeftDeadZone = 7849 / 32767.0, RightDeadZone = 8689 / 32767.0, TriggerThreshold = 30 / 255.0;
-    const int FirstRepeatMs = 400, RepeatMs = 180;
+    const int FirstRepeatMs = 350, RepeatMs = 180;
 
     static readonly (int Bit, GamePadButton Button)[] buttons =
     {

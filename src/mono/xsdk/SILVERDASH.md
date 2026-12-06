@@ -62,10 +62,13 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
    `ThumbStickMovedEvent`, `TriggerMovedEvent`), taken with `AddHandler`, with Silverlight's argument names. Its
    `GamePadInput` turns a state polled once a frame into them on the focused element. Polled from the console's
    controller, the state comes from `xenon_pad_state` (`tests/xenon_display.c`). A held D-pad direction repeats its
-   down after 400 ms, then every 180 ms. Silverlight's runtime repeated it too; Silverdash has no repeat of its own.
+   down after 350 ms, then every 180 ms. Silverlight's runtime repeated it too; Silverdash has no repeat of its own.
    Its hub's edge cooldown (`HubPage.OnModuleEdge`) is there so that "holding the D-pad" runs to a shelf's end and
    stops, and its debug server presses a button again and again "as a held button repeats" (`UiCommands`). The
-   runtime's own timings aren't known; 400 and 180 ms are this port's.
+   runtime's own timings aren't known; 350 and 180 ms are this port's. The first repeat comes within the hub's 400 ms
+   cooldown, so that a hold stops at a shelf's end (`hub` checks it: 4 edge pushes held back). TileGrid's stick waits
+   400 ms before its first repeat, as Silverdash's does, so a stick held from a shelf's second-last tile can still
+   cross on that repeat, as it could in Silverdash.
 3. **Pages and navigation.** 16 `XboxApplicationPage`s in an `XboxApplicationFrame`, navigated by URI with query
    strings, recreated on each visit, with B as back and custom transitions (`Microsoft.Xbox.Transitions`). The
    navigation already goes through one place (`DashboardContext.Navigate`). Under Avalonia: a ContentControl and a
@@ -109,4 +112,10 @@ On this runtime two findings from AvaloniaBench apply (CONSOLE.md, "UI under bac
    Left out of the port: the profile, clock, logo swap, progress bar, legend and the dashboard's services. Every
    wallpaper is made before the hub shows, where Silverdash decodes them in idle time and waits for one that isn't.
    A section is any control with a TileGrid to focus (`HubSection`); FocusHelper is ported with it.
-4. Pages, navigation and transitions; then the native layer, page by page.
+4. Pages, navigation and transitions; then the native layer, page by page. Pages and navigation done: `pages`
+   (`tests/Pages.cs`; CONSOLE.md, "Pages and navigation"). The frame (`PageFrame`) has a back stack of addresses and
+   makes pages from factories by path, again on each visit, with the query string. B that no page takes goes back,
+   and the first page stays. It plays Silverdash's own page transition: a 150 ms slide of 30 px with a fade up from
+   0.3, and the page going taken away at once. `BackSelection` is ported, and the hub's sections outlive its pages as
+   they do in Silverdash: `Hub`'s section is static, and it takes its sections' edges while it's shown. The pages
+   themselves are stand-ins (a title's page, settings groups); porting Silverdash's own pages needs the native layer.

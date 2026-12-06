@@ -8,8 +8,8 @@
 // - A scroll starts from where the surface is now, mid-scroll or not, rather than from the last scroll's target.
 // - Focus is Avalonia's: Focusable, and IsFocused's changes.
 // - UiIdle runs on a DispatcherTimer each 16 ms at Background priority, in place of CompositionTarget.Rendering.
-// - Tiles are kept as bitmaps while the grid scrolls only when Motion.CacheWhileScrolling says so: drawn on the GPU
-//   the tiles cost less than the bitmaps (CONSOLE.md, "Avalonia on the GPU").
+// - Tiles are kept as bitmaps while the grid scrolls, as in Silverdash, unless Motion.CacheWhileScrolling is turned
+//   off. On the GPU too the shelf draws faster from bitmaps (CONSOLE.md, "Bitmaps on the GPU").
 // The debug server's counters (TilesMade, CachedTiles and the rest) are kept.
 using System;
 using System.Collections.Generic;
@@ -57,8 +57,8 @@ namespace Silverdash.Controls
         public static int WallpaperFadeMs = 300;
 
         // Whether a grid keeps its tiles, and the surface they're on, as bitmaps while it scrolls (Silverdash's
-        // tilesCached and CacheGrids, on by default there).
-        public static bool CacheWhileScrolling = false;
+        // tilesCached and CacheGrids, on there).
+        public static bool CacheWhileScrolling = true;
 
         // The easing for things coming to rest: quick at first, then settling.
         public static Easing EaseOut() => new ExponentialEaseOut(5);

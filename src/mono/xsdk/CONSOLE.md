@@ -1245,28 +1245,37 @@ A script stands in for the controller in a 16-second round, starting at the hub'
 3. LB three times, 0.2 s apart, so two wallpaper fades are cut short;
 4. the D-pad held right in games;
 5. LB to home;
-6. D-pad taps, 0.5 s apart, to home's end and past it into games.
+6. two D-pad taps, then the D-pad held right from home's second-last tile, whose repeats at the end stay in home
+   (the hub's 400 ms edge cooldown), and a last tap past the end into games.
 
-`hub-nocache` is the same without the bitmap.
+`hub-nocache` is the same without the bitmap while a section fades in.
 
-On the devkit through the GPU, 18 s a scene, after `grid` (`dk-hub3`):
+The bench also counts the passes that presented a frame, and their own times ("presenting passes"). Without them,
+a scene that stands still between presses has its idle passes in its means: three in five of the hub's.
 
-| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
-|---|---|---|---|---|---|
-| `hub` | 55.7 | 21.3 | 17.9 / 21.2 / 343 | 22 / 10 | 1.6 / 1.8 / 0.8 |
-| `hub-nocache` | 57.3 | 22.4 | 17.2 / 18.1 / 85 | 16 / 8 | 1.4 / 2.3 / 0.8 |
+On the devkit through the GPU, 18 s a scene, each after `grid` in its own run so both are equally warm (`dk-hub6`,
+`dk-hub7`, `dk-hubload1`). The sections' grids didn't keep their tiles as bitmaps while scrolling, TileGrid's
+default then ("Bitmaps on the GPU" below). The times are the presenting passes':
 
-Both ran the whole script:
-- 16 presses, 18 repeats, 11 sections shown, 10 slides, all 5 sections built, 1 move by an edge;
+| Scene | Presented a second | Mean / 95% ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
+|---|---|---|---|---|
+| `hub` | 21.8 | 20.4 / 32.9 | 17 / 8 | 2.7 / 4.6 / 2.6 |
+| `hub-nocache` | 22.4 | 19.8 / 26.8 | 18 / 9 | 2.8 / 6.0 / 2.9 |
+| `hub`, background load (114 rounds/s) | 21.2 | 20.9 / 32.6 | 17 / 8 | 3.0 / 4.9 / 2.7 |
+
+Each run did the whole script:
+- 15 presses and 23 or 24 repeats;
+- 11 sections shown, 10 slides, and all 5 sections built;
+- 1 move by an edge, with 4 edge pushes held back;
 - 10 wallpaper fades, 8 ending and 2 cut short.
 
 How to read it:
-- The slides and fades keep to the display's rate: the 95th percentile is 18 to 21 ms. Three in five loop passes
-  present nothing (the hub stands still between presses), so the means count idle passes too.
-- `hub`'s max of 343 ms is its first frame, the hub's own code compiled by the JIT. `hub-nocache` ran after it, warm.
-- On the GPU the bitmap doesn't pay. Without it the render is 0.5 ms longer a frame, as the section is drawn each
-  frame of its fade. But it had fewer slow frames and presented more.
-- What the 8 to 10 frames over 50 ms are hasn't been profiled. The five sections' builds are the likely ones: each
+- The hub's moving frames average about 50 a second. Their 95th percentile is two vblanks (33 ms), and about one in
+  25 takes longer.
+- Keeping the fading section as a bitmap makes no clear difference on the GPU. Without it the render takes 1.4 ms
+  longer a frame, as the section is drawn on each frame of its fade, but its 95th percentile was lower.
+- The catalogue's background load changes nothing measurable here.
+- What the 8 or 9 frames over 50 ms are hasn't been profiled. The five sections' builds are the likely ones: each
   makes a screen of tiles at once and asks for their covers.
 - Making the four wallpapers, per pixel in managed code, took 1.5 s, before the scene's clock starts.
 
@@ -1279,3 +1288,43 @@ A GPU capture used to be taken only if the scene's last frame drew something. A 
 nothing, so a still last frame wasn't captured. The bench now asks for one through the scene's last 100 ms and
 changes the counter's box a little each of those frames, so one draws. `InvalidateVisual` on the stage didn't make
 the compositor draw.
+
+### Bitmaps on the GPU (2026-12-06)
+
+Silverdash keeps its grids' tiles as bitmaps (`BitmapCache`) while they scroll. On the CPU that took Silverlight's
+shelf from 75 to 29 ms a frame ("Tiles kept as bitmaps" above has Avalonia's). On the GPU it still pays. The times
+are of the passes that presented a frame, each scene after `tiles` in its own run (`dk-tilesgpu1`, `dk-gridc1`,
+`dk-gridc2`):
+
+| Scene | Presented a second | Mean / 95% ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
+|---|---|---|---|---|
+| `tiles` | 43.1 | 23.1 / 40.5 | 84 / 9 | 4.0 / 9.8 / 5.3 |
+| `tiles-cached` (every tile kept) | 50.6 | 19.0 / 35.1 | 65 / 3 | 2.6 / 4.0 / 2.8 |
+| `grid`, tiles kept while scrolling | 34.5 | 19.7 / 29.0 | 23 / 15 | 3.0 / 3.7 / 3.0 |
+| `grid-nocache` | 32.4 | 21.0 / 40.0 | 36 / 14 | 3.5 / 9.0 / 4.6 |
+
+So the ported TileGrid keeps its tiles as bitmaps while it scrolls, as Silverdash does (`Motion.CacheWhileScrolling`,
+on). The `grid` and `hub` runs above, before this change, drew their tiles each frame. The hub's fading section is
+the exception: there the bitmap made no clear difference.
+
+## Pages and navigation (2026-12-06)
+
+The `pages` scene is Silverdash's frame, ported (`tests/Pages.cs`; SILVERDASH.md): the hub as its first page, with
+stand-ins for a title's page and the settings pages. A opens a page afresh, and B goes back to the page before, made
+again. The script, in a 20-second round from the first poll:
+1. A on home's first cover; the D-pad held down in the title's list; B;
+2. RB to games, two taps right, A on that cover, a tap down, B;
+3. LB twice to settings, round the end; two taps down; A on that row; the D-pad held down; A; B; B;
+4. RB round the end to home.
+
+On the devkit through the GPU, 21 s, after `grid` (`dk-pages1`):
+- **It went where the script went.** 10 pages were made: 6 opened afresh and 4 by B. It arrived at title 0, title 4,
+  settings 2, settings 2.5, settings 2 again (back at row 5, as it was left: `BackSelection`), the hub again, and
+  title 0 in the next round. The same as the PC build.
+- **The hub came back as it was left.** It was made again each time B returned to it, with its section and
+  selection, and the bumpers and edges kept working: its sections outlive its pages.
+- **Times.** 11.7 frames a second presented, as most of the round stands still. The presenting passes: mean
+  22.5 ms, 95th percentile 33.8 ms, 13 over 33 ms and 9 over 50 ms. Jobs took 3.6 ms, the render 4.3 ms and Skia's
+  flush 3.8 ms. What the slow frames are hasn't been profiled. A page's first visit is likely, as its code is compiled
+  by the JIT then and its controls laid out for the first time.
+- The capture shows title 0's page: its box front, its name, and its list focused on the first row.

@@ -95,7 +95,7 @@ System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentMo
 ```
 
 AvaloniaBench is built the same way, with these changes:
-- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs,GamePad.cs,TileGrid.cs,Hub.cs -App AvaloniaBench`;
+- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs,GamePad.cs,TileGrid.cs,Hub.cs,Pages.cs -App AvaloniaBench`;
 - `System.Linq` and `System.Threading` added to `-References`;
 - the arguments are the out folder and the seconds each scene runs.
 
@@ -153,15 +153,24 @@ Some limits and tools:
 | `GamePad.cs` | the Xbox Silverlight runtime's gamepad events as Avalonia routed events, from a polled controller | `xenon_display.c` (`xenon_pad_state`) |
 | `TileGrid.cs` | Silverdash360's TileGrid ported to Avalonia (SILVERDASH.md), used by AvaloniaBench's `grid` scene | — |
 | `Hub.cs` | Silverdash360's hub ported to Avalonia: sections sliding in, wallpapers fading; AvaloniaBench's `hub` scene | — |
+| `Pages.cs` | Silverdash360's pages and navigation ported to Avalonia: a frame with a back stack, B, page transitions; AvaloniaBench's `pages` scene | — |
 
-AvaloniaBench runs seven scenes, each for the given seconds:
+AvaloniaBench runs eleven scenes, each for the given seconds:
 1. `static`: AvaloniaScene's controls standing still;
 2. `spin`: 8 squares turning;
 3. `slide`: 5 cards sliding;
 4. `fade`: an 800x440 card fading;
 5. `scroll`: a 300-row list scrolling;
 6. `full`: the whole window's gradient changing;
-7. `dots`: 120 dots circling.
+7. `dots`: 120 dots circling;
+8. `tiles`: Silverdash's shelf of 300 covers stepping a column every 180 ms (CONSOLE.md);
+9. `grid`: Silverdash's TileGrid, ported, moved by scripted gamepad events;
+10. `hub`: Silverdash's hub, ported: sections sliding in and wallpapers fading, moved by scripted gamepad events;
+11. `pages`: Silverdash's pages, ported: the hub, a title's page and settings pages, A opening and B going back.
+
+A third argument names the scenes to run, comma-separated, variants included (`tiles-cached`, `grid-pad`,
+`grid-nocache`, `hub-nocache` and the rest; AvaloniaBench.cs lists them). `env:BENCH_HUB_TRACE=1` logs where each change of the hub
+script's buttons went: the element that took it and the section shown.
 
 `spin`, `slide` and `fade` move by Avalonia animations, and the other changes are driven from code. The counter in the
 top right is drawn by Avalonia in every frame. It shows the frame rate over the last second, the last frame's time and
@@ -186,7 +195,7 @@ Before the scenes, AvaloniaBench logs its probes, each a frame's building block 
 
 `BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison; a capture there reads the
 framebuffer last presented, so the PC run writes `out/<scene>.raw` too. The workspace's
-`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs`, `XsdkPlatform.cs`, `GamePad.cs`, `TileGrid.cs` and `Hub.cs` with
+`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs`, `XsdkPlatform.cs`, `GamePad.cs`, `TileGrid.cs`, `Hub.cs` and `Pages.cs` with
 `AVALONIA_XENON` and `BENCH_PC`, and `AllowUnsafeBlocks`, against Avalonia's `lib\` assemblies (next section). Run it as
 `dotnet AvaloniaBench.dll <out> <seconds>`.
 

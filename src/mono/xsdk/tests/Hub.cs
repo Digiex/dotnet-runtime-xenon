@@ -106,7 +106,10 @@ namespace Silverdash.Pages
         // Shown while the section waits to be built; it takes focus so that the bumpers still work.
         readonly Border waitingView = new Border { Focusable = true };
         CancellationTokenSource sliding = new(), fading = new();
-        int current, shownWallpaper = -1;
+        // The section shown, kept for the next hub page: pages are made again on each visit, and the sections outlive
+        // them (Silverdash's static current).
+        static int current;
+        int shownWallpaper = -1;
         bool buildWaiting;
 
         static readonly IBrush Text = Brushes.White;
@@ -115,8 +118,11 @@ namespace Silverdash.Pages
 
         // For a bench's report: sections shown, slides, sections built, wallpaper fades begun, ended and cut short,
         // and pushes past an edge that moved to another section.
-        public int Shows, Slides, Builds, Fades, FadesDone, FadesCut, EdgeMoves;
+        public int Shows, Slides, Builds, Fades, FadesDone, FadesCut, EdgeMoves, EdgesHeld;
         public int Current => current;
+
+        // Back to the first section, for a new run of the hub.
+        public static void Reset() => current = 0;
 
         public Hub(IList<HubSection> sections, IList<IImage> wallpapers)
         {
@@ -175,7 +181,21 @@ namespace Silverdash.Pages
                 },
             };
             AddHandler(GamePad.ButtonDownEvent, (object _, GamePadButtonEventArgs e) => e.Handled = e.Handled || Press(e.Button));
-            AttachedToVisualTree += (_, _) => Show(current, 0);
+            // The sections outlive the page: their edges are taken while it's shown, and let go of after.
+            AttachedToVisualTree += (_, _) =>
+            {
+                foreach (HubSection section in sections)
+                    if (section.Grid != null)
+                        section.Grid.EdgeReached += OnSectionEdge;
+                Show(current, 0);
+            };
+            DetachedFromVisualTree += (_, _) =>
+            {
+                foreach (HubSection section in sections)
+                    if (section.Grid != null)
+                        section.Grid.EdgeReached -= OnSectionEdge;
+                sectionHost.Content = null;
+            };
         }
 
         // LB and RB move to the section before and after, round the ends.
@@ -200,6 +220,7 @@ namespace Silverdash.Pages
         {
             if ((e.Edge == Edge.Left || e.Edge == Edge.Right) && e.SincePreviousMove < EdgeCooldownMs)
             {
+                EdgesHeld++;
                 e.Handled = true;
                 return;
             }
@@ -232,7 +253,7 @@ namespace Silverdash.Pages
                 headers[i].FontWeight = i == current ? FontWeight.Bold : FontWeight.Normal;
             }
             bool ready = section.View != null;
-            sectionHost.Content = ready ? section.View : waitingView;
+            Host(ready ? section.View : waitingView);
             if (direction != 0)
                 Slide(direction);
             if (ready)
@@ -245,6 +266,14 @@ namespace Silverdash.Pages
                 WaitToBuild();
             }
             ShowWallpaper();
+        }
+
+        // A section's view moves from the hub page before, if it's still there, to this one.
+        void Host(Control view)
+        {
+            if (view.Parent is ContentControl oldHost && oldHost != sectionHost)
+                oldHost.Content = null;
+            sectionHost.Content = view;
         }
 
         // Builds the section on screen once the user stops on it, and fades it in.
@@ -263,7 +292,7 @@ namespace Silverdash.Pages
                     Builds++;
                     if (section.Grid != null)
                         section.Grid.EdgeReached += OnSectionEdge;
-                    sectionHost.Content = section.View;
+                    Host(section.View);
                     FocusHelper.Focus(section.Grid);
                     Fade();
                 }
