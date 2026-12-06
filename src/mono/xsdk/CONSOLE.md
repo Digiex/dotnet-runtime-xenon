@@ -677,6 +677,15 @@ With those images the JIT pool is 1792 KB and 1453 methods miss the images. The 
 statically). Xenia's timings of AOT against JIT code mean little (it translates the two differently); the devkit
 decides.
 
+The first devkit run after this work (bench25, JIT, 8 s per scene) used the workspace's `avalonia-bench` stage,
+whose AvaloniaBench.dll predates the render thread on its own hardware thread. So the UI thread's jobs and the render
+ran one after the other: 28.8 / 57.3 / 33.4 / 44.2 / 33.3 / 36.8 / 25.7 fps (`static` to `dots`), with jobs about
+5 ms a frame even in `static`. Its render times match bench24's or beat them (`full` 19.6 ms against 27.5, `dots`
+22.7 against 31.0). The runs to compare with bench24 use `avalonia-hw2`'s AvaloniaBench.dll, and the AOT image of
+AvaloniaBench is compiled from that same DLL (an image only loads for the assembly it was compiled from). After
+bench25 the title exited normally (`exit: status 0`). Some time after that, back at the dashboard, the devkit
+dropped off the network, as it had earlier in the day.
+
 Debugging a hang like that one: `env:XSDK_STDOUT_UNBUFFERED=1` in `app.txt` (nothing lost in `default.log`), a first
 line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only the first n AOT methods are used), and
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
