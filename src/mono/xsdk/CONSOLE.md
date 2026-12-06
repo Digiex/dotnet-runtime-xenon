@@ -1054,11 +1054,21 @@ vulkan4xenon would refuse (vertex formats, render pass attachments, image format
 constants over 128 bytes, buffer views, compare and anisotropic samplers). What it refused: every render target asks
 for input-attachment usage, and Skia makes a descriptor set layout of input attachments; vulkan4xenon has none. The
 patch leaves both out (`GrVkGpu.cpp`, `GrVkImage.cpp`, `GrVkCaps.cpp`, `GrVkResourceProvider.cpp`), and Skia then
-reads a destination it blends with by copying it.
+reads a destination it blends with by copying it (an overlay blend made one `vkCmdCopyImage`).
 
 With all of it, **all 46 modules compile and nothing is refused** (`skia-xsdk.patch`, xsdk's `xost-position-readback`
 branch). The probe also dumps the SkSL of each pipeline (`sksl_NNN.txt`, through Skia's persistent cache) to see
 what a refused module was. `build_skia.sh` builds Ganesh on Vulkan for the console with `SKIA_GPU=vulkan`.
+
+The probe also checks what vulkan4xenon checks when commands are recorded (its SUPPORT.md): a render area smaller than
+the framebuffer (one 8-bit RGBA or BGRA attachment at one sample), blits (on the GPU between 8888 images, else whole
+levels on the CPU), copies of part of a level, resolves; and counts each step's passes, draws, pipeline binds and
+uploads. Nothing was refused, no image was multisampled, and of the 136 functions Skia asks for, vulkan4xenon has all
+but `vkEnumerateInstanceVersion` (Vulkan 1.1; Skia takes 1.0 without it). Each step is drawn on a raster surface too
+and the pixels compared: the GPU's match but at the edges of large glyphs and of circles, a quarter of a pixel apart
+(analytic coverage against the CPU's masks). A frame like the tiles scene's (14 tiles, each a cover, a gradient and
+two lines of text in an opacity layer) took 15 render passes (a layer each, then the frame, which Skia orders after
+them), 56 draws, 56 pipeline binds and one 78 KB glyph upload, and matched the CPU's to within 11 of 255.
 
 Still to find out on the console: whether Ganesh draws right on a big-endian CPU (vertex colours, uniforms), xost's
 compile times there, and the CPU's cost a frame with the GPU drawing.

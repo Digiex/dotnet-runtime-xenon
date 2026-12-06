@@ -4,12 +4,14 @@
 // vulkan4xenon's own code built for the PC (build_v4x_host.sh), and every create call vulkan4xenon would refuse is
 // logged as "REFUSED". Usage: probe <out folder>.
 #include <dlfcn.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <set>
 #include <vector>
 
 #include "include/core/SkBitmap.h"
@@ -25,6 +27,8 @@
 #include "include/core/SkRRect.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
+#include "include/core/SkStream.h"
+#include "include/encode/SkPngEncoder.h"
 #include "include/effects/SkGradientShader.h"
 #include "include/gpu/GrContextOptions.h"
 #include "include/gpu/GrDirectContext.h"
@@ -50,6 +54,18 @@ bool v4x_probe_vertex_format(VkFormat);
 }
 
 static int gRefused;
+
+struct ImageInfo { VkFormat format; uint32_t width, height, levels; VkSampleCountFlagBits samples; };
+struct PassInfo { uint32_t colors; VkFormat color; VkSampleCountFlagBits samples; };
+static std::map<VkImage, ImageInfo> gImages;
+static std::map<VkRenderPass, PassInfo> gPasses;
+static std::map<VkFramebuffer, VkExtent2D> gFramebuffers;
+// What a step records, for counting what a frame costs the GPU.
+struct Counts { int passes, smallAreas, draws, binds, uploads, uploadBytes, downloads, copies, blits, resolves, clears; };
+static Counts gCounts;
+static std::set<std::string> gProcNames;
+
+static bool Is8888(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM; }
 #define REFUSE(...) (gRefused++, printf("REFUSED " __VA_ARGS__), putchar('\n'))
 
 static PFN_vkCreateGraphicsPipelines gRealCreateGraphicsPipelines;
@@ -101,7 +117,17 @@ static VkResult VKAPI_CALL CheckRenderPass(VkDevice device, const VkRenderPassCr
             if (d.pColorAttachments[c].attachment == VK_ATTACHMENT_UNUSED) REFUSE("render pass: unused colour slot");
     }
     if (info->subpassCount > 1) REFUSE("render pass: %u subpasses", info->subpassCount);
-    return gRealCreateRenderPass(device, info, alloc, pass);
+    VkResult r = gRealCreateRenderPass(device, info, alloc, pass);
+    if (r == VK_SUCCESS && info->subpassCount) {
+        const VkSubpassDescription& d = info->pSubpasses[0];
+        PassInfo pi = {d.colorAttachmentCount, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT};
+        if (d.colorAttachmentCount && d.pColorAttachments[0].attachment != VK_ATTACHMENT_UNUSED) {
+            pi.color = info->pAttachments[d.pColorAttachments[0].attachment].format;
+            pi.samples = info->pAttachments[d.pColorAttachments[0].attachment].samples;
+        }
+        gPasses[*pass] = pi;
+    }
+    return r;
 }
 
 static VkResult VKAPI_CALL CheckImage(VkDevice device, const VkImageCreateInfo* info,
@@ -114,7 +140,11 @@ static VkResult VKAPI_CALL CheckImage(VkDevice device, const VkImageCreateInfo* 
              info->mipLevels > props.maxMipLevels || !(info->samples & props.sampleCounts))
         REFUSE("image: %ux%u, %u levels, %d samples of format %d", info->extent.width, info->extent.height,
                info->mipLevels, info->samples, info->format);
-    return gRealCreateImage(device, info, alloc, image);
+    if (info->samples != VK_SAMPLE_COUNT_1_BIT) printf("note: image of %d samples, format %d\n", info->samples, info->format);
+    VkResult r = gRealCreateImage(device, info, alloc, image);
+    if (r == VK_SUCCESS)
+        gImages[*image] = {info->format, info->extent.width, info->extent.height, info->mipLevels, info->samples};
+    return r;
 }
 
 static VkResult VKAPI_CALL CheckDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* info,
@@ -153,6 +183,132 @@ static VkResult VKAPI_CALL CheckSampler(VkDevice device, const VkSamplerCreateIn
 }
 
 static std::string gOut;
+static PFN_vkCreateFramebuffer gRealCreateFramebuffer;
+static VkResult VKAPI_CALL CheckFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info,
+                                            const VkAllocationCallbacks* alloc, VkFramebuffer* fb) {
+    if (info->layers != 1) REFUSE("framebuffer: %u layers", info->layers);
+    if (info->width > 4096 || info->height > 4096) REFUSE("framebuffer: %ux%u", info->width, info->height);
+    VkResult r = gRealCreateFramebuffer(device, info, alloc, fb);
+    if (r == VK_SUCCESS) gFramebuffers[*fb] = {info->width, info->height};
+    return r;
+}
+
+// The commands vulkan4xenon checks when they're recorded or replayed (its docs/SUPPORT.md): a render area smaller
+// than the framebuffer, copies, blits and resolves. Each is counted, and logged REFUSED where it would fail the
+// command buffer.
+static PFN_vkCmdBeginRenderPass gRealCmdBeginRenderPass;
+static void VKAPI_CALL CheckBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* info,
+                                            VkSubpassContents contents) {
+    gCounts.passes++;
+    const VkExtent2D fb = gFramebuffers[info->framebuffer];
+    const VkRect2D& a = info->renderArea;
+    if (a.offset.x || a.offset.y || a.extent.width != fb.width || a.extent.height != fb.height) {
+        gCounts.smallAreas++;
+        const PassInfo& p = gPasses[info->renderPass];
+        if (p.colors != 1 || !Is8888(p.color) || p.samples != VK_SAMPLE_COUNT_1_BIT)
+            REFUSE("render pass: area %d,%d %ux%u of %ux%u, %u colours of format %d at %d samples", a.offset.x,
+                   a.offset.y, a.extent.width, a.extent.height, fb.width, fb.height, p.colors, p.color, p.samples);
+    }
+    if (contents != VK_SUBPASS_CONTENTS_INLINE) printf("note: render pass of secondary command buffers\n");
+    gRealCmdBeginRenderPass(cb, info, contents);
+}
+
+static PFN_vkCmdCopyBufferToImage gRealCmdCopyBufferToImage;
+static void VKAPI_CALL CheckCopyBufferToImage(VkCommandBuffer cb, VkBuffer buffer, VkImage image, VkImageLayout layout,
+                                              uint32_t count, const VkBufferImageCopy* regions) {
+    for (uint32_t i = 0; i < count; i++) {
+        gCounts.uploads++;
+        gCounts.uploadBytes += regions[i].imageExtent.width * regions[i].imageExtent.height * 4;
+        if (regions[i].bufferOffset % 4) REFUSE("copy buffer to image: offset %llu", (unsigned long long)regions[i].bufferOffset);
+    }
+    gRealCmdCopyBufferToImage(cb, buffer, image, layout, count, regions);
+}
+
+static PFN_vkCmdCopyImageToBuffer gRealCmdCopyImageToBuffer;
+static void VKAPI_CALL CheckCopyImageToBuffer(VkCommandBuffer cb, VkImage image, VkImageLayout layout, VkBuffer buffer,
+                                              uint32_t count, const VkBufferImageCopy* regions) {
+    gCounts.downloads += count;
+    gRealCmdCopyImageToBuffer(cb, image, layout, buffer, count, regions);
+}
+
+static bool WholeLevel(const ImageInfo& im, uint32_t level, VkOffset3D o, VkExtent3D e) {
+    return !o.x && !o.y && e.width == std::max(1u, im.width >> level) && e.height == std::max(1u, im.height >> level);
+}
+
+static PFN_vkCmdCopyImage gRealCmdCopyImage;
+static void VKAPI_CALL CheckCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
+                                      uint32_t count, const VkImageCopy* regions) {
+    for (uint32_t i = 0; i < count; i++) {
+        gCounts.copies++;
+        const ImageInfo& s = gImages[src];
+        const ImageInfo& d = gImages[dst];
+        const VkImageCopy& r = regions[i];
+        if (s.format == VK_FORMAT_D24_UNORM_S8_UINT) REFUSE("copy image: depth");
+        const bool whole = WholeLevel(s, r.srcSubresource.mipLevel, r.srcOffset, r.extent) &&
+                           WholeLevel(d, r.dstSubresource.mipLevel, r.dstOffset, r.extent);
+        if (!whole && !(Is8888(s.format) && Is8888(d.format)))
+            printf("note: copy image of part of a level, formats %d to %d, on the CPU\n", s.format, d.format);
+    }
+    gRealCmdCopyImage(cb, src, sl, dst, dl, count, regions);
+}
+
+static PFN_vkCmdBlitImage gRealCmdBlitImage;
+static void VKAPI_CALL CheckBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
+                                      uint32_t count, const VkImageBlit* regions, VkFilter filter) {
+    for (uint32_t i = 0; i < count; i++) {
+        gCounts.blits++;
+        const ImageInfo& s = gImages[src];
+        const ImageInfo& d = gImages[dst];
+        const VkImageBlit& r = regions[i];
+        const int w = abs(r.dstOffsets[1].x - r.dstOffsets[0].x), h = abs(r.dstOffsets[1].y - r.dstOffsets[0].y);
+        const bool gpu = s.format == d.format && Is8888(s.format) && !r.srcSubresource.mipLevel &&
+                         !r.dstSubresource.mipLevel && w > 16 && h > 16;
+        auto whole = [](const ImageInfo& im, uint32_t level, const VkOffset3D* o) {
+            return !o[0].x && !o[0].y && (uint32_t)o[1].x == std::max(1u, im.width >> level) &&
+                   (uint32_t)o[1].y == std::max(1u, im.height >> level);
+        };
+        const bool cpu = s.format == d.format && whole(s, r.srcSubresource.mipLevel, r.srcOffsets) &&
+                         whole(d, r.dstSubresource.mipLevel, r.dstOffsets);
+        if (!gpu && !cpu)
+            REFUSE("blit image: format %d level %u to %d level %u, %dx%d", s.format, r.srcSubresource.mipLevel,
+                   d.format, r.dstSubresource.mipLevel, w, h);
+    }
+    gRealCmdBlitImage(cb, src, sl, dst, dl, count, regions, filter);
+}
+
+static PFN_vkCmdResolveImage gRealCmdResolveImage;
+static void VKAPI_CALL CheckResolveImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst,
+                                         VkImageLayout dl, uint32_t count, const VkImageResolve* regions) {
+    for (uint32_t i = 0; i < count; i++) {
+        gCounts.resolves++;
+        if (!WholeLevel(gImages[src], 0, regions[i].srcOffset, regions[i].extent)) REFUSE("resolve image: part of it");
+    }
+    gRealCmdResolveImage(cb, src, sl, dst, dl, count, regions);
+}
+
+static PFN_vkCmdClearAttachments gRealCmdClearAttachments;
+static void VKAPI_CALL CountClearAttachments(VkCommandBuffer cb, uint32_t count, const VkClearAttachment* a,
+                                             uint32_t rects, const VkClearRect* r) {
+    gCounts.clears += rects;
+    gRealCmdClearAttachments(cb, count, a, rects, r);
+}
+
+static PFN_vkCmdDraw gRealCmdDraw;
+static void VKAPI_CALL CountDraw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+    gCounts.draws++;
+    gRealCmdDraw(cb, v, i, fv, fi);
+}
+static PFN_vkCmdDrawIndexed gRealCmdDrawIndexed;
+static void VKAPI_CALL CountDrawIndexed(VkCommandBuffer cb, uint32_t n, uint32_t i, uint32_t fi, int32_t vo, uint32_t f) {
+    gCounts.draws++;
+    gRealCmdDrawIndexed(cb, n, i, fi, vo, f);
+}
+static PFN_vkCmdBindPipeline gRealCmdBindPipeline;
+static void VKAPI_CALL CountBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    gCounts.binds++;
+    gRealCmdBindPipeline(cb, bp, p);
+}
+
 // Skia's SkSL for each pipeline, as text, to <out>/sksl_NNN.txt (in the order pipelines are made, not the modules').
 class SkSLDump : public GrContextOptions::PersistentCache {
 public:
@@ -272,13 +428,39 @@ static sk_sp<SkImage> Cover(int w, int h) {
     return bitmap.asImage();
 }
 
+// One frame of the bench's tiles scene, roughly: 14 tiles, each a cover scaled into it at a fractional x, a gradient
+// over its foot, a two-line caption, the whole tile in an opacity layer (Avalonia's Opacity).
+static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover) {
+    c->clear(0xFF101820);
+    SkFont font(face, 17);
+    SkColor fade[2] = {0x00000000, 0xE0000000};
+    for (int i = 0; i < 14; i++) {
+        const float x = 24.4f + (i % 7) * 194, y = 24 + (i / 7) * 250;
+        SkPaint layer;
+        layer.setAlphaf(i == 3 ? 1.0f : 0.85f);
+        c->saveLayer(SkRect::MakeXYWH(x, y, 176, 232), &layer);
+        c->drawImageRect(cover, SkRect::MakeXYWH(x, y, 176, 232), SkSamplingOptions(SkFilterMode::kLinear), nullptr);
+        SkPoint pts[2] = {{x, y + 140}, {x, y + 232}};
+        SkPaint g;
+        g.setShader(SkGradientShader::MakeLinear(pts, fade, nullptr, 2, SkTileMode::kClamp));
+        c->drawRect(SkRect::MakeXYWH(x, y + 140, 176, 92), g);
+        SkPaint t;
+        t.setAntiAlias(true);
+        t.setColor(SK_ColorWHITE);
+        char line[64];
+        snprintf(line, sizeof line, "Title %d", 200 + i);
+        c->drawString(line, x + 8, y + 196, font, t);
+        t.setColor(0xFFB0B0B0);
+        c->drawString("Arcade (34)", x + 8, y + 218, font, t);
+        c->restore();
+    }
+}
+
 // The kinds of draw the scenes make, each on its own so that a refused shader can be told by its number.
-static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, GrDirectContext* ctx, int step) {
+static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> gpuCover, int step) {
     SkPaint p;
     p.setAntiAlias(true);
     SkFont font(face, 17);
-    sk_sp<SkImage> cover = Cover(219, 300);
-    sk_sp<SkImage> gpuCover = SkImages::TextureFromImage(ctx, cover);
     SkPoint pts[2] = {{0, 0}, {176, 232}};
     SkColor colors[2] = {SK_ColorRED, SK_ColorBLUE};
     SkColor fade[2] = {0x00000000, 0xE0000000};
@@ -320,6 +502,10 @@ static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, GrDirectContext* ctx, int
     case 21: p.setBlendMode(SkBlendMode::kSrc); p.setColor(0x80FF0000); c->drawRect({0, 0, 100, 100}, p); break;
     case 22: { SkPaint a; a.setColor(0xFF00FF00); a.setAntiAlias(true);
                for (int i = 0; i < 120; i++) c->drawCircle(120 + i % 12 * 80, 80 + i / 12 * 58, 10, a); break; }
+    // A blend that reads the destination (Skia copies it, there being no input attachments).
+    case 23: p.setBlendMode(SkBlendMode::kOverlay); p.setColor(0xC0FF8000);
+             c->drawRRect(SkRRect::MakeRectXY({200.5f, 100.5f, 500, 400}, 20, 20), p); break;
+    case 24: Tiles(c, face, gpuCover); break;
     }
 }
 
@@ -369,7 +555,10 @@ int main(int argc, char** argv) {
                                                            vkGetPhysicalDeviceMemoryProperties);
 #define DPROC(n) gReal##n = (PFN_vk##n)vkGetDeviceProcAddr(device, "vk" #n)
     DPROC(CreateGraphicsPipelines); DPROC(CreateRenderPass); DPROC(CreateImage); DPROC(CreateDescriptorSetLayout);
-    DPROC(CreatePipelineLayout); DPROC(CreateBufferView); DPROC(CreateSampler);
+    DPROC(CreatePipelineLayout); DPROC(CreateBufferView); DPROC(CreateSampler); DPROC(CreateFramebuffer);
+    DPROC(CmdBeginRenderPass); DPROC(CmdCopyBufferToImage); DPROC(CmdCopyImageToBuffer); DPROC(CmdCopyImage);
+    DPROC(CmdBlitImage); DPROC(CmdResolveImage); DPROC(CmdClearAttachments); DPROC(CmdDraw); DPROC(CmdDrawIndexed);
+    DPROC(CmdBindPipeline);
 #undef DPROC
     static const struct { const char* name; PFN_vkVoidFunction fn; } kOurs[] = {
         {"vkCreateShaderModule", (PFN_vkVoidFunction)DumpShaderModule},
@@ -380,6 +569,17 @@ int main(int argc, char** argv) {
         {"vkCreatePipelineLayout", (PFN_vkVoidFunction)CheckPipelineLayout},
         {"vkCreateBufferView", (PFN_vkVoidFunction)CheckBufferView},
         {"vkCreateSampler", (PFN_vkVoidFunction)CheckSampler},
+        {"vkCreateFramebuffer", (PFN_vkVoidFunction)CheckFramebuffer},
+        {"vkCmdBeginRenderPass", (PFN_vkVoidFunction)CheckBeginRenderPass},
+        {"vkCmdCopyBufferToImage", (PFN_vkVoidFunction)CheckCopyBufferToImage},
+        {"vkCmdCopyImageToBuffer", (PFN_vkVoidFunction)CheckCopyImageToBuffer},
+        {"vkCmdCopyImage", (PFN_vkVoidFunction)CheckCopyImage},
+        {"vkCmdBlitImage", (PFN_vkVoidFunction)CheckBlitImage},
+        {"vkCmdResolveImage", (PFN_vkVoidFunction)CheckResolveImage},
+        {"vkCmdClearAttachments", (PFN_vkVoidFunction)CountClearAttachments},
+        {"vkCmdDraw", (PFN_vkVoidFunction)CountDraw},
+        {"vkCmdDrawIndexed", (PFN_vkVoidFunction)CountDrawIndexed},
+        {"vkCmdBindPipeline", (PFN_vkVoidFunction)CountBindPipeline},
         {"vkGetPhysicalDeviceProperties", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceProperties},
         {"vkGetPhysicalDeviceFeatures", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceFeatures},
         {"vkGetPhysicalDeviceFormatProperties", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceFormatProperties},
@@ -387,6 +587,7 @@ int main(int argc, char** argv) {
         {"vkEnumerateDeviceExtensionProperties", (PFN_vkVoidFunction)v4x_EnumerateDeviceExtensionProperties},
     };
     backend.fGetProc = [&](const char* name, VkInstance inst, VkDevice dev) -> PFN_vkVoidFunction {
+        gProcNames.insert(name);
         for (const auto& o : kOurs)
             if (!strcmp(name, o.name)) return o.fn;
         if (dev != VK_NULL_HANDLE) return vkGetDeviceProcAddr(dev, name);
@@ -407,11 +608,51 @@ int main(int argc, char** argv) {
     sk_sp<SkSurface> surface = SkSurfaces::RenderTarget(ctx.get(), skgpu::Budgeted::kNo,
                                                         SkImageInfo::MakeN32Premul(1280, 720));
     if (!surface) { puts("no surface"); return 1; }
-    for (int step = 0; step <= 22; step++) {
+    // The same steps drawn on the CPU, to compare the GPU's pixels with.
+    const SkImageInfo info = SkImageInfo::MakeN32Premul(1280, 720);
+    sk_sp<SkSurface> raster = SkSurfaces::Raster(info);
+    sk_sp<SkImage> cover = Cover(219, 300);
+    sk_sp<SkImage> gpuCover = SkImages::TextureFromImage(ctx.get(), cover);
+    SkBitmap gpuPixels, cpuPixels;
+    gpuPixels.allocPixels(info);
+    cpuPixels.allocPixels(info);
+    auto png = [&](const SkBitmap& b, const char* name) {
+        SkFILEWStream f((gOut + "/" + name).c_str());
+        SkPngEncoder::Encode(&f, b.pixmap(), {});
+    };
+    for (int step = 0; step <= 24; step++) {
         int before = gModules;
-        Scene(surface->getCanvas(), face, ctx.get(), step);
+        gCounts = {};
+        Scene(surface->getCanvas(), face, gpuCover, step);
         ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
-        printf("step %d: modules %d..%d\n", step, before, gModules - 1);
+        const Counts n = gCounts;
+        Scene(raster->getCanvas(), face, cover, step);
+        surface->readPixels(gpuPixels, 0, 0);
+        raster->readPixels(cpuPixels, 0, 0);
+        int off = 0, worst = 0;
+        for (int y = 0; y < 720; y++)
+            for (int x = 0; x < 1280; x++) {
+                const uint32_t a = *gpuPixels.getAddr32(x, y), b = *cpuPixels.getAddr32(x, y);
+                int d = 0;
+                for (int k = 0; k < 32; k += 8) d = std::max(d, abs(int((a >> k) & 255) - int((b >> k) & 255)));
+                worst = std::max(worst, d);
+                off += d > 24;
+            }
+        printf("step %d: modules %d..%d; %d pixels off by more than 24 (worst %d); passes %d (%d part), draws %d, "
+               "binds %d, uploads %d (%d KB), downloads %d, copies %d, blits %d, resolves %d, clears %d\n",
+               step, before, gModules - 1, off, worst, n.passes, n.smallAreas, n.draws, n.binds, n.uploads,
+               n.uploadBytes / 1024, n.downloads, n.copies, n.blits, n.resolves, n.clears);
+        if (step == 22 || step == 23 || step == 24) {
+            char name[64];
+            snprintf(name, sizeof name, "gpu_%02d.png", step);
+            png(gpuPixels, name);
+            snprintf(name, sizeof name, "cpu_%02d.png", step);
+            png(cpuPixels, name);
+        }
+    }
+    if (FILE* f = fopen((gOut + "/procs.txt").c_str(), "w")) {
+        for (const std::string& n : gProcNames) fprintf(f, "%s\n", n.c_str());
+        fclose(f);
     }
     printf("%d modules, %d refusals\n", gModules, gRefused);
     return 0;

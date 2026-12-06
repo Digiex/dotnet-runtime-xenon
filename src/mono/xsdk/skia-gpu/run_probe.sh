@@ -11,6 +11,6 @@ cd "$SKIA"
 EGL=$(ls /usr/lib/x86_64-linux-gnu/libEGL.so* 2>/dev/null | head -1)
 g++ -std=c++17 -O1 -w -DSK_GANESH -DSK_VULKAN -I. -Iinclude/third_party/vulkan "$HERE/probe.cpp" out/host-vk/libskia.a ~/build/v4x-host/*.o \
     -o ~/build/gpuprobe -ldl -lpthread $EGL 2>&1 | grep -v "ld: warning" | head -20
-mkdir -p "$OUT" && rm -f "$OUT"/*.spv "$OUT"/sksl_*.txt
+mkdir -p "$OUT" && rm -f "$OUT"/*.spv "$OUT"/sksl_*.txt "$OUT"/*.png
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ~/build/gpuprobe "$OUT"
 python3 "$HERE/xost_check.py" "$OUT"
