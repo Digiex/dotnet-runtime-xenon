@@ -57,9 +57,30 @@ for file in ${EXTRA:-}; do
 		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" "${v4x_includes[@]}" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
 	extra_objects+=("$out/extra_${file%.*}.o")
 done
+# AOT_ASM names AOT images, assembly text from the runtime's --aot=static,asmonly (CONSOLE.md, "Ahead of time"):
+# each is assembled and linked, and aot_modules.c lists their info symbols for host.c to register.
+aot_objects=()
+if [ -n "${AOT_ASM:-}" ]; then
+	modules=()
+	for file in $AOT_ASM; do
+		name=$(basename "${file%.*}")
+		# The AOT compiler's code follows the console's calling convention: assembled under -mcall-xsdk, ld knows.
+		"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -Wa,-mregnames,-many -c -x assembler "$file" 			-o "$out/aot_$name.o"
+		aot_objects+=("$out/aot_$name.o")
+		modules+=($(grep -o -m1 'mono_aot_module_[A-Za-z0-9_]*_info' "$file"))
+	done
+	{
+		for module in "${modules[@]}"; do echo "extern void *$module;"; done
+		echo "void **const xsdk_aot_modules[] = {"
+		for module in "${modules[@]}"; do echo "	(void **)&$module,"; done
+		echo "	0};"
+	} > "$out/aot_modules.c"
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/aot_modules.c" -o "$out/aot_modules.o"
+	aot_objects+=("$out/aot_modules.o")
+fi
 set +e
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
-	"$out/link_check.o" "${extra_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
+	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
 	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
 status=$?

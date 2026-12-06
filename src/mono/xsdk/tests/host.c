@@ -98,7 +98,9 @@ static char *app_path(const char *name)
 // The app's command line, from app.txt: its first line names the app (BASE<name>.dll, the path being argv[0]), and
 // each line after it is an argument. A line "env:NAME=VALUE" sets an environment variable instead. A first line
 // "--regression" runs Mono's regression driver, as `mono --regression` does, over the assemblies the lines after it
-// name: every test_ method under every optimisation set (*regression is set).
+// name: every test_ method under every optimisation set (*regression is set). Any other first line starting "--"
+// goes to Mono's driver the same way: "--aot=full,asmonly,outfile=/game:/out/X.s" then X's path compiles X ahead of
+// time to assembly text, which the PC assembles and links into the title (CONSOLE.md, "Ahead of time").
 static int app_arguments(char **argv, int *regression)
 {
 	char line[512] = "Hello";
@@ -107,10 +109,10 @@ static int app_arguments(char **argv, int *regression)
 
 	if (file && fgets(line, sizeof line, file))
 		line[strcspn(line, "\r\n")] = '\0';
-	*regression = strcmp(line, "--regression") == 0;
+	*regression = strncmp(line, "--", 2) == 0;
 	if (*regression) {
 		argv[argc++] = "mono";
-		argv[argc++] = "--regression";
+		argv[argc++] = strdup(line);
 	} else {
 		argv[argc++] = app_path(line);
 	}
@@ -268,6 +270,12 @@ static unsigned long read_r13(void)
 	return value;
 }
 
+// The AOT images linked into the title (link_check.sh's AOT_ASM writes the list), registered before the runtime
+// starts, so their assemblies run precompiled code instead of the JIT's.
+extern void **const xsdk_aot_modules[] __attribute__((weak));
+// A runtime built without AOT (build.sh without AOT=1) has no mono_aot_register_module; it's only called with images.
+#pragma weak mono_aot_register_module
+
 int main(void)
 {
 	const char *keys[] = {
@@ -293,6 +301,10 @@ int main(void)
 	mono_xsdk_pinvoke_register_library("libSkiaSharp", skia_lookup);
 	mono_xsdk_pinvoke_register_library("libHarfBuzzSharp", harfbuzz_lookup);
 #endif
+	for (int i = 0; xsdk_aot_modules && xsdk_aot_modules[i]; i++)
+		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
+	if (xsdk_aot_modules)
+		printf("host: AOT images linked in\n");
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
@@ -310,7 +322,7 @@ int main(void)
 	}
 	if (regression) {
 		status = mono_main(argc, argv);
-		printf("host: mono --regression returned %d\n", status);
+		printf("host: mono %s returned %d\n", argv[1], status);
 		fflush(stdout);
 		return status;
 	}

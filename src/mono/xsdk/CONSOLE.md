@@ -616,3 +616,25 @@ Still to do:
 - **`dots` past 30 fps**: 34.5 with the longer inline limit; the full set of scenes with it still to run.
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**
+
+## Ahead of time (2026-12-06)
+
+Mono's AOT compiler is part of the runtime, so the runtime compiles on its own target, as XboxNGen's zapper does on
+the Xbox side: no cross compiler and no offsets tool. With the runtime built `AOT=1`, a first `app.txt` line
+`--aot=static,asmonly,outfile=/game:/out/<name>.s` and then the assembly's name go to Mono's driver (`mono_main`,
+as `--regression` does); out of it comes PowerPC assembly text. `link_check.sh`'s `AOT_ASM` assembles each file
+under `-mcall-xsdk` (the ELF flag ld checks), links it, and writes `aot_modules.c`, the list of the images'
+`mono_aot_module_<name>_info` symbols, which `host.c` hands to `mono_aot_register_module` before the runtime starts.
+`Run-Smoke.ps1 -Aot` uses the AOT build, and `-AotAsm <files>` links images.
+
+What it took (aot-compiler.c, aot-runtime.c):
+- **Byte order.** The compiler wrote its tables' 32- and 16-bit numbers little-endian ("FIXME: Big-endian") and the
+  runtime reads them with plain loads; on a big-endian host they're now in its own order. Right for a compiler that
+  runs where its code will (this one); a little-endian cross compiler for PowerPC would still be wrong.
+- **The method table.** It is a table of `bl <method>`, which the runtime had no decoder for on PowerPC
+  (`get_call_table_entry`).
+
+In Xenia: `basic.dll` (Mono's `basic.cs` regression tests) compiles in 4 s, 166 of 166 methods, 294 KB of assembly
+text; linked in, its 134 tests pass, and with `MONO_LOG_MASK=aot` 135 of its methods come from the image and none
+from the JIT. Not yet on the devkit, and CoreLib, which most time goes to, isn't compiled yet.
+

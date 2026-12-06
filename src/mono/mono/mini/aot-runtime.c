@@ -1759,6 +1759,12 @@ get_call_table_entry (void *table, int index, int entry_size)
 #elif defined(TARGET_X86) || defined(TARGET_AMD64)
 	/* The callee expects an ip which points after the call */
 	return mono_arch_get_call_target ((guint8*)table + (index * 5) + 5);
+#elif defined(TARGET_POWERPC) && !defined(TARGET_POWERPC64)
+	/* bl <label> (arch_emit_direct_call): opcode 18, a signed 26-bit word offset, AA clear, LK set */
+	guint32 *ins_addr = (guint32 *)table + index;
+	guint32 ins = *ins_addr;
+	g_assert (entry_size == 4 && (ins >> 26) == 18 && (ins & 3) == 1);
+	return (char *)ins_addr + (((gint32)((ins & 0x03fffffc) << 6)) >> 6);
 #else
 	g_assert_not_reached ();
 	return NULL;

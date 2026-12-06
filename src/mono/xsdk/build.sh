@@ -5,21 +5,25 @@
 #   XSDK=<xsdk checkout> src/mono/xsdk/build.sh
 #
 # OUT names the build folder (default: ~/build/dotnet-xenon-mono, outside a Windows checkout, for speed), JOBS
-# ninja's parallelism and CONFIG the build type (Release by default).
+# ninja's parallelism and CONFIG the build type (Release by default). AOT=1 builds Mono's AOT compiler and AOT
+# runtime in too (default folder ~/build/dotnet-xenon-mono-aot): the runtime then compiles assemblies to assembly
+# text on the console side (--aot=asmonly), as XboxNGen does, and runs AOT images a title links in.
 # OPENSSL names an OpenSSL built for the console (build_openssl.sh's output, default ~/build/openssl-xsdk); where
 # there is one, the crypto shim, System.Security.Cryptography.Native, is built over it too.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 xsdk=$(cd "${XSDK:?set XSDK to an xsdk checkout, built}" && pwd)
-out=${OUT:-$HOME/build/dotnet-xenon-mono}
+aot=${AOT:-0}
+out=${OUT:-$HOME/build/dotnet-xenon-mono$([ "$aot" = 1 ] && echo -aot)}
 jobs=${JOBS:-$(nproc)}
 config=${CONFIG:-Release}
 openssl=${OPENSSL:-$HOME/build/openssl-xsdk}
 # eng/native finds ar, nm, objdump and the rest as <target>-<tool> on PATH.
 export PATH="${XSDK_GCC:-$HOME/xsdk-gcc}/bin:$PATH"
 
-# The interpreter has no PowerPC support, AOT isn't ported, and zlib-ng (embedded PDBs, the log
+disable_aot=$([ "$aot" = 1 ] && echo 0 || echo 1)
+# The interpreter has no PowerPC support, AOT is optional (AOT=1), and zlib-ng (embedded PDBs, the log
 # profiler's compression) and EventPipe aren't wanted on the console yet.
 cmake -S "$root/src/mono" -B "$out" -G Ninja \
 	-DCMAKE_TOOLCHAIN_FILE="$xsdk/cmake/xsdk.cmake" \
@@ -29,7 +33,7 @@ cmake -S "$root/src/mono" -B "$out" -G Ninja \
 	-DCMAKE_CXX_FLAGS="-mcpu=cell -fno-pic -mcall-xsdk -mstrict-align" \
 	-DGC_SUSPEND=coop \
 	-DDISABLE_INTERPRETER=1 \
-	-DDISABLE_AOT=1 \
+	-DDISABLE_AOT="$disable_aot" \
 	-DDISABLE_EMBEDDED_PDB=1 \
 	-DDISABLE_LOG_PROFILER_GZ=1 \
 	-DDISABLE_EVENTPIPE=1 \

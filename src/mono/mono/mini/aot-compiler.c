@@ -1020,11 +1020,22 @@ encode_sleb128 (gint32 value, guint8 *buf, guint8 **endbuf)
 static void
 encode_int (gint32 val, guint8 *buf, guint8 **endbuf)
 {
-	// FIXME: Big-endian
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+	/*
+	 * The runtime reads these tables with plain loads (aot-runtime.c), so they are in the target's byte order. Only
+	 * right where the compiler runs on its target, as on the Xbox 360 (xsdk), where the runtime compiles ahead of
+	 * time on the console's side; a little-endian cross compiler for a big-endian target would still be wrong.
+	 */
+	buf [0] = (val >> 24) & 0xff;
+	buf [1] = (val >> 16) & 0xff;
+	buf [2] = (val >> 8) & 0xff;
+	buf [3] = (val >> 0) & 0xff;
+#else
 	buf [0] = (val >> 0) & 0xff;
 	buf [1] = (val >> 8) & 0xff;
 	buf [2] = (val >> 16) & 0xff;
 	buf [3] = (val >> 24) & 0xff;
+#endif
 
 	*endbuf = buf + 4;
 }
@@ -1032,8 +1043,13 @@ encode_int (gint32 val, guint8 *buf, guint8 **endbuf)
 static void
 encode_int16 (guint16 val, guint8 *buf, guint8 **endbuf)
 {
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+	buf [0] = (val >> 8) & 0xff;
+	buf [1] = (val >> 0) & 0xff;
+#else
 	buf [0] = (val >> 0) & 0xff;
 	buf [1] = (val >> 8) & 0xff;
+#endif
 
 	*endbuf = buf + 2;
 }
