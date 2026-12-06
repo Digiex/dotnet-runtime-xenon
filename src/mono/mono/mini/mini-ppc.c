@@ -1798,8 +1798,32 @@ mono_arch_allocate_vars (MonoCompile *m)
 		curinst++;
 	}
 
+#ifdef MONO_ARCH_XSDK
+	/*
+	 * A struct passed by address is the caller's own copy (mono_arch_emit_outarg_vt always makes one, and tail calls
+	 * don't take them), so a managed method reads it where it is: the prolog keeps the address in a slot of its own
+	 * (OP_VTARG_ADDR) instead of copying the struct into the frame, a second copy of each one, word by word.
+	 */
+	CallInfo *args_info = is_xsdk_native_method (m->method) ? NULL : get_call_info (sig);
+#endif
 	for (i = 0; i < sig->param_count; ++i) {
 		inst = m->args [curinst];
+#ifdef MONO_ARCH_XSDK
+		if (args_info && args_info->args [curinst].regtype == RegTypeStructByAddr && inst->opcode != OP_REGVAR) {
+			MonoInst *vtaddr;
+			MONO_INST_NEW (m, vtaddr, 0);
+			vtaddr->opcode = OP_REGOFFSET;
+			vtaddr->inst_basereg = frame_reg;
+			offset += sizeof (target_mgreg_t) - 1;
+			offset &= ~(sizeof (target_mgreg_t) - 1);
+			vtaddr->inst_offset = offset;
+			offset += sizeof (target_mgreg_t);
+			inst->opcode = OP_VTARG_ADDR;
+			inst->inst_left = vtaddr;
+			curinst++;
+			continue;
+		}
+#endif
 		if (inst->opcode != OP_REGVAR) {
 			inst->opcode = OP_REGOFFSET;
 			inst->inst_basereg = frame_reg;
@@ -1823,6 +1847,10 @@ mono_arch_allocate_vars (MonoCompile *m)
 		}
 		curinst++;
 	}
+
+#ifdef MONO_ARCH_XSDK
+	g_free (args_info);
+#endif
 
 	/* some storage for fp conversions */
 	offset += 8 - 1;
@@ -2278,6 +2306,11 @@ mono_arch_emit_outarg_vt (MonoCompile *cfg, MonoInst *ins, MonoInst *src)
 			g_assert (ovf_size > 0);
 
 		EMIT_NEW_VARLOADA (cfg, load, vtcopy, vtcopy->inst_vtype);
+#ifdef MONO_ARCH_XSDK
+		guint32 value_align = 0;
+		int value_size = mono_class_value_size (src->klass, &value_align);
+		if (vtcopy->backend.is_pinvoke || !mini_emit_memcpy_doubles (cfg, src->klass, load->dreg, src->dreg, value_size, value_align))
+#endif
 		mini_emit_memcpy (cfg, load->dreg, 0, src->dreg, 0, size, TARGET_SIZEOF_VOID_P);
 
 		if (ainfo->offset)
@@ -5953,8 +5986,14 @@ mono_arch_emit_prolog (MonoCompile *cfg)
 					ppc_mr (code, ppc_r12, ainfo->reg);
 				}
 
+				if (inst->opcode == OP_VTARG_ADDR) {
+					/* read where the caller put it (mono_arch_allocate_vars) */
+					g_assert (ppc_is_imm16 (inst->inst_left->inst_offset));
+					ppc_stptr (code, ppc_r12, inst->inst_left->inst_offset, inst->inst_left->inst_basereg);
+				} else {
 				g_assert (ppc_is_imm16 (inst->inst_offset));
 				code = emit_memcpy (code, ainfo->vtsize, inst->inst_basereg, inst->inst_offset, ppc_r12, 0);
+				}
 				/*g_print ("copy in %s: %d bytes from %d to offset: %d\n", method->name, ainfo->vtsize, ainfo->reg, inst->inst_offset);*/
 			} else
 				g_assert_not_reached ();

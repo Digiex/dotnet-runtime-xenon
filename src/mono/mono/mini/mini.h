@@ -2343,6 +2343,9 @@ void              mini_test_tailcall (MonoCompile *cfg, gboolean tailcall);
 gboolean          mini_should_check_stack_pointer (MonoCompile *cfg);
 MonoInst*         mini_emit_box (MonoCompile *cfg, MonoInst *val, MonoClass *klass, int context_used);
 void              mini_emit_memcpy (MonoCompile *cfg, int destreg, int doffset, int srcreg, int soffset, int size, int align);
+#ifdef MONO_ARCH_XSDK
+gboolean          mini_emit_memcpy_doubles (MonoCompile *cfg, MonoClass *klass, int destreg, int srcreg, int size, int align);
+#endif
 void              mini_emit_memset (MonoCompile *cfg, int destreg, int offset, int size, int val, int align);
 void              mini_emit_stobj (MonoCompile *cfg, MonoInst *dest, MonoInst *src, MonoClass *klass, gboolean native);
 void              mini_emit_initobj (MonoCompile *cfg, MonoInst *dest, const guchar *ip, MonoClass *klass);

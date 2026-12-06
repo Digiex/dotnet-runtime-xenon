@@ -196,6 +196,30 @@ copy_1:
 	}
 }
 
+#ifdef MONO_ARCH_XSDK
+/*
+ * Copies a struct without references 8 bytes at a time through a floating-point register (lfd/stfd keep the bits
+ * as they are), half the loads and stores of a 32-bit copy; on Xenon each load of a word just stored waits for the
+ * store (a load-hit-store), so fewer is better. Only when the struct is 8-byte aligned (it holds doubles or longs),
+ * since lfd needs at least a word's alignment. FALSE when it doesn't apply.
+ */
+gboolean
+mini_emit_memcpy_doubles (MonoCompile *cfg, MonoClass *klass, int destreg, int srcreg, int size, int align)
+{
+	if (align < 8 || size < 16 || size > 256 || m_class_has_references (klass))
+		return FALSE;
+	int offset = 0;
+	for (; size >= 8; size -= 8, offset += 8) {
+		int freg = alloc_freg (cfg);
+		MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADR8_MEMBASE, freg, srcreg, offset);
+		MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STORER8_MEMBASE_REG, destreg, offset, freg);
+	}
+	if (size)
+		mini_emit_memcpy (cfg, destreg, offset, srcreg, offset, size, 4);
+	return TRUE;
+}
+#endif
+
 static void
 mini_emit_memcpy_internal (MonoCompile *cfg, MonoInst *dest, MonoInst *src, MonoInst *size_ins, int size, int align)
 {
@@ -469,6 +493,10 @@ mini_emit_memory_copy_internal (MonoCompile *cfg, MonoInst *dest, MonoInst *src,
 		iargs [2] = size_ins;
 		mini_emit_calli (cfg, mono_method_signature_internal (mini_get_memcpy_method ()), iargs, memcpy_ins, NULL, NULL);
 	} else {
+#ifdef MONO_ARCH_XSDK
+		if (!native && mini_emit_memcpy_doubles (cfg, klass, dest->dreg, src->dreg, size, align))
+			return;
+#endif
 		mini_emit_memcpy_const_size (cfg, dest, src, size, align);
 	}
 }
