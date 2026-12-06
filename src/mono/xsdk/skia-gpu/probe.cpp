@@ -43,11 +43,15 @@
 #include "include/core/SkStream.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/effects/SkGradientShader.h"
+#include "include/gpu/GrBackendSemaphore.h"
+#include "include/gpu/GrBackendSurface.h"
 #include "include/gpu/GrContextOptions.h"
 #include "include/gpu/GrDirectContext.h"
 #include "include/gpu/ganesh/SkImageGanesh.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 #include "include/gpu/vk/GrVkBackendContext.h"
+#include "include/gpu/ganesh/vk/GrVkBackendSurface.h"
+#include "include/gpu/vk/GrVkTypes.h"
 #include "include/gpu/vk/VulkanExtensions.h"
 #include "include/gpu/vk/VulkanMemoryAllocator.h"
 #include "include/ports/SkFontMgr_directory.h"
@@ -537,6 +541,156 @@ static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover, boo
     }
 }
 
+#ifdef __XSDK__
+// Frames as Avalonia's compositor makes them, on the display: a kept layer (an offscreen render target) redrawn inside
+// a dirty rectangle alone, the shelf scrolling, no clear past it, so the pass loads what the layer holds; then the
+// layer drawn into the swapchain image acquired, flushed for present and presented (FIFO, so at the display's rate).
+static void Present(GrDirectContext* ctx, VkInstance instance, VkPhysicalDevice phys, VkDevice device, VkQueue queue,
+                    sk_sp<SkTypeface> face, sk_sp<SkImage> cover) {
+    uint32_t count = 1;
+    VkDisplayPropertiesKHR display;
+    if (vkGetPhysicalDeviceDisplayPropertiesKHR(phys, &count, &display) != VK_SUCCESS || !count) {
+        printf("present: no display\n");
+        return;
+    }
+    count = 1;
+    VkDisplayModePropertiesKHR mode;
+    vkGetDisplayModePropertiesKHR(phys, display.display, &count, &mode);
+    VkDisplaySurfaceCreateInfoKHR surfaceInfo = {VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+    surfaceInfo.displayMode = mode.displayMode;
+    surfaceInfo.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    surfaceInfo.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+    surfaceInfo.imageExtent = mode.parameters.visibleRegion;
+    VkSurfaceKHR vkSurface;
+    if (vkCreateDisplayPlaneSurfaceKHR(instance, &surfaceInfo, nullptr, &vkSurface) != VK_SUCCESS) {
+        printf("present: no surface\n");
+        return;
+    }
+    VkSwapchainCreateInfoKHR swapInfo = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    swapInfo.surface = vkSurface;
+    swapInfo.minImageCount = 2;
+    swapInfo.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    swapInfo.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    swapInfo.imageExtent = {1280, 720};
+    swapInfo.imageArrayLayers = 1;
+    swapInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    swapInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    swapInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    swapInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    swapInfo.clipped = VK_TRUE;
+    VkSwapchainKHR swapchain;
+    if (VkResult r = vkCreateSwapchainKHR(device, &swapInfo, nullptr, &swapchain); r != VK_SUCCESS) {
+        printf("present: vkCreateSwapchainKHR returned %d\n", r);
+        return;
+    }
+    VkImage images[4];
+    count = 4;
+    vkGetSwapchainImagesKHR(device, swapchain, &count, images);
+    sk_sp<SkSurface> targets[4];
+    for (uint32_t i = 0; i < count; i++) {
+        GrVkImageInfo info;
+        info.fImage = images[i];
+        info.fImageTiling = VK_IMAGE_TILING_OPTIMAL;
+        info.fImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        info.fFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        // Skia wants transfer bits on every image (check_image_info); the swapchain's images are drawn into only, never
+        // copied to or from, so claiming them here costs nothing.
+        info.fImageUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.fSampleCount = 1;
+        info.fLevelCount = 1;
+        GrBackendRenderTarget target = GrBackendRenderTargets::MakeVk(1280, 720, info);
+        targets[i] = SkSurfaces::WrapBackendRenderTarget(ctx, target, kTopLeft_GrSurfaceOrigin,
+                                                         kBGRA_8888_SkColorType, nullptr, nullptr);
+        if (!targets[i]) {
+            printf("present: swapchain image %u not wrapped\n", i);
+            return;
+        }
+    }
+    VkSemaphoreCreateInfo semInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore acquired, rendered;
+    vkCreateSemaphore(device, &semInfo, nullptr, &acquired);
+    vkCreateSemaphore(device, &semInfo, nullptr, &rendered);
+
+    sk_sp<SkSurface> layer = SkSurfaces::RenderTarget(ctx, skgpu::Budgeted::kNo,
+                                                      SkImageInfo::Make(1280, 720, kBGRA_8888_SkColorType,
+                                                                        kPremul_SkAlphaType));
+    Tiles(layer->getCanvas(), face, cover, true);  // the whole layer once
+    const SkRect shelf = SkRect::MakeXYWH(0, 0, 1280, 520);
+    for (int dirty = 1; dirty >= 0; dirty--) {
+        const int frames = 120;
+        double tRecord = 0, tCompose = 0, tFlush = 0, tAcquire = 0, tPresent = 0;
+        double start = 0;
+        for (int i = -10; i < frames; i++) {
+            if (i == 0) {
+                tRecord = tCompose = tFlush = tAcquire = tPresent = 0;
+                start = Now();
+            }
+            const double t0 = Now();
+            uint32_t index;
+            if (VkResult r = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
+                r != VK_SUCCESS) {
+                printf("present: vkAcquireNextImageKHR returned %d\n", r);
+                return;
+            }
+            const double t1 = Now();
+            // The shelf, a step along each frame, inside its rectangle (or the whole frame, cleared).
+            SkCanvas* c = layer->getCanvas();
+            c->save();
+            if (dirty) c->clipRect(shelf);
+            c->translate(-(float)((i * 7) % 194), 0);
+            Tiles(c, face, cover, true);
+            c->restore();
+            const double t2 = Now();
+            SkSurface* target = targets[index].get();
+            GrBackendSemaphore wait;
+            wait.initVulkan(acquired);
+            target->wait(1, &wait, false);
+            sk_sp<SkImage> frame = layer->makeImageSnapshot();
+            target->getCanvas()->drawImage(frame, 0, 0);
+            frame.reset();
+            const double t3 = Now();
+            GrBackendSemaphore signal;
+            signal.initVulkan(rendered);
+            GrFlushInfo flushInfo;
+            flushInfo.fNumSemaphores = 1;
+            flushInfo.fSignalSemaphores = &signal;
+            ctx->flush(layer.get(), SkSurfaces::BackendSurfaceAccess::kNoAccess, GrFlushInfo());
+            ctx->flush(target, SkSurfaces::BackendSurfaceAccess::kPresent, flushInfo);
+            ctx->submit();
+            const double t4 = Now();
+            VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            presentInfo.waitSemaphoreCount = 1;
+            presentInfo.pWaitSemaphores = &rendered;
+            presentInfo.swapchainCount = 1;
+            presentInfo.pSwapchains = &swapchain;
+            presentInfo.pImageIndices = &index;
+            if (VkResult r = vkQueuePresentKHR(queue, &presentInfo); r != VK_SUCCESS) {
+                printf("present: vkQueuePresentKHR returned %d\n", r);
+                return;
+            }
+            const double t5 = Now();
+            tAcquire += t1 - t0;
+            tRecord += t2 - t1;
+            tCompose += t3 - t2;
+            tFlush += t4 - t3;
+            tPresent += t5 - t4;
+        }
+        const double period = (Now() - start) / frames;
+        printf("present %s: %.2f ms a frame (%.1f fps): acquire %.2f, recording %.2f, composing %.2f, flushing %.2f, "
+               "presenting %.2f\n", dirty ? "of the shelf's rectangle" : "of whole frames", period, 1000 / period,
+               tAcquire / frames, tRecord / frames, tCompose / frames, tFlush / frames, tPresent / frames);
+    }
+    ctx->flushAndSubmit(GrSyncCpu::kYes);
+    // What the display shows, read back.
+    SkBitmap shown;
+    shown.allocPixels(SkImageInfo::Make(1280, 720, kBGRA_8888_SkColorType, kPremul_SkAlphaType));
+    layer->readPixels(shown, 0, 0);
+    SkFILEWStream f((gOut + "/gpu_present_layer.png").c_str());
+    SkPngEncoder::Encode(&f, shown.pixmap(), {});
+}
+#endif
+
 // The kinds of draw the scenes make, each on its own so that a refused shader can be told by its number.
 static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> gpuCover, int step) {
     SkPaint p;
@@ -605,7 +759,15 @@ int main(int argc, char** argv) {
 #endif
     auto createInstance = (PFN_vkCreateInstance)gGetInstanceProc(nullptr, "vkCreateInstance");
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "probe", 0, "probe", 0, VK_API_VERSION_1_0};
+#ifdef __XSDK__
+    // The display's extensions, as xenon_display.c makes its device: Skia draws on the device that presents.
+    const char* instanceExtensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
+    const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 2,
+                                instanceExtensions};
+#else
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
+#endif
     VkInstance instance;
     if (createInstance(&ici, nullptr, &instance) != VK_SUCCESS) { puts("no instance"); return 1; }
 #define IPROC(n) auto n = (PFN_##n)gGetInstanceProc(instance, #n)
@@ -621,7 +783,12 @@ int main(int argc, char** argv) {
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &priority};
     VkPhysicalDeviceFeatures features = {};
+#ifdef __XSDK__
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 1, deviceExtensions,
+                              &features};
+#else
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 0, nullptr, &features};
+#endif
     VkDevice device;
     if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) { puts("no device"); return 1; }
     gRealCreateShaderModule = (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(device, "vkCreateShaderModule");
@@ -776,6 +943,9 @@ int main(int argc, char** argv) {
         printf("tiles %s: GPU %.2f ms a frame (recording %.2f, flushing %.2f), %.2f ms waiting for each; CPU %.2f ms\n",
                layered ? "with layers" : "without layers", unsynced, record / frames, flush / frames, synced, cpu);
     }
+#ifdef __XSDK__
+    Present(ctx.get(), instance, phys, device, queue, face, gpuCover);
+#endif
     surface->readPixels(gpuPixels, 0, 0);
     raster->readPixels(cpuPixels, 0, 0);
     png(gpuPixels, "gpu_tiles.png");

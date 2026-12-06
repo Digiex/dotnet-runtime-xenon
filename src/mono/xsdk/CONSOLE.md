@@ -1094,5 +1094,15 @@ frame (`dk-gpuprobe4`, 2026-12-06):
   same frame took 86 ms (69 without the layers). That is well inside the 23 to 28 ms the GPU had to beat to be
   worth it (BitmapCache layers composited on the GPU, the other way, could only remove the blit and the clear).
 
+- **On the display** (`dk-gpuprobe6`): Skia draws on the device that presents (made with `VK_KHR_display` and
+  `VK_KHR_swapchain`, as `xenon_display.c` makes it), wrapping each swapchain image with
+  `SkSurfaces::WrapBackendRenderTarget`. Skia refuses an image without the transfer usage bits (`check_image_info`),
+  which vulkan4xenon's swapchain images don't have; they are only drawn into, so the probe claims them in the
+  `GrVkImageInfo`. Frames as Avalonia's compositor makes them (the scrolling shelf redrawn into a kept layer, inside
+  its dirty rectangle, no clear, then the layer drawn into the acquired image, flushed for present, presented, FIFO):
+  **60 fps, held**, with 2.4 ms recording, 2.2 ms flushing, under 0.1 ms composing and presenting, and 12 ms a frame
+  waiting in `vkAcquireNextImageKHR` for the display. Whole frames are the same. The layer read back afterwards is
+  right.
+
 So Ganesh on vulkan4xenon is the way to draw on the GPU: what's left is SkiaSharp's and Avalonia's side (a
 `GRContext` on vulkan4xenon's device, shared with the display, and Avalonia's Skia backend drawing into it).
