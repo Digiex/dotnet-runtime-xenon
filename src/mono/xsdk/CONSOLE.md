@@ -845,14 +845,11 @@ hardware thread (default 2; the UI thread is on 0, the render thread on 1):
 Each scene's summary then carries the load's rounds a second, and every run counts the frames over 33.3 and 50 ms.
 All of it is on the RGH console (retail kernel 2.0.17559.0), JIT, 15 s a scene, fps:
 
-| scene | no load | alloc, hw 2 | cpu, hw 2 | cpu, hw 4 | int, hw 4 | int, hw 4, new pool | alloc, hw 2, new pool | no load, new pool |
-|---|---|---|---|---|---|---|---|---|
-| slide | 41.3 | 31.9 | 34.8 | 34.0 | 34.4 | 37.4 | 34.0 | 38.0 |
-| full | 34.7 | 25.3 | 26.3 | 25.3 | 25.2 | 30.5 | 29.6 | 34.9 |
-| dots | 34.4 | 27.9 | 30.0 | 30.2 | 29.6 | 31.0 | 28.4 | 31.6 |
-
-(The no-load slide figure moved between runs, 41.3 then 37 to 38 with every later build; the scene's first second
-holds a 300 ms frame, its animations starting.)
+| scene | no load | alloc, hw 2 | cpu, hw 2 | cpu, hw 4 | int, hw 4 |
+|---|---|---|---|---|---|
+| slide | 41.3 | 31.9 | 34.8 | 34.0 | 34.4 |
+| full | 34.7 | 25.3 | 26.3 | 25.3 | 25.2 |
+| dots | 34.4 | 27.9 | 30.0 | 30.2 | 29.6 |
 
 **Why any load cost the same.** The integer load in registers took as much as the allocating one (full 34.7 ->
 25 fps, render 26.6 -> 35.8 ms), on hardware thread 2 or 4 alike, so it wasn't the GC, memory or the L2. It was
@@ -866,17 +863,32 @@ worker spinning on a lock (Skia has spinlocks) beside the thread holding it on i
 into further.
 
 **The pool now** (skia-xsdk.patch, `SkXsdkParallelRows`):
-- A blit is cut into chunks, four per thread taking part (at least 2 rows each; `env:XSDK_BAND_CHUNKS=n` sets the
-  number per thread, for trying). The caller and the workers take chunks from one counter until none are left, so a
-  thread that's slowed takes fewer.
-- The caller waits for the chunks, not the workers. A worker the kernel hasn't run yet finds nothing left when it
-  does run.
-- The chunk count and the next chunk share one 32-bit word. A worker waking after its job can't then take a chunk
-  of the next job before that job is written.
+- A blit is cut into chunks, two per thread taking part (`env:XSDK_BAND_CHUNKS=n` sets the number, for trying).
+  Each thread runs its own chunks.
+- The caller then waits for the rest, but only as long as its own chunks took (at least 0.25 ms). After that it
+  takes any chunks still unclaimed itself.
+- It waits for the chunks, not the workers. A worker the kernel hasn't run yet finds nothing left when it does run.
+- The chunk count and the claimed chunks share one 32-bit word. A worker waking after its job can't then claim a
+  chunk of the next job before that job is written. A worker that finds no job at all (count 0) returns: one that
+  didn't divided by the zero count (PowerPC doesn't trap), claimed a chunk of no job and ran the finished blit's
+  callback with its dead context. It crashed the RGH console under load; the devkit's XBDM gave the address
+  (`run_chunks`, `state` read back as 0x100).
 - A worker is posted only when it has no wake-up pending, so its semaphore can't pile up posts.
 
-Under the register-only load on hardware thread 4, full went 25.2 -> 30.5 fps and slide 34.4 -> 37.4. With no load
-the frame rate is the same as before.
+Stealing right away, the first version (f12ef897), cost the bench about 3 fps with no load (dots 34.5 -> 31.6,
+copy 1.5 -> 2.7 ms), even at one chunk per thread. It took chunks from workers that were only waking up. With
+stealing off, or delayed as now, the no-load numbers match the old pool's (old pool rebuilt and rerun the same day:
+slide 41.5, full 34.8, dots 34.5 fps; this pool: slide 40.1, full 34.3, dots 34.4, copy about 1.5 ms).
 
-**What's left under the allocating load is the GC.** About 40 gen0 and 6 gen2 collections in 15 s (a 10 to 21 MB
-heap). Each stops the UI and render threads, so frames over 50 ms went 0-3 -> 11-35 a scene.
+Under the register-only load on hardware thread 4, fps (stealing at once on the RGH console; delayed on the devkit):
+
+| scene | old pool | stealing at once | delayed stealing |
+|---|---|---|---|
+| slide | 34.4 | 37.4 | 36.7 |
+| full | 25.2 | 30.5 | 28.1 |
+| dots | 29.6 | 31.0 | 31.5 |
+
+**Under the allocating load** (stealing at once, hardware thread 2): slide 31.9 -> 34.0, full 25.3 -> 29.6, dots
+27.9 -> 28.4 fps. In full most of the remaining loss is CPU share, as with the register-only load. Slide and dots
+lose more to the GC: about 40 gen0 and 6 gen2 collections in 15 s (a 10 to 21 MB heap), each stopping the UI and
+render threads. Their frames over 50 ms went from 3 to 11 and 35 a scene.
