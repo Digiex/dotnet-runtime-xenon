@@ -100,6 +100,100 @@ public static class AvaloniaBench
         }
     }
 
+    // Work on another thread while the scenes run, as a dashboard has (env:BENCH_LOAD in app.txt): "alloc" builds and
+    // drops a library's worth of strings, lists and dictionaries each round, so the collector runs as the UI draws;
+    // "cpu" computes rows of a Mandelbrot set and allocates nothing; "int" mixes integers in registers, storing nothing.
+    // env:BENCH_LOAD_HW picks its hardware thread (default 2, the second core's; the UI thread is on 0 and the render
+    // thread on 1).
+    static class BackgroundLoad
+    {
+        public static readonly string Kind = Environment.GetEnvironmentVariable("BENCH_LOAD");
+        static readonly int HardwareThread =
+            int.TryParse(Environment.GetEnvironmentVariable("BENCH_LOAD_HW"), out int hw) ? hw : 2;
+        static long rounds;
+        public static long Rounds => Interlocked.Read(ref rounds);
+
+        [DllImport("__Internal")] static extern int xenon_thread_move(int hardwareThread);
+
+        public static void Start()
+        {
+            if (Kind != "alloc" && Kind != "cpu" && Kind != "int")
+                return;
+            Console.WriteLine($"background load: {Kind} on hardware thread {HardwareThread}");
+            new Thread(Run) { IsBackground = true, Name = "background load" }.Start();
+        }
+
+        static void Run()
+        {
+#if !BENCH_PC
+            if (HardwareThread >= 0)
+                Console.WriteLine($"background load: xenon_thread_move({HardwareThread}) returned {xenon_thread_move(HardwareThread)}");
+#endif
+            double sink = 0;
+            for (int round = 0; ; round++)
+            {
+                sink += Kind == "alloc" ? Library(round) : Kind == "cpu" ? MandelbrotRows(round) : IntegerMix(round);
+                Interlocked.Increment(ref rounds);
+            }
+        }
+
+        // A dashboard's library refresh: 500 titles' names and keys, a lookup by key, a sorted list and a joined text.
+        static double Library(int round)
+        {
+            var byKey = new Dictionary<string, string>();
+            var names = new List<string>();
+            for (int i = 0; i < 500; i++)
+            {
+                string name = $"Title {(i * 7919 + round) % 1000} ({i})";
+                names.Add(name);
+                byKey[$"{i:X8}"] = name;
+            }
+            names.Sort(StringComparer.Ordinal);
+            int found = 0;
+            for (int i = 0; i < 500; i += 3)
+                found += byKey.TryGetValue($"{i:X8}", out string value) ? value.Length : 0;
+            return found + string.Join(", ", names).Length;
+        }
+
+        // Integer work the JIT keeps in registers, with no stores (unlike MandelbrotRows, whose doubles live on the stack).
+        static double IntegerMix(int round)
+        {
+            uint x = (uint)round | 1, sum = 0;
+            for (int i = 0; i < 200000; i++)
+            {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                sum += x;
+            }
+            return sum;
+        }
+
+        // 16 rows of a 256-wide Mandelbrot set, 64 iterations at most.
+        static double MandelbrotRows(int round)
+        {
+            int inside = 0;
+            for (int y = 0; y < 16; y++)
+            {
+                double ci = ((round * 16 + y) % 256) / 128.0 - 1;
+                for (int x = 0; x < 256; x++)
+                {
+                    double cr = x / 128.0 - 1.5, zr = 0, zi = 0;
+                    int n = 0;
+                    while (n < 64 && zr * zr + zi * zi < 4)
+                    {
+                        double t = zr * zr - zi * zi + cr;
+                        zi = 2 * zr * zi + ci;
+                        zr = t;
+                        n++;
+                    }
+                    inside += n == 64 ? 1 : 0;
+                }
+            }
+            return inside;
+        }
+    }
+
     static Animation Loop(double seconds, AvaloniaProperty property, object from, object to, bool alternate = false) => new Animation
     {
         Duration = TimeSpan.FromSeconds(seconds),
@@ -553,6 +647,7 @@ public static class AvaloniaBench
         }
 
         Probes();
+        BackgroundLoad.Start();
 
         var times = new uint[4];
         // Frames render and present on their own thread (XsdkPlatform.RenderThread), one at a time, while this thread
@@ -583,6 +678,7 @@ public static class AvaloniaBench
             scene?.Animate?.Invoke(root, cancel.Token);
             Console.WriteLine(table ? "results screen" : $"scene {scene.Name}: {scene.What}");
             int[] gcs = { GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2) };
+            long loadRounds = BackgroundLoad.Rounds;
             var sceneClock = Stopwatch.StartNew();
             double last = clock.Elapsed.TotalMilliseconds;
             bool skip = false;
@@ -703,6 +799,12 @@ public static class AvaloniaBench
             Console.WriteLine($"  frame mean by 10 s: {string.Join(", ", slices)} ms; {result.IdleFrames} renders under 2 ms; collections " +
                 $"{GC.CollectionCount(0) - gcs[0]}/{GC.CollectionCount(1) - gcs[1]}/{GC.CollectionCount(2) - gcs[2]}, " +
                 $"heap {GC.GetTotalMemory(false) / 1024 / 1024} MB");
+            // Frames a 30 fps screen would show late, and what the background load got done meanwhile.
+            int over33 = result.FrameMs.Count(ms => ms > 1000.0 / 30), over50 = result.FrameMs.Count(ms => ms > 50);
+            string load = BackgroundLoad.Kind is "alloc" or "cpu" or "int"
+                ? $"; background {BackgroundLoad.Kind} {(BackgroundLoad.Rounds - loadRounds) / result.Seconds:F1} rounds/s"
+                : "";
+            Console.WriteLine($"  frames over 33.3 ms: {over33}, over 50 ms: {over50}{load}");
             recent.Clear();
         }
         xenon_display_close();
