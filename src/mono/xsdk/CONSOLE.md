@@ -773,12 +773,17 @@ runs its images far faster than the console does (Fib(24) 1 ms there, 4 ms on th
 | ListIterate | 2288 | 484 | 629 | 478 | 565 |
 | FieldObjects | 2118 | 894 | 933 | 885 | 938 |
 | Mandelbrot | 2743 | 1061 | 1147 | 1060 | 1146 |
-| MathCalls | 993 | 2011 | 2019 | 1210 | 978 |
+| MathCalls | 993 | 2011 | 2019 | 976 | 978 |
 
 ("First" is the runtime as committed above; "now" has the changes below, the AOT column with CoreLib and NGenTiming
 images compiled by that runtime, `aot-images-final` in the workspace.) Mono is ahead of Silverlight on XboxNGen's
-images in all six loops: five 2 to 7 times, MathCalls just (978 against 993 ms). Direct Math icalls took AOT
-MathCalls 1759 -> 1188 ms, branch-free `sin` (below) 1188 -> 978.
+images in all six loops, JIT and AOT: five 2 to 7 times, MathCalls just (976 and 978 against 993 ms). Direct Math
+icalls took AOT MathCalls 1759 -> 1188 ms, branch-free `sin` (below; xsdk PR xenosworks/xsdk#7) 1188 -> 978 and
+JIT 1210 -> 976.
+
+The RGH console with the retail kernel (2.0.17559.0) runs the same titles unchanged, JIT included (no `xextool`
+conversion; uploaded over Silverdash360's FTP and started with its debug server's `app.launch`), and times them as
+the devkit does: JIT 333, 242, 477, 887, 1058 and 976 ms, AOT 383, 238, 579, 931, 1141 and 975.
 
 `app.txt` lines `<loop> <seconds>` after `NGenTiming` repeat one loop for that long, for `xbdm_profile.py`
 (`Profile-DevkitStage.ps1` in the workspace runs a stage and samples it once it has started). What the profiles
