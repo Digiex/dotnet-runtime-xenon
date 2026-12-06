@@ -703,6 +703,22 @@ shortens the start (the `static` scene's first frame) but its steady frames are 
 causes are in "Against Silverlight and XboxNGen" below (`CreateSpan`, then the code itself: AOT StringBuild
 still 403 ms against the JIT's 337). bench27 predates the CreateSpan fix.
 
+bench29 is AOT again with every change below (all 8 images rebuilt, `aot-images-final`), against JIT bench28 of the
+same runtime:
+
+| | JIT (bench28) | AOT (bench29) |
+|---|---|---|
+| `static` | 43.2 fps, worst 3966 ms | 52.9 fps, worst 1538 ms |
+| `spin` | 58.4 fps | 58.7 fps |
+| `slide` | 41.3 fps (jobs 2.4, render 21.9 ms) | 40.0 fps (jobs 2.8, render 22.7 ms) |
+| `fade` | 51.9 fps | 50.0 fps |
+| `scroll` | 42.8 fps | 40.8 fps |
+| `full` | 34.7 fps | 33.8 fps |
+| `dots` | 34.3 fps (jobs 16.7, render 26.7 ms) | 32.0 fps (jobs 20.1, render 28.7 ms) |
+
+AOT gained 1 fps on `scroll` and `dots` over bench27 but is still a little behind the JIT once running: its managed
+work ("jobs") takes about 20% longer in `dots`, as NGenTiming's ListIterate does (calls between methods, below).
+
 Debugging a hang like that one: `env:XSDK_STDOUT_UNBUFFERED=1` in `app.txt` (nothing lost in `default.log`), a first
 line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only the first n AOT methods are used), and
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
@@ -757,11 +773,12 @@ runs its images far faster than the console does (Fib(24) 1 ms there, 4 ms on th
 | ListIterate | 2288 | 484 | 629 | 478 | 565 |
 | FieldObjects | 2118 | 894 | 933 | 885 | 938 |
 | Mandelbrot | 2743 | 1061 | 1147 | 1060 | 1146 |
-| MathCalls | 993 | 2011 | 2019 | 1210 | 1759 |
+| MathCalls | 993 | 2011 | 2019 | 1210 | 1188 |
 
-("First" is the runtime as committed above; "now" has the changes below. The AOT column's MathCalls predates the
-direct Math icalls: its images weren't rebuilt for them yet.) Mono is ahead of Silverlight on XboxNGen's images in
-five loops of six, 2 to 7 times; MathCalls is 1.2 times behind.
+("First" is the runtime as committed above; "now" has the changes below, the AOT column with CoreLib and NGenTiming
+images compiled by that runtime, `aot-images-final` in the workspace.) Mono is ahead of Silverlight on XboxNGen's
+images in five loops of six, 2 to 7 times; MathCalls is 1.2 times behind. Direct Math icalls took AOT MathCalls
+1759 -> 1188 ms, a little ahead of the JIT.
 
 `app.txt` lines `<loop> <seconds>` after `NGenTiming` repeat one loop for that long, for `xbdm_profile.py`
 (`Profile-DevkitStage.ps1` in the workspace runs a stage and samples it once it has started). What the profiles
