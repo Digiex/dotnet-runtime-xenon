@@ -356,8 +356,9 @@ Skia drew on one of Xenon's six hardware threads. Large blits are now split into
 (`src/core/SkParallelRows.h` and the pool at the end of `SkRasterPipelineBlitter.cpp`, both in skia-xsdk.patch):
 
 - **The pool.** The first large blit starts a worker on each hardware thread but the caller's, each waiting on its own
-  semaphore. The caller hands each worker a band, draws the first band itself and waits for every worker's post. A
-  band is at least 16384 pixels and 4 rows, so a hand-off (a kernel semaphore each way) is never most of its time.
+  semaphore. A band is at least 16384 pixels and 4 rows, so a hand-off (a kernel semaphore each way) is never most
+  of its time. The caller first handed each worker one band and waited for every worker. It now hands out chunks
+  from a counter and waits only for the chunks (UI under background load, below).
   The pool serves one blit at a time: a blit that finds it busy (another thread's) runs inline.
 - **What runs in bands:**
   - the pipeline blitter's rectangles (`blitRect`, its memset fills too) and A8 masks (blurred shapes);
@@ -830,3 +831,52 @@ showed:
 
 `NGenProbe` on the devkit (JIT, 200k iterations each): a loop of `s += Math.Sqrt(d)` 13 ms, of `s += d * d` 9 ms,
 `Math.Sin` 88 ms, `Math.Round` 96 ms, `int.ToString` 189 ms, `StringBuilder.Append(int)` 176 ms.
+
+## UI under background load (2026-12-06)
+
+A dashboard draws while other work runs (Silverdash's network, its catalogue, image decoding). `env:BENCH_LOAD` in
+AvaloniaBench's `app.txt` starts a thread doing such work while the scenes run, and `env:BENCH_LOAD_HW` picks its
+hardware thread (default 2; the UI thread is on 0, the render thread on 1):
+- `alloc` builds a 500-title catalogue each round (strings, a dictionary, a sort, lookups, a join): garbage, as a
+  dashboard's model makes.
+- `cpu` computes Mandelbrot rows in doubles, which Mono's JIT keeps on the stack.
+- `int` mixes an integer in registers.
+
+Each scene's summary then carries the load's rounds a second, and every run counts the frames over 33.3 and 50 ms.
+All of it is on the RGH console (retail kernel 2.0.17559.0), JIT, 15 s a scene, fps:
+
+| scene | no load | alloc, hw 2 | cpu, hw 2 | cpu, hw 4 | int, hw 4 | int, hw 4, new pool | alloc, hw 2, new pool | no load, new pool |
+|---|---|---|---|---|---|---|---|---|
+| slide | 41.3 | 31.9 | 34.8 | 34.0 | 34.4 | 37.4 | 34.0 | 38.0 |
+| full | 34.7 | 25.3 | 26.3 | 25.3 | 25.2 | 30.5 | 29.6 | 34.9 |
+| dots | 34.4 | 27.9 | 30.0 | 30.2 | 29.6 | 31.0 | 28.4 | 31.6 |
+
+(The no-load slide figure moved between runs, 41.3 then 37 to 38 with every later build; the scene's first second
+holds a 300 ms frame, its animations starting.)
+
+**Why any load cost the same.** The integer load in registers took as much as the allocating one (full 34.7 ->
+25 fps, render 26.6 -> 35.8 ms), on hardware thread 2 or 4 alike, so it wasn't the GC, memory or the L2. It was
+Skia's band pool (above): it has a worker on every hardware thread but the caller's, a large blit gave each worker
+one band and waited for all of them, and the kernel gives two threads of one priority on a hardware thread turns of
+up to 20 ms (xsdk's GUIDE.md). Whichever worker shared the load's hardware thread held up every large blit.
+
+**What didn't work: raising the workers.** At +2 they would preempt the load at once, but the bench's full-window
+gradient took 63.5 ms to render even with no load at all (14.6 fps), dots 34.6 and slide 28.1 ms. Probably a raised
+worker spinning on a lock (Skia has spinlocks) beside the thread holding it on its own hardware thread; not looked
+into further.
+
+**The pool now** (skia-xsdk.patch, `SkXsdkParallelRows`):
+- A blit is cut into chunks, four per thread taking part (at least 2 rows each; `env:XSDK_BAND_CHUNKS=n` sets the
+  number per thread, for trying). The caller and the workers take chunks from one counter until none are left, so a
+  thread that's slowed takes fewer.
+- The caller waits for the chunks, not the workers. A worker the kernel hasn't run yet finds nothing left when it
+  does run.
+- The chunk count and the next chunk share one 32-bit word. A worker waking after its job can't then take a chunk
+  of the next job before that job is written.
+- A worker is posted only when it has no wake-up pending, so its semaphore can't pile up posts.
+
+Under the register-only load on hardware thread 4, full went 25.2 -> 30.5 fps and slide 34.4 -> 37.4. With no load
+the frame rate is the same as before.
+
+**What's left under the allocating load is the GC.** About 40 gen0 and 6 gen2 collections in 15 s (a 10 to 21 MB
+heap). Each stops the UI and render threads, so frames over 50 ms went 0-3 -> 11-35 a scene.

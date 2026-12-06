@@ -40,7 +40,8 @@ console. CONSOLE.md has what the console runs found.
   `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
   vector multiply, so code that multiplies integer vectors must do it lane by lane.
 - **Threads:** under `__XSDK__`, large blits run in bands on all six hardware threads (`src/core/SkParallelRows.h`,
-  the pool at the end of `SkRasterPipelineBlitter.cpp`; CONSOLE.md). A pipeline joins in only when
+  the pool at the end of `SkRasterPipelineBlitter.cpp`; CONSOLE.md). `env:XSDK_BAND_CHUNKS=n` in `app.txt` sets the
+  chunks per thread (default 4). A pipeline joins in only when
   `SkRasterPipeline::isThreadSafe()` says none of its stages writes its context; a new stage that does must be added
   to its list.
 - **Changing the patch:** edit the patched mono/skia tree and regenerate the patch with `git diff`. New files need
