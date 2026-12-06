@@ -22,10 +22,19 @@ console. CONSOLE.md has what the console runs found.
 | The runtime | `XSDK=~/xsdk bash src/mono/xsdk/build.sh` | `~/build/dotnet-xenon-mono/` (`libmonosgen-2.0.a`, `System.Native`, the crypto shim when OpenSSL is there) |
 | The runtime with AOT | `AOT=1 XSDK=~/xsdk bash src/mono/xsdk/build.sh` | `~/build/dotnet-xenon-mono-aot/`: the same, plus Mono's AOT compiler and AOT runtime (CONSOLE.md, "Ahead of time") |
 | A title with AOT images | `AOT_ASM='<a.s> <b.s>' OUT=~/build/dotnet-xenon-mono-aot TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | the title, each image assembled and registered |
-| Skia and HarfBuzz | `XSDK=~/xsdk bash src/mono/xsdk/build_skia.sh <mono/skia source>` | `~/build/skia-xsdk/` |
+| Skia and HarfBuzz | `XSDK=~/xsdk bash src/mono/xsdk/build_skia.sh ~/build/skia-xenon` | `~/build/skia-xsdk/` |
 | OpenSSL | `bash src/mono/xsdk/build_openssl.sh <openssl source>` | `~/build/openssl-xsdk/` |
 | A title | `TITLE=host.c XSDK=~/xsdk bash src/mono/xsdk/link_check.sh` | `~/build/dotnet-xenon-mono/link_check.elf` |
 | Its XEX | `python3 ~/xsdk/tools/elf2xex.py link_check.elf <stage>/default.xex` | the XEX |
+
+**Skia's source** is [Digiex/skia-xenon](https://github.com/Digiex/skia-xenon), branch `xenon`: mono/skia at the
+commit SkiaSharp 3.119.4 pins (Skia m119), with the console's changes as commits on it. `build_skia.sh` names the
+skia-xenon commit it was tested with (`skia_pin`) and refuses a tree without it. Get it with its externals:
+
+```sh
+git clone -b xenon https://github.com/Digiex/skia-xenon.git ~/build/skia-xenon
+cd ~/build/skia-xenon && python3 tools/git-sync-deps
+```
 
 `build_skia.sh` builds Skia's raster pipeline with its VMX backend:
 - **Flags:** Skia is compiled with `-maltivec -fno-tree-vectorize -fno-tree-slp-vectorize`, every file, since GCC
@@ -34,7 +43,7 @@ console. CONSOLE.md has what the console runs found.
 - **The scalar pipeline:** `SKIA_SIMD=scalar` builds it instead, with `-mno-altivec`. That's for comparisons. Name
   another out folder as the second argument (`... build_skia.sh <source> ~/build/skia-xsdk-scalar`): the default is
   the VMX build's folder, which it would overwrite.
-- **Shadows:** the patch draws a solid shape whose paint has only a blur image filter (Avalonia's box shadows) with a
+- **Shadows:** skia-xenon draws a solid shape whose paint has only a blur image filter (Avalonia's box shadows) with a
   mask filter's blur of the same sigma, for speed (CONSOLE.md). `SKIA_SHADOW_MASK_BLUR=0` builds without that.
 - **The gate:** after building, the script checks every library for instructions Xenon's VMX128 dropped (`vmule*`,
   `vmulo*`, `vmladduhm`, `vmsum*`, `vmhadd*`, `vsum*`), and fails if it finds one. GCC emits them for any integer
@@ -44,8 +53,9 @@ console. CONSOLE.md has what the console runs found.
   chunks per thread (default 2). A pipeline joins in only when
   `SkRasterPipeline::isThreadSafe()` says none of its stages writes its context; a new stage that does must be added
   to its list.
-- **Changing the patch:** edit the patched mono/skia tree and regenerate the patch with `git diff`. New files need
-  `git add -N` first (`src/core/SkParallelRows.h` is one), or `git diff` leaves them out.
+- **Changing Skia:** commit to skia-xenon's `xenon` branch and push it, then move `skia_pin` in `build_skia.sh` to
+  the new commit, in the runtime commit that needs it. The changes used to be a patch here, `skia-xsdk.patch`; it
+  has been taken out of this branch's history, and each runtime commit that changed it names its skia-xenon commit.
 - **The blur's float divide:** `tests/blur_divcheck.c` (any C compiler on the PC) checks the VMX blur loop's float
   divide against Skia's integer one for every window; the loop's window range comes from it.
 

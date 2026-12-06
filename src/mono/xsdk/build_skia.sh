@@ -1,33 +1,44 @@
 #!/bin/bash
-# Builds SkiaSharp's native halves for the console from mono/skia (the commit SkiaSharp pins in externals/skia):
+# Builds SkiaSharp's native halves for the console from Digiex/skia-xenon (mono/skia, as SkiaSharp pins it, ported):
 # libSkiaSharp.a, Skia's raster backend with SkiaSharp's C API, and libHarfBuzzSharp.a, both static, as a title links
 # them. No GPU backend by default: Avalonia draws on the CPU and the frame is shown through vulkan4xenon. With
 # SKIA_GPU=vulkan (below) Ganesh draws on vulkan4xenon, its shaders through xost (CONSOLE.md, "Avalonia on the GPU").
 #
 #   XSDK=<xsdk checkout> src/mono/xsdk/build_skia.sh <skia source> [out, default ~/build/skia-xsdk]
 #
-# The source is mono/skia at 7dbfc07dd33181f84e0958afb7ee805c6c769f0b (Skia m119, SkiaSharp 3.119.4's externals/skia),
-# with its third_party/externals for freetype, harfbuzz, libpng, zlib, libjpeg-turbo, libwebp and wuffs (DEPS names
-# each one's commit). skia-xsdk.patch is applied to it: Skia doesn't support big-endian CPUs, and the patch keeps every
-# pixel format's bytes in memory as they are on a little-endian one (BGRA is B, G, R, A at rising addresses), fixing
-# the places that read pixels or colours through integers (SkColor values, the raster pipeline's and skcms's packed
-# loads and stores, the swizzlers), plus build fixes for a GPU-less, dlopen-less target, a VMX backend for the
+# The source is Digiex/skia-xenon's xenon branch, at $skia_pin or later: mono/skia at
+# 7dbfc07dd33181f84e0958afb7ee805c6c769f0b (Skia m119, SkiaSharp 3.119.4's externals/skia) with xsdk's changes as
+# commits on it, and its third_party/externals for freetype, harfbuzz, libpng, zlib, libjpeg-turbo, libwebp and wuffs
+# (tools/git-sync-deps fetches them; DEPS names each one's commit):
+#
+#   git clone -b xenon https://github.com/Digiex/skia-xenon.git ~/build/skia-xenon
+#   cd ~/build/skia-xenon && python3 tools/git-sync-deps
+#
+# Skia doesn't support big-endian CPUs, and the branch keeps every pixel format's bytes in memory as they are on a
+# little-endian one (BGRA is B, G, R, A at rising addresses), fixing the places that read pixels or colours
+# through integers (SkColor values, the raster pipeline's and skcms's packed loads and stores, the swizzlers), plus
+# build fixes for a GPU-less, dlopen-less target, a VMX backend for the
 # raster pipeline, and Ganesh's Vulkan backend kept to what vulkan4xenon and xost take (CONSOLE.md). Fonts come from
 # game:\fonts\ (the custom directory font manager) and from streams, which is how Avalonia loads its own.
 set -euo pipefail
 
-here=$(cd "$(dirname "$0")" && pwd)
 xsdk=$(cd "${XSDK:?set XSDK to an xsdk checkout, built}" && pwd)
 gcc=${XSDK_GCC:-$HOME/xsdk-gcc}/bin
 src=$(cd "${1:?usage: build_skia.sh <skia source> [out]}" && pwd)
 out=${2:-$HOME/build/skia-xsdk}
 
-# xsdk's own fixes, applied to the source once.
-if [ -f "$here/skia-xsdk.patch" ] && ! git -C "$src" apply --reverse --check "$here/skia-xsdk.patch" 2> /dev/null; then
-	git -C "$src" apply "$here/skia-xsdk.patch"
+# The skia-xenon commit this runtime was built and tested with. The source must have it.
+skia_pin=08e1961ebc572dc5651652ba90408b41e5927889
+if ! git -C "$src" merge-base --is-ancestor "$skia_pin" HEAD 2> /dev/null; then
+	echo "build_skia.sh: $src isn't Digiex/skia-xenon's xenon branch at $skia_pin or later" >&2
+	exit 1
+fi
+if [ ! -d "$src/third_party/externals/freetype" ]; then
+	echo "build_skia.sh: $src has no third_party/externals; run python3 tools/git-sync-deps there" >&2
+	exit 1
 fi
 
-# AltiVec, for the raster pipeline's VMX backend (the patch's JUMPER_IS_VMX, in SkRasterPipeline_opts.h), but no
+# AltiVec, for the raster pipeline's VMX backend (skia-xenon's JUMPER_IS_VMX, in SkRasterPipeline_opts.h), but no
 # auto-vectorising: VMX128 dropped AltiVec's integer vector multiplies and sums (vmule*, vmulo*, vmladduhm, vmsum*,
 # vmhadd*, vsum*), which GCC's vectoriser reaches for, and the backend writes its vectors by hand. The whole build has
 # AltiVec on, not only that file: -mno-altivec passes vectors by reference, another ABI, and GCC won't mix the two.
@@ -40,7 +51,7 @@ case ${SKIA_SIMD:-vmx} in
 	scalar) simd='"-mno-altivec"' ;;
 	*) echo "SKIA_SIMD is vmx or scalar" >&2; exit 1 ;;
 esac
-# The patch draws a solid shape with only a blur image filter (Avalonia's box shadows) as a mask filter's blur, the
+# skia-xenon draws a solid shape with only a blur image filter (Avalonia's box shadows) as a mask filter's blur, the
 # same sigma, for speed (CONSOLE.md); SKIA_SHADOW_MASK_BLUR=0 keeps Skia's image filter.
 if [ "${SKIA_SHADOW_MASK_BLUR:-1}" = 0 ]; then
 	simd="$simd"', "-DSK_XSDK_NO_SHADOW_MASK_BLUR"'
