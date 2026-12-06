@@ -1221,3 +1221,61 @@ counts differ, as the PC's unpaced loop polls the stick on every pass.
 - The controller answered all 300 polls.
 - 4 presses during the run moved the selection 4 columns.
 - The left stick rests at -7807,503: just inside XInput's dead zone of 7849, so it raised nothing.
+
+### The hub ported: section slides and wallpaper fades (2026-12-06)
+
+The `hub` scene is Silverdash's hub, ported (`tests/Hub.cs`; SILVERDASH.md says what's left out). It has five sections,
+each a ported TileGrid:
+- home and apps: a row of big covers;
+- games: two rows of 300;
+- media: two rows of 60;
+- settings: a vertical list of 40 rows, as wide as the grid (`TileWidth = 0`).
+
+It also has four 1280x720 wallpapers, one a section by Silverdash's slots. Moving to a section:
+1. the section's name turns bold;
+2. the section slides 40 px in from its side in 160 ms, with Silverlight's exponential ease-out;
+3. it fades in over 300 ms, kept as a bitmap while it does (Silverdash's `BitmapCache`);
+4. its wallpaper fades in over the last one in 300 ms.
+
+A section is built the first time the user stops on it for 300 ms, then faded in.
+
+A script stands in for the controller in a 16-second round, starting at the hub's first poll (after its first frame):
+1. RB four times, 1.5 s apart;
+2. the D-pad held down in the settings list;
+3. LB three times, 0.2 s apart, so two wallpaper fades are cut short;
+4. the D-pad held right in games;
+5. LB to home;
+6. D-pad taps, 0.5 s apart, to home's end and past it into games.
+
+`hub-nocache` is the same without the bitmap.
+
+On the devkit through the GPU, 18 s a scene, after `grid` (`dk-hub3`):
+
+| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
+|---|---|---|---|---|---|
+| `hub` | 55.7 | 21.3 | 17.9 / 21.2 / 343 | 22 / 10 | 1.6 / 1.8 / 0.8 |
+| `hub-nocache` | 57.3 | 22.4 | 17.2 / 18.1 / 85 | 16 / 8 | 1.4 / 2.3 / 0.8 |
+
+Both ran the whole script:
+- 16 presses, 18 repeats, 11 sections shown, 10 slides, all 5 sections built, 1 move by an edge;
+- 10 wallpaper fades, 8 ending and 2 cut short.
+
+How to read it:
+- The slides and fades keep to the display's rate: the 95th percentile is 18 to 21 ms. Three in five loop passes
+  present nothing (the hub stands still between presses), so the means count idle passes too.
+- `hub`'s max of 343 ms is its first frame, the hub's own code compiled by the JIT. `hub-nocache` ran after it, warm.
+- On the GPU the bitmap doesn't pay. Without it the render is 0.5 ms longer a frame, as the section is drawn each
+  frame of its fade. But it had fewer slow frames and presented more.
+- What the 8 to 10 frames over 50 ms are hasn't been profiled. The five sections' builds are the likely ones: each
+  makes a screen of tiles at once and asks for their covers.
+- Making the four wallpapers, per pixel in managed code, took 1.5 s, before the scene's clock starts.
+
+The capture (`dk-hub5`) shows games after the push past home's edge:
+- the name in bold;
+- the wallpaper under its shade;
+- title 20 selected, as the D-pad left it.
+
+A GPU capture used to be taken only if the scene's last frame drew something. A frame that changes nothing presents
+nothing, so a still last frame wasn't captured. The bench now asks for one through the scene's last 100 ms and
+changes the counter's box a little each of those frames, so one draws. `InvalidateVisual` on the stage didn't make
+the compositor draw.

@@ -47,8 +47,8 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
    **Ported:** `tests/TileGrid.cs`, with the parts of `Motion` and `UiIdle` it uses (namespace `Silverdash.Controls`).
    Its head comment lists what differs from Silverdash's.
    Run so far (the `grid` scene): horizontal, two lines, with focus, the D-pad, the stick, the triggers and A.
+   Since run (the `hub` scene): a vertical list with `TileWidth = 0`, and `EdgeReached` moving to the next section.
    Not run yet:
-   - a vertical list with `TileWidth = 0`, which most pages use;
    - new `Items` reusing tiles by `TileKey`;
    - `ShowItems`;
    - `EdgeReached`;
@@ -105,5 +105,8 @@ On this runtime two findings from AvaloniaBench apply (CONSOLE.md, "UI under bac
    catalogue work). Done: `tiles`.
 2. Gamepad routed events in XsdkPlatform, and TileGrid itself ported with them. Done: `grid` (CONSOLE.md, "TileGrid
    ported").
-3. The hub's section slide and the wallpaper crossfade.
+3. The hub's section slide and the wallpaper crossfade. Done: `hub` (`tests/Hub.cs`; CONSOLE.md, "The hub ported").
+   Left out of the port: the profile, clock, logo swap, progress bar, legend and the dashboard's services. Every
+   wallpaper is made before the hub shows, where Silverdash decodes them in idle time and waits for one that isn't.
+   A section is any control with a TileGrid to focus (`HubSection`); FocusHelper is ported with it.
 4. Pages, navigation and transitions; then the native layer, page by page.

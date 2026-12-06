@@ -28,6 +28,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 public static class AvaloniaBench
 {
@@ -621,16 +622,13 @@ public static class AvaloniaBench
     // focused, moved by GamePad.cs's routed events. A script stands in for the controller, in a 12-second round: the
     // D-pad held right 4 s (a move each repeat), down and up taps, RT held 2 s (a page each repeat), the left stick held
     // left 3.5 s (moves that speed up), and A. Its "pad" variant takes the console's own controller instead.
-    sealed class CoverGrid : Silverdash.Controls.ITileTemplate
+    sealed class CoverGrid
     {
-        const double TileWidth = 176, TileHeight = 232, Grow = 1.06;
-        static readonly IBrush Panel = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x33));
-        static readonly IBrush Accent = new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10));
-        static readonly IBrush SubText = new SolidColorBrush(Color.FromRgb(0xB8, 0xC0, 0xCC));
+        const double TileWidth = 176, TileHeight = 232;
 
         readonly bool scripted;
         readonly GamePadInput pad = new();
-        readonly HashSet<Image> shown = new();
+        readonly CoverTiles tiles = new();
         Silverdash.Controls.TileGrid grid;
         TopLevel window;
         int invoked, edges;
@@ -644,7 +642,7 @@ public static class AvaloniaBench
         {
             Covers.Start();
             Covers.Reset(0);
-            Covers.InUse = art => shown.Any(image => image.Source == art);
+            Covers.InUse = tiles.Shows;
             Silverdash.Controls.TileGrid.TilesMade = 0;
             Silverdash.Controls.TileGrid.TileMakingMs = 0;
             grid = new Silverdash.Controls.TileGrid
@@ -656,7 +654,7 @@ public static class AvaloniaBench
                 Direction = Silverdash.Controls.ScrollDirection.Horizontal,
                 LeadTiles = 1,
                 PadOutside = 24,
-                TileTemplate = this,
+                TileTemplate = tiles,
                 Width = 1184,
                 Height = 2 * TileHeight + 18,
                 HorizontalAlignment = HorizontalAlignment.Left,
@@ -728,6 +726,21 @@ public static class AvaloniaBench
             (scripted ? "" : $"; controller answered {reads} of {polls} polls, last buttons 0x{read.Buttons:X4}, " +
                 $"triggers {read.LeftTrigger}/{read.RightTrigger}, sticks {read.LeftX},{read.LeftY} {read.RightX},{read.RightY}");
 
+    }
+
+    // CoverTileTemplate (Silverdash's Controls/Tiles.cs) for the ported TileGrid: a box front from Covers over the panel
+    // colour, the name and a line under it on a gradient, and a selection frame. Items are title numbers.
+    sealed class CoverTiles : Silverdash.Controls.ITileTemplate
+    {
+        const double Grow = 1.06;
+        static readonly IBrush Panel = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x33));
+        static readonly IBrush Accent = new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10));
+        static readonly IBrush SubText = new SolidColorBrush(Color.FromRgb(0xB8, 0xC0, 0xCC));
+        readonly HashSet<Image> shown = new();
+
+        // Whether a cover is on a tile on screen (Covers.InUse).
+        public bool Shows(Bitmap art) => shown.Any(image => image.Source == art);
+
         public Control Create(object item)
         {
             int index = (int)item;
@@ -776,6 +789,182 @@ public static class AvaloniaBench
             var grow = (ScaleTransform)tile.RenderTransform;
             grow.ScaleX = grow.ScaleY = selected && focused ? Grow : 1;
         }
+    }
+
+    // A list's rows (Silverdash's settings and file lists): a TileGrid of one column as wide as the grid, each row a
+    // line of text on a panel that turns the accent colour when selected.
+    sealed class ListRows : Silverdash.Controls.ITileTemplate
+    {
+        static readonly IBrush Panel = new SolidColorBrush(Color.FromArgb(0xA0, 0x24, 0x2A, 0x33));
+        static readonly IBrush Accent = new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10));
+        static readonly IBrush SubText = new SolidColorBrush(Color.FromRgb(0xB8, 0xC0, 0xCC));
+
+        public Control Create(object item) => new Border
+        {
+            Background = Panel,
+            Padding = new Thickness(20, 0),
+            Child = new DockPanel
+            {
+                Children =
+                {
+                    new TextBlock { Text = $"Option {(int)item % 4 + 1}", FontSize = 18, Foreground = SubText, VerticalAlignment = VerticalAlignment.Center, [DockPanel.DockProperty] = Dock.Right },
+                    new TextBlock { Text = $"Setting {(int)item + 1}", FontSize = 22, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center },
+                },
+            },
+        };
+
+        public void SetSelected(Control tile, bool selected, bool focused) =>
+            ((Border)tile).Background = selected ? (focused ? Accent : SubText) : Panel;
+    }
+
+    // Silverdash's hub (tests/Hub.cs, the port) with five sections, each a ported TileGrid: home and apps a row of
+    // big tiles, games two rows of 300 covers, media two rows of 60, settings a list of 40 rows. Four wallpapers, one a
+    // section as Silverdash's slots give them, made here as 1280x720 bitmaps. A script stands in for the controller in
+    // a 16-second round: RB four times, 1.5 s apart from 0.5 s, once the hub has focus (each a slide, a fade and, for a
+    // new section, a build); the D-pad held down in settings; LB three times 0.2 s apart (wallpaper fades cut short);
+    // the D-pad held right in games; LB to home; then D-pad right taps, 0.5 s apart, to home's end and past it into
+    // games.
+    sealed class HubScene
+    {
+        readonly GamePadInput pad = new();
+        readonly CoverTiles covers = new();
+        readonly ListRows rows = new();
+        Silverdash.Pages.Hub hub;
+        TopLevel window;
+
+        static unsafe IImage Wallpaper(int index)
+        {
+            var bitmap = new WriteableBitmap(new PixelSize(1280, 720), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            using (ILockedFramebuffer frame = bitmap.Lock())
+            {
+                Color a = Hue(index * 90 + 200), b = Hue(index * 90 + 280);
+                double[] across = new double[1280], down = new double[720];
+                for (int x = 0; x < 1280; x++)
+                    across[x] = Math.Sin(x * 0.011 + index);
+                for (int y = 0; y < 720; y++)
+                    down[y] = Math.Cos(y * 0.017 - index);
+                for (int y = 0; y < 720; y++)
+                {
+                    uint* row = (uint*)(frame.Address + y * frame.RowBytes);
+                    for (int x = 0; x < 1280; x++)
+                    {
+                        double t = (x + y) / 2000.0, wave = 0.5 + 0.5 * across[x] * down[y];
+                        double k = 0.35 + 0.45 * wave;
+                        byte r = (byte)((a.R * (1 - t) + b.R * t) * k), g = (byte)((a.G * (1 - t) + b.G * t) * k), bl = (byte)((a.B * (1 - t) + b.B * t) * k);
+                        row[x] = 0xFF000000u | (uint)r << 16 | (uint)g << 8 | bl;
+                    }
+                }
+            }
+            return bitmap;
+        }
+
+        static Silverdash.Controls.HubSection Section(string id, string header, Func<Silverdash.Controls.TileGrid> grid) => new()
+        {
+            Id = id,
+            Header = header,
+            Build = section =>
+            {
+                section.Grid = grid();
+                section.Grid.HorizontalAlignment = HorizontalAlignment.Left;
+                section.Grid.VerticalAlignment = VerticalAlignment.Top;
+                return section.Grid;
+            },
+        };
+
+        Silverdash.Controls.TileGrid CoverRow(int count, int lines, double width, double height) => new()
+        {
+            TileWidth = width,
+            TileHeight = height,
+            Spacing = 18,
+            Lines = lines,
+            LeadTiles = 1,
+            PadOutside = 24,
+            TileTemplate = covers,
+            Width = 1152,
+            Height = lines * (height + 18) - 18,
+            Items = Enumerable.Range(0, count).Cast<object>().ToList(),
+        };
+
+        public Control Build()
+        {
+            AvaloniaBench.Covers.Start();
+            AvaloniaBench.Covers.Reset(0);
+            AvaloniaBench.Covers.InUse = covers.Shows;
+            Silverdash.Controls.TileGrid.TilesMade = 0;
+            var watch = Stopwatch.StartNew();
+            var wallpapers = Enumerable.Range(0, 4).Select(Wallpaper).ToList();
+            Console.WriteLine($"hub: 4 wallpapers made in {watch.ElapsedMilliseconds} ms");
+            var sections = new List<Silverdash.Controls.HubSection>
+            {
+                Section("home", "home", () => CoverRow(4, 1, 260, 340)),
+                Section("games", "games", () => CoverRow(300, 2, 176, 232)),
+                Section("apps", "apps", () => CoverRow(20, 1, 220, 300)),
+                Section("media", "media", () => CoverRow(60, 2, 176, 232)),
+                Section("settings", "settings", () => new Silverdash.Controls.TileGrid
+                {
+                    TileWidth = 0,
+                    TileHeight = 56,
+                    Spacing = 6,
+                    Lines = 1,
+                    Direction = Silverdash.Controls.ScrollDirection.Vertical,
+                    LeadTiles = 1,
+                    TileTemplate = rows,
+                    Width = 760,
+                    Height = 490,
+                    Items = Enumerable.Range(0, 40).Cast<object>().ToList(),
+                }),
+            };
+            hub = new Silverdash.Pages.Hub(sections, wallpapers);
+            hub.AttachedToVisualTree += (_, _) => window = TopLevel.GetTopLevel(hub);
+            return hub;
+        }
+
+        static bool Tap(double r, double at) => r >= at && r < at + 0.1;
+
+        static GamePadState Script(double t)
+        {
+            double r = t % 16;
+            var state = new GamePadState();
+            if (Tap(r, 0.5) || Tap(r, 2) || Tap(r, 3.5) || Tap(r, 5))
+                state.Buttons = GamePadState.RightShoulder;
+            else if (r >= 6 && r < 8)
+                state.Buttons = GamePadState.DPadDown;
+            else if (Tap(r, 8.5) || Tap(r, 8.7) || Tap(r, 8.9) || Tap(r, 12.5))
+                state.Buttons = GamePadState.LeftShoulder;
+            else if (r >= 10 && r < 12)
+                state.Buttons = GamePadState.DPadRight;
+            else if (Tap(r, 13) || Tap(r, 13.5) || Tap(r, 14) || Tap(r, 14.5) || Tap(r, 15))
+                state.Buttons = GamePadState.DPadRight;
+            return state;
+        }
+
+        public void Update(double t)
+        {
+            if (window == null)
+                return;
+            // The script's clock starts at the first poll, after the scene's first frame (its JIT and layout).
+            start ??= t;
+            t -= start.Value;
+            GamePadState state = Script(t);
+            if (trace && state.Buttons != traced)
+            {
+                traced = state.Buttons;
+                var target = GamePadInput.Target(window) as Control;
+                Console.WriteLine($"hub {t:F2}s: buttons 0x{state.Buttons:X4} to {target?.GetType().Name} (attached {target?.IsAttachedToVisualTree()}), section {hub.Current}");
+            }
+            pad.Update(state, window, Environment.TickCount64);
+        }
+
+        // env:BENCH_HUB_TRACE=1: where each change of the script's buttons goes.
+        static readonly bool trace = Environment.GetEnvironmentVariable("BENCH_HUB_TRACE") == "1";
+        int traced;
+        double? start;
+
+        public string Report() =>
+            $"section {hub.Current}, focused {(window?.FocusManager?.GetFocusedElement() as Control)?.GetType().Name}; {hub.Shows} shown, " +
+            $"{hub.Slides} slides, {hub.Builds} built, {hub.EdgeMoves} by an edge; wallpaper fades {hub.Fades} begun, " +
+            $"{hub.FadesDone} ended, {hub.FadesCut} cut short; tiles made {Silverdash.Controls.TileGrid.TilesMade}; pad {pad.ButtonsDown} downs, " +
+            $"{pad.Repeats} repeats; covers decoded {AvaloniaBench.Covers.Decoded}";
     }
 
     static List<Scene> Scenes()
@@ -963,6 +1152,23 @@ public static class AvaloniaBench
                 Build = () => (coverGrid = new CoverGrid(scripted)).Build(),
                 Update = t => coverGrid.Update(t),
                 Report = () => coverGrid.Report(),
+            });
+
+        // Silverdash's hub, ported (HubScene); "hub-nocache" fades sections in without keeping them as a bitmap.
+        HubScene hubScene = null;
+        foreach (bool cache in new[] { true, false })
+            scenes.Add(new Scene
+            {
+                Name = cache ? "hub" : "hub-nocache",
+                What = "Silverdash's hub: five sections sliding in, wallpapers fading, moved by scripted gamepad events" + (cache ? "" : " (no bitmap cache)"),
+                Variant = !cache,
+                Build = () =>
+                {
+                    Silverdash.Pages.Hub.CacheWhileFading = cache;
+                    return (hubScene = new HubScene()).Build();
+                },
+                Update = t => hubScene.Update(t),
+                Report = () => hubScene.Report(),
             });
         return scenes;
     }
@@ -1279,6 +1485,8 @@ public static class AvaloniaBench
             double last = clock.Elapsed.TotalMilliseconds;
             bool skip = false;
             var part = new Stopwatch();
+            // Whether this scene's GPU capture is saved.
+            bool capturedScene = false;
             double hudShown = double.NegativeInfinity;
             while (sceneClock.Elapsed.TotalSeconds < seconds && !skip)
             {
@@ -1343,7 +1551,16 @@ public static class AvaloniaBench
                 }
                 // Draws what changed into the window's framebuffer on the render thread, which then sends it to the
                 // screen as it is, while this thread goes on to the next frame's jobs.
+#if XSDK_GPU
+                // A frame that changes nothing presents nothing, and so captures nothing: the scene's last 100 ms ask for
+                // a capture until one is saved, and change the counter's box a little each frame so that one draws.
+                // (InvalidateVisual on the stage doesn't make the compositor draw.)
+                bool lastOfScene = !table && !capturedScene && sceneClock.Elapsed.TotalSeconds >= seconds - 0.1;
+                if (lastOfScene)
+                    hudBox.Opacity = hudBox.Opacity == 1 ? 0.999 : 1;
+#else
                 bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
+#endif
                 string capture = lastOfScene ? System.IO.Path.Combine(outFolder, scene.Name + ".raw") : null;
 #if XSDK_GPU
                 // The render presents; its parts' times go where the CPU's display put its own: the acquire, Skia's
@@ -1361,7 +1578,11 @@ public static class AvaloniaBench
                     // One frame a vblank, as the CPU's display's present makes it, drawn or not.
                     gpu.WaitForVblank();
                     if (capture != null && gpu.CaptureDone)
+                    {
                         SaveRaw(capture, captured);
+                        capturedScene = true;
+                        Console.WriteLine($"  captured {capture}");
+                    }
                 });
 #else
                 renderer.Begin(renderUs =>

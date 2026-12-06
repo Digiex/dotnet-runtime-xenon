@@ -45,6 +45,17 @@ namespace Silverdash.Controls
         // A grid's scroll to keep the selection in view.
         public static int ScrollMs = 150;
 
+        // A hub section sliding in, and how far it slides.
+        public static int SectionMs = 160;
+        public static double SectionDistance = 40;
+
+        // Whether the section fades in as it slides, and how long: drawn as one cached picture while it fades.
+        public static bool SectionFade = true;
+        public static int SectionFadeMs = 300;
+
+        // A hub section's wallpaper fading into the next one's: 0 swaps at once.
+        public static int WallpaperFadeMs = 300;
+
         // Whether a grid keeps its tiles, and the surface they're on, as bitmaps while it scrolls (Silverdash's
         // tilesCached and CacheGrids, on by default there).
         public static bool CacheWhileScrolling = false;
