@@ -546,6 +546,21 @@ raise that, so it passed there. The JIT regression tests pass; on the devkit (be
 | `scroll`, `full` | 38.5, 33.9 fps | 39.9, 33.7 fps |
 | `dots` | 29.3 fps (render 31.4 ms) | 29.8 fps (render 31.0 ms) |
 
+#### A longer inline limit (2026-12-06)
+
+Mono's JIT inlines methods of up to 20 IL bytes. Avalonia's struct math is mostly a little longer (`Matrix`'s
+constructor stores nine doubles, about 70 bytes), and on Xenon each call costs a frame, stores that are read back at
+once, and struct copies. `env:MONO_INLINELIMIT` changes the limit; on the devkit, `dots` then `slide`, 20 s each:
+
+| limit | `slide` | `dots` |
+|---|---|---|
+| 20 | 39.8 fps | 29.8 fps (jobs 11.7 ms, render 31.0 ms) |
+| 100 | 39.6 fps | 34.5 fps (jobs 16.9 ms, render 26.9 ms) |
+
+100 is now xsdk's default (`INLINE_LENGTH_LIMIT` in method-to-ir.c); `MONO_INLINELIMIT` still overrides it. The
+JIT regression tests pass. The UI thread's jobs took longer in `dots` (more to compile, and it overlaps the render),
+but the frame is the render's. 60 and 200 weren't measured: the devkit dropped off the network first.
+
 #### Mask blits without byte vectors (2026-12-06)
 
 Skia drew 120 antialiased 20 px circles in 9.5 ms. A profile of just that (`env:BENCH_PROBE_CIRCLES=<seconds>` draws
@@ -597,6 +612,6 @@ The first profile of `slide` (render thread still on 0): the render thread spent
 thread 14% in managed code and the rest waiting for the render thread, spinning in `Thread.Yield`.
 
 Still to do:
-- **`dots` past 30 fps** (29.8).
+- **`dots` past 30 fps**: 34.5 with the longer inline limit; the full set of scenes with it still to run.
 - **A lowp pipeline for VMX.** Its 16-bit multiplies would need an emulation, for example through float.
 - **The frame's copy in.**

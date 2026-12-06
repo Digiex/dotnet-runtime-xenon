@@ -89,7 +89,16 @@ MONO_DISABLE_WARNING(4127) /* conditional expression is constant */
 #define BRANCH_COST 10
 #define CALL_COST 10
 /* Used for the JIT */
+#ifdef MONO_ARCH_XSDK
+/*
+ * Xenon: a call costs a frame, its stores and reloads (load-hit-stores on the in-order core) and, for struct
+ * arguments, copies. Avalonia's struct math (Matrix's 9-double constructor, Rect and Point helpers) is mostly
+ * methods of 20 to 100 IL bytes; inlining them took the devkit's dots scene from 29.8 to 34.5 fps.
+ */
+#define INLINE_LENGTH_LIMIT 100
+#else
 #define INLINE_LENGTH_LIMIT 20
+#endif
 /*
  * The aot and jit inline limits should be different,
  * since aot sees the whole program so we can let opt inline methods for us,
