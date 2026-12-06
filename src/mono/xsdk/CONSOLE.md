@@ -954,3 +954,38 @@ hardware thread 2, fps, then frames over 50 ms):
 
 The load also did 10% more rounds (96 against 86 a second in slide), with 26 nursery collections and 1 major
 against 36 and 5.
+
+## Silverdash's shelf: the `tiles` scene (2026-12-06)
+
+SILVERDASH.md lists what Silverdash360's UI needs; its first step is TileGrid's scrolling. AvaloniaBench's `tiles`
+scene is the library's cover view built as TileGrid builds it: 300 titles in two rows of 176 by 232 tiles on a
+Canvas, moved by a TranslateTransform in 150 ms steps with Silverlight's exponential ease-out (exponent 5), a step
+each 180 ms as a held D-pad repeats. Tiles are made as a scroll shows them and dropped as it leaves them, each as
+CoverTileTemplate makes it: the box front (a JPEG decoded on hardware thread 3 into a cache of 120), a caption on a
+gradient, two lines of text and the selection frame; every seventh tile is dimmed to 0.75. `tests/make_covers.py`
+writes the 24 JPEGs, staged as `game:\covers`.
+
+Avalonia centres a child that's wider than its slot when its alignment is Stretch: the 29130 px Canvas inside the
+1184 px view started 14000 px to the left, off the screen. TileGrid's surface needs Left and Top alignment.
+
+The first run, devkit, 15 s: **9.8 fps**, render 92 ms a frame; with the `alloc-reuse` load as well, 9.1 fps. The
+covers took 6.2 ms each to decode (9.1 under the load). Silverdash's own comment in TileGrid gives Silverlight
+75 ms a frame drawn and 29 ms with the tiles kept as bitmaps (`BitmapCache`) while moving.
+
+Variants leave a part out or change it (`tiles-<variant>` as the third argument; they don't run otherwise):
+
+| variant | fps | render (ms) |
+|---|---|---|
+| as Silverdash draws it | 9.8 | 92 |
+| covers decoded at the tile's width (`small`) | 9.6 | 97 |
+| covers at low interpolation (`low`) | 12.6 | 73 |
+| covers unfiltered (`nearest`) | 16.5 | 55 |
+| no covers (`noart`) | 21.1 | 42 |
+| no captions (`nocaption`) | 19.6 | 46 |
+| captions without text (`notext`) | 15.6 | 58 |
+| no dimmed tiles (`noopacity`) | 13.5 | 68 |
+
+A profile (xbdm_profile.py, 30 s) of the render thread: 22% `portable::gradient` (the captions), 30% bilinear image
+scaling in Skia's legacy bitmap path (`S32_alpha_D32_filter_DX`, `filter_scale`), 4% LCD text, the rest blits. The
+band workers were mostly idle: a tile's draws are each under the pool's two bands, and the legacy image path doesn't
+go through it. The frame is drawn on one hardware thread.

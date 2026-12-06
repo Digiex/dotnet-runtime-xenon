@@ -19,6 +19,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using Avalonia;
 using Avalonia.Animation;
+using Avalonia.Animation.Easings;
 using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
 using Avalonia.Layout;
@@ -33,7 +34,12 @@ public static class AvaloniaBench
     const int Width = 1280, Height = 720, TexelBytes = 4;
     // The render thread's hardware thread (env:BENCH_RENDER_HW=n in app.txt; -1 keeps it on the UI thread's, 0).
     static readonly int RenderHardwareThread =
-        int.TryParse(Environment.GetEnvironmentVariable("BENCH_RENDER_HW"), out int hw) ? hw : 1;
+        int.TryParse(Environment.GetEnvironmentVariable("BENCH_RENDER_HW"), out int hw) ? hw : DefaultRenderHardwareThread;
+#if BENCH_PC
+    const int DefaultRenderHardwareThread = -1;
+#else
+    const int DefaultRenderHardwareThread = 1;
+#endif
     // Whether the next frame's jobs run while the render thread draws; env:BENCH_OVERLAP=0 has the UI thread wait for
     // each render instead (CONSOLE.md compares the two).
     static readonly bool Overlap = Environment.GetEnvironmentVariable("BENCH_OVERLAP") != "0";
@@ -79,6 +85,10 @@ public static class AvaloniaBench
         public Action<double> Update;
         // Avalonia animations the scene starts on its controls, stopped as it ends.
         public Action<Control, CancellationToken> Animate;
+        // Called as the scene ends: a line of the scene's own numbers for the log, or null.
+        public Func<string> Report;
+        // Run only when asked for by name (the third argument).
+        public bool Variant;
     }
 
     // One scene's frames: whole frame times in milliseconds, and the sums of each part in microseconds.
@@ -252,6 +262,344 @@ public static class AvaloniaBench
         return Color.FromRgb((byte)(r * 255), (byte)(g * 255), (byte)(b * 255));
     }
 
+    // Silverlight's ExponentialEase: EaseIn is (e^(kt) - 1) / (e^k - 1), EaseOut its mirror. Avalonia's own
+    // ExponentialEaseOut is 1 - 2^(-10t), a different curve, so Silverdash's scroll (EaseOut, exponent 5) needs this.
+    sealed class ExponentialEaseOut5 : Easing
+    {
+        const double K = 5;
+        static readonly double Scale = Math.Exp(K) - 1;
+        public override double Ease(double progress) => 1 - (Math.Exp(K * (1 - progress)) - 1) / Scale;
+    }
+
+    // Box fronts for the tiles scene, as Silverdash's ImageService gives them: decoded on a thread of their own (env
+    // BENCH_COVERS_HW, default hardware thread 3), kept in a cache of 120 on the UI thread, the least recently asked
+    // for dropped. The JPEGs (tests/make_covers.py, staged as game:\covers) are read into memory once; title i shows
+    // file i % 24 but is decoded as its own.
+    static class Covers
+    {
+        const int Kept = 120;
+        static byte[][] files;
+        static readonly Dictionary<int, LinkedListNode<(int Title, Bitmap Art)>> cache = new();
+        static readonly LinkedList<(int Title, Bitmap Art)> order = new();
+        static readonly Dictionary<int, List<Action<Bitmap>>> waiting = new();
+        static readonly Queue<(int Title, int Width)> queue = new();
+        static readonly SemaphoreSlim queued = new(0);
+        public static int Decoded, Asked, Hits;
+        public static long DecodeUs;
+        public static Func<Bitmap, bool> InUse = _ => false;
+        // Decoded at the tile's width (Bitmap.DecodeToWidth), so that the tile draws it unscaled.
+        static int decodeWidth;
+        public static int DecodeWidth
+        {
+            get => decodeWidth;
+            set
+            {
+                if (value == decodeWidth)
+                    return;
+                decodeWidth = value;
+                cache.Clear();
+                order.Clear();
+                waiting.Clear();
+            }
+        }
+
+#if !BENCH_PC
+        [DllImport("__Internal")] static extern int xenon_thread_move(int hardwareThread);
+#endif
+
+        public static void Start()
+        {
+            if (files != null)
+                return;
+            string folder = Environment.GetEnvironmentVariable("BENCH_COVERS") ?? "/game:/covers";
+            files = Directory.Exists(folder)
+                ? Directory.GetFiles(folder, "*.jpg").OrderBy(f => f, StringComparer.Ordinal).Select(File.ReadAllBytes).ToArray()
+                : Array.Empty<byte[]>();
+            Console.WriteLine($"covers: {files.Length} from {folder}, {files.Sum(f => f.Length) / 1024} KB");
+            if (files.Length > 0)
+                new Thread(Decode) { IsBackground = true, Name = "covers" }.Start();
+        }
+
+        // On the UI thread: gives the title's cover at once if it's kept, or later, once decoded.
+        public static void Ask(int title, Action<Bitmap> done)
+        {
+            Asked++;
+            if (files.Length == 0)
+                return;
+            if (cache.TryGetValue(title, out var node))
+            {
+                Hits++;
+                order.Remove(node);
+                order.AddFirst(node);
+                done(node.Value.Art);
+                return;
+            }
+            if (waiting.TryGetValue(title, out var callbacks))
+            {
+                callbacks.Add(done);
+                return;
+            }
+            waiting[title] = new List<Action<Bitmap>> { done };
+            lock (queue)
+                queue.Enqueue((title, decodeWidth));
+            queued.Release();
+        }
+
+        static void Decode()
+        {
+#if !BENCH_PC
+            int hw = int.TryParse(Environment.GetEnvironmentVariable("BENCH_COVERS_HW"), out int h) ? h : 3;
+            if (hw >= 0)
+                Console.WriteLine($"covers: xenon_thread_move({hw}) returned {xenon_thread_move(hw)}");
+#endif
+            var watch = new Stopwatch();
+            for (;;)
+            {
+                queued.Wait();
+                (int title, int width) item;
+                lock (queue)
+                    item = queue.Dequeue();
+                watch.Restart();
+                Bitmap art;
+                using (var stream = new MemoryStream(files[item.title % files.Length], false))
+                    art = item.width > 0 ? Bitmap.DecodeToWidth(stream, item.width, BitmapInterpolationMode.HighQuality) : new Bitmap(stream);
+                Interlocked.Add(ref DecodeUs, watch.Elapsed.Ticks / 10);
+                Interlocked.Increment(ref Decoded);
+                Dispatcher.UIThread.Post(() => Arrived(item.title, item.width, art));
+            }
+        }
+
+        static void Arrived(int title, int width, Bitmap art)
+        {
+            if (width != decodeWidth)
+            {
+                art.Dispose();
+                return;
+            }
+            cache[title] = order.AddFirst((title, art));
+            while (order.Count > Kept)
+            {
+                var oldest = order.Last;
+                order.RemoveLast();
+                cache.Remove(oldest.Value.Title);
+                if (!InUse(oldest.Value.Art))
+                    oldest.Value.Art.Dispose();
+            }
+            if (waiting.Remove(title, out var callbacks))
+                foreach (var done in callbacks)
+                    done(art);
+        }
+    }
+
+    // Silverdash's library shelf (Silverdash360's Controls/TileGrid.cs and Modules/LibraryModule.cs, the cover view):
+    // 300 titles in two rows of 176 by 232 tiles, 18 apart, on a Canvas moved by a TranslateTransform. The selection
+    // steps a column every 180 ms, as a held D-pad repeats, to the end and back; the shelf scrolls to keep a column past
+    // it in view, in 150 ms with Silverlight's exponential ease-out of exponent 5. As in TileGrid, a scroll makes the
+    // tiles it shows (new ones, from a template as CoverTileTemplate builds them) and drops those it leaves, and the
+    // selected tile grows 6% and shows an accent frame. Silverdash cached the tiles as bitmaps while moving
+    // (BitmapCache: 75 ms a frame drawn, 29 ms kept, on Silverlight); Avalonia has no such cache and draws them.
+    sealed class Shelf
+    {
+        const int Titles = 300, Lines = 2;
+        const double TileWidth = 176, TileHeight = 232, Spacing = 18, Pad = 24, ViewWidth = 1184, Grow = 1.06;
+        const double StepX = TileWidth + Spacing, StepY = TileHeight + Spacing, RepeatSeconds = 0.18;
+        static readonly IBrush Panel = new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x33));
+        static readonly IBrush Accent = new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10));
+        static readonly IBrush SubText = new SolidColorBrush(Color.FromRgb(0xB8, 0xC0, 0xCC));
+        static readonly Easing Ease = new ExponentialEaseOut5();
+
+        readonly Canvas surface = new Canvas { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Width = Pad * 2 + (Titles / Lines) * StepX - Spacing, Height = Lines * StepY - Spacing };
+        readonly TranslateTransform scroll = new TranslateTransform();
+        readonly Dictionary<int, Grid> realized = new();
+        CancellationTokenSource moving = new();
+        // Parts left out or changed, to see what a frame's time goes to: "small" (covers decoded at the tile's width),
+        // "low" and "nearest" (the covers' interpolation), "noart", "nocaption", "notext", "noopacity".
+        readonly HashSet<string> options;
+        public Shelf(string options) => this.options = new HashSet<string>(options.Split(',', StringSplitOptions.RemoveEmptyEntries));
+        int selected, direction = Lines, steps;
+        double offset;
+        public int TilesMade, TilesDropped, Scrolls;
+
+        public Control Build()
+        {
+            Covers.Start();
+            Covers.DecodeWidth = options.Contains("small") ? (int)TileWidth : 0;
+            Covers.Asked = Covers.Hits = Covers.Decoded = 0;
+            Covers.DecodeUs = 0;
+            Covers.InUse = art => realized.Values.Any(tile => ((Image)tile.Children[0]).Source == art);
+            surface.RenderTransform = scroll;
+            Realize(offset, offset);
+            SetSelected(selected, true);
+            double height = Lines * StepY - Spacing + 32;
+            return new Grid
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0x14, 0x18, 0x1E)),
+                Children =
+                {
+                    new TextBlock { Text = "Games", FontSize = 34, Foreground = Brushes.White, Margin = new Thickness(72, 40, 0, 0) },
+                    new Border
+                    {
+                        Width = ViewWidth,
+                        Height = height,
+                        Margin = new Thickness(48, 110, 0, 0),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Clip = new RectangleGeometry(new Rect(0, 0, ViewWidth, height)),
+                        Padding = new Thickness(0, 16, 0, 0),
+                        Child = surface,
+                    },
+                },
+            };
+        }
+
+        public void Update(double t)
+        {
+            while (steps < (int)(t / RepeatSeconds))
+            {
+                steps++;
+                int next = selected + direction;
+                if (next < 0 || next >= Titles)
+                {
+                    direction = -direction;
+                    next = selected + direction;
+                }
+                SetSelected(selected, false);
+                selected = next;
+                SetSelected(selected, true);
+                ScrollToSelected();
+            }
+        }
+
+        public void Stop() => moving.Cancel();
+
+        public string Report() => $"tiles made {TilesMade}, dropped {TilesDropped}, {Scrolls} scrolls; covers asked {Covers.Asked}, " +
+            $"kept {Covers.Hits}, decoded {Covers.Decoded} ({Covers.DecodeUs / Math.Max(1, Covers.Decoded) / 1000.0:F1} ms each)";
+
+        static Point PositionOf(int index) => new Point(Pad + index / Lines * StepX, index % Lines * StepY);
+
+        // TileGrid.ScrollTo: keeps one column past the selection in view, at whole pixels, and animates there.
+        void ScrollToSelected()
+        {
+            double position = PositionOf(selected).X, total = surface.Width, lead = StepX;
+            double target = offset;
+            if (position - lead < target)
+                target = position - lead;
+            else if (position + TileWidth + lead > target + ViewWidth)
+                target = position + TileWidth + lead - ViewWidth;
+            target = Math.Round(Math.Max(0, Math.Min(target, total - ViewWidth)));
+            if (target == offset)
+                return;
+            double from = offset;
+            offset = target;
+            Realize(Math.Min(from, target), Math.Max(from, target));
+            Scrolls++;
+            moving.Cancel();
+            moving = new CancellationTokenSource();
+            scroll.X = -target;
+            var step = new Animation
+            {
+                Duration = TimeSpan.FromMilliseconds(150),
+                Easing = Ease,
+                Children =
+                {
+                    new KeyFrame { Cue = new Cue(0), Setters = { new Setter(TranslateTransform.XProperty, -from) } },
+                    new KeyFrame { Cue = new Cue(1), Setters = { new Setter(TranslateTransform.XProperty, -target) } },
+                },
+            };
+            _ = step.RunAsync(surface, moving.Token);
+        }
+
+        // TileGrid.Realize: the tiles between the two offsets and a column either side; the rest are dropped.
+        void Realize(double fromOffset, double toOffset)
+        {
+            int lineCount = (Titles + Lines - 1) / Lines;
+            int firstLine = Math.Max(0, (int)Math.Floor((fromOffset - Pad - StepX) / StepX));
+            int lastLine = Math.Min(lineCount - 1, (int)Math.Ceiling((toOffset - Pad + ViewWidth + StepX) / StepX));
+            int first = firstLine * Lines, last = Math.Min(Titles - 1, (lastLine + 1) * Lines - 1);
+            foreach (int index in realized.Keys.Where(i => i < first || i > last).ToList())
+            {
+                surface.Children.Remove(realized[index]);
+                realized.Remove(index);
+                TilesDropped++;
+            }
+            for (int index = first; index <= last; index++)
+            {
+                if (realized.ContainsKey(index))
+                    continue;
+                Grid tile = CoverTile(index);
+                TilesMade++;
+                Point at = PositionOf(index);
+                Canvas.SetLeft(tile, at.X);
+                Canvas.SetTop(tile, at.Y);
+                surface.Children.Add(tile);
+                realized.Add(index, tile);
+                if (index == selected)
+                    SetSelected(index, true);
+            }
+        }
+
+        void SetSelected(int index, bool on)
+        {
+            if (!realized.TryGetValue(index, out Grid tile))
+                return;
+            tile.Children[^1].Opacity = on ? 1 : 0;
+            var grow = (ScaleTransform)tile.RenderTransform;
+            grow.ScaleX = grow.ScaleY = on ? Grow : 1;
+            tile.ZIndex = on ? 1 : 0;
+        }
+
+        // CoverTileTemplate.Create: the box front over the panel colour, the name and a line under it on a gradient at
+        // the bottom, and the selection frame last.
+        Grid CoverTile(int index)
+        {
+            var art = new Image { Stretch = Stretch.UniformToFill, VerticalAlignment = VerticalAlignment.Top };
+            if (options.Contains("low"))
+                RenderOptions.SetBitmapInterpolationMode(art, BitmapInterpolationMode.LowQuality);
+            else if (options.Contains("nearest"))
+                RenderOptions.SetBitmapInterpolationMode(art, BitmapInterpolationMode.None);
+            if (!options.Contains("noart"))
+                Covers.Ask(index, bitmap => art.Source = bitmap);
+            var tile = new Grid
+            {
+                Width = TileWidth,
+                Height = TileHeight,
+                Background = Panel,
+                RenderTransform = new ScaleTransform(),
+                RenderTransformOrigin = RelativePoint.Center,
+                Opacity = index % 7 == 3 && !options.Contains("noopacity") ? 0.75 : 1,
+                Children =
+                {
+                    art,
+                    new Border
+                    {
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Background = new LinearGradientBrush
+                        {
+                            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+                            EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+                            GradientStops = { new GradientStop(Color.FromArgb(0, 0, 0, 0), 0), new GradientStop(Color.FromArgb(0xE0, 0, 0, 0), 0.55) },
+                        },
+                        Child = new StackPanel
+                        {
+                            Margin = new Thickness(10, 22, 10, 8),
+                            Children =
+                            {
+                                new TextBlock { Text = $"Title {index * 7919 % 1000} ({index})", FontSize = 17, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis },
+                                new TextBlock { Text = index % 7 == 3 ? "Not installed" : $"Installed, {index % 9 + 1}.{index % 10} GB", FontSize = 13, Foreground = SubText },
+                            },
+                        },
+                    },
+                    new Border { BorderBrush = Accent, BorderThickness = new Thickness(4), Opacity = 0 },
+                },
+            };
+            if (options.Contains("nocaption"))
+                tile.Children.RemoveAt(1);
+            else if (options.Contains("notext"))
+                ((StackPanel)((Border)tile.Children[1]).Child).Children.Clear();
+            return tile;
+        }
+    }
+
     static List<Scene> Scenes()
     {
         var scenes = new List<Scene>();
@@ -404,6 +752,24 @@ public static class AvaloniaBench
                 }
             },
         });
+
+        // Silverdash's library shelf scrolling under its own image decoding (Shelf, Covers).
+        // Its variants, run only when named "tiles-small,tiles-noart", leave out or change a part (Shelf's options).
+        Shelf shelf = null;
+        foreach (string variant in new[] { "", "small", "low", "nearest", "noart", "nocaption", "notext", "noopacity", "small,noopacity" })
+            scenes.Add(new Scene
+            {
+                Name = variant == "" ? "tiles" : "tiles-" + variant.Replace(',', '-'),
+                What = "a Silverdash shelf of 300 covers stepping a column each 180 ms" + (variant == "" ? "" : $" ({variant})"),
+                Variant = variant != "",
+                Build = () => (shelf = new Shelf(variant)).Build(),
+                Update = t => shelf.Update(t),
+                Report = () =>
+                {
+                    shelf.Stop();
+                    return shelf.Report();
+                },
+            });
         return scenes;
     }
 
@@ -677,6 +1043,8 @@ public static class AvaloniaBench
         List<Scene> scenes = Scenes();
         if (only != null)
             scenes = scenes.Where(s => only.Contains(s.Name)).ToList();
+        else
+            scenes = scenes.Where(s => !s.Variant).ToList();
         // The scenes, then the table of results as one more screen whose frames aren't counted.
         for (int index = 0; index <= scenes.Count && !quit; index++)
         {
@@ -818,6 +1186,8 @@ public static class AvaloniaBench
                 ? $"; background {BackgroundLoad.Kind} {(BackgroundLoad.Rounds - loadRounds) / result.Seconds:F1} rounds/s"
                 : "";
             Console.WriteLine($"  frames over 33.3 ms: {over33}, over 50 ms: {over50}{load}");
+            if (scene.Report?.Invoke() is string report)
+                Console.WriteLine($"  {report}");
             recent.Clear();
         }
         xenon_display_close();
