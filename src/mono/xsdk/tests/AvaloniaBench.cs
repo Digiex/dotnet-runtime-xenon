@@ -289,18 +289,16 @@ public static class AvaloniaBench
         public static Func<Bitmap, bool> InUse = _ => false;
         // Decoded at the tile's width (Bitmap.DecodeToWidth), so that the tile draws it unscaled.
         static int decodeWidth;
-        public static int DecodeWidth
+        // A scene starts with nothing kept, so that each decodes its own covers. What was kept isn't disposed here:
+        // the last scene's tiles are still on the screen as the next scene is built.
+        public static void Reset(int width)
         {
-            get => decodeWidth;
-            set
-            {
-                if (value == decodeWidth)
-                    return;
-                decodeWidth = value;
-                cache.Clear();
-                order.Clear();
-                waiting.Clear();
-            }
+            decodeWidth = width;
+            cache.Clear();
+            order.Clear();
+            waiting.Clear();
+            Asked = Hits = Decoded = 0;
+            DecodeUs = 0;
         }
 
 #if !BENCH_PC
@@ -413,7 +411,10 @@ public static class AvaloniaBench
         readonly Dictionary<int, Grid> realized = new();
         CancellationTokenSource moving = new();
         // Parts left out or changed, to see what a frame's time goes to: "small" (covers decoded at the tile's width),
-        // "low" and "nearest" (the covers' interpolation), "noart", "nocaption", "notext", "noopacity".
+        // "low" and "nearest" (the covers' interpolation), "noart", "nocaption", "notext", "noopacity"; "dimparts" (a
+        // dimmed tile's art and caption at 0.75 rather than the tile); "cached" (each tile kept as a bitmap, BitmapCache,
+        // as Silverdash does while moving); "whole" (the scroll at whole pixels, set from Update with the same ease,
+        // rather than an Avalonia animation).
         readonly HashSet<string> options;
         public Shelf(string options) => this.options = new HashSet<string>(options.Split(',', StringSplitOptions.RemoveEmptyEntries));
         int selected, direction = Lines, steps;
@@ -423,9 +424,7 @@ public static class AvaloniaBench
         public Control Build()
         {
             Covers.Start();
-            Covers.DecodeWidth = options.Contains("small") ? (int)TileWidth : 0;
-            Covers.Asked = Covers.Hits = Covers.Decoded = 0;
-            Covers.DecodeUs = 0;
+            Covers.Reset(options.Contains("small") ? (int)TileWidth : 0);
             Covers.InUse = art => realized.Values.Any(tile => ((Image)tile.Children[0]).Source == art);
             surface.RenderTransform = scroll;
             Realize(offset, offset);
@@ -452,8 +451,16 @@ public static class AvaloniaBench
             };
         }
 
+        double glideFrom, glideTo, glideStart = double.NegativeInfinity, now;
+
         public void Update(double t)
         {
+            now = t;
+            if (options.Contains("whole") && t - glideStart <= 0.15 + RepeatSeconds)
+            {
+                double p = Math.Min(1, (t - glideStart) / 0.15);
+                scroll.X = -Math.Round(glideFrom + (glideTo - glideFrom) * Ease.Ease(p));
+            }
             while (steps < (int)(t / RepeatSeconds))
             {
                 steps++;
@@ -493,6 +500,11 @@ public static class AvaloniaBench
             offset = target;
             Realize(Math.Min(from, target), Math.Max(from, target));
             Scrolls++;
+            if (options.Contains("whole"))
+            {
+                (glideFrom, glideTo, glideStart) = (from, target, now);
+                return;
+            }
             moving.Cancel();
             moving = new CancellationTokenSource();
             scroll.X = -target;
@@ -566,7 +578,8 @@ public static class AvaloniaBench
                 Background = Panel,
                 RenderTransform = new ScaleTransform(),
                 RenderTransformOrigin = RelativePoint.Center,
-                Opacity = index % 7 == 3 && !options.Contains("noopacity") ? 0.75 : 1,
+                Opacity = index % 7 == 3 && !options.Contains("noopacity") && !options.Contains("dimparts") ? 0.75 : 1,
+                CacheMode = options.Contains("cached") ? new BitmapCache() : null,
                 Children =
                 {
                     art,
@@ -592,6 +605,8 @@ public static class AvaloniaBench
                     new Border { BorderBrush = Accent, BorderThickness = new Thickness(4), Opacity = 0 },
                 },
             };
+            if (index % 7 == 3 && options.Contains("dimparts"))
+                art.Opacity = tile.Children[1].Opacity = 0.75;
             if (options.Contains("nocaption"))
                 tile.Children.RemoveAt(1);
             else if (options.Contains("notext"))
@@ -756,7 +771,9 @@ public static class AvaloniaBench
         // Silverdash's library shelf scrolling under its own image decoding (Shelf, Covers).
         // Its variants, run only when named "tiles-small,tiles-noart", leave out or change a part (Shelf's options).
         Shelf shelf = null;
-        foreach (string variant in new[] { "", "small", "low", "nearest", "noart", "nocaption", "notext", "noopacity", "small,noopacity" })
+        foreach (string variant in new[] { "", "small", "low", "nearest", "noart", "nocaption", "notext", "noopacity", "small,noopacity", "dimparts",
+                     "whole", "whole,small", "cached", "cached,whole", "cached,whole,small",
+                     "whole,dimparts", "cached,whole,dimparts", "cached,whole,noopacity" })
             scenes.Add(new Scene
             {
                 Name = variant == "" ? "tiles" : "tiles-" + variant.Replace(',', '-'),

@@ -20,15 +20,15 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
 
 | Silverdash uses | Avalonia | Here |
 |---|---|---|
-| Grid, StackPanel, Canvas, Border, TextBlock, Image, Rectangle, Ellipse, ContentControl | the same names | run (AvaloniaScene, AvaloniaBench) except Canvas, Image and Ellipse: not tried |
+| Grid, StackPanel, Canvas, Border, TextBlock, Image, Rectangle, Ellipse, ContentControl | the same names | run (AvaloniaScene, AvaloniaBench; Canvas, Image and Ellipse in `dots` and `tiles`) |
 | SolidColorBrush, LinearGradientBrush, RadialGradientBrush | the same | linear run; radial not tried |
 | TranslateTransform, ScaleTransform | the same | translate run |
-| `Clip` with a RectangleGeometry | `Clip` with a RectangleGeometry, or `ClipToBounds` | not tried |
+| `Clip` with a RectangleGeometry | `Clip` with a RectangleGeometry, or `ClipToBounds` | run (`tiles`) |
 | Storyboards in code on `TranslateTransform.X/Y` and `Opacity`, `ExponentialEase` (EaseOut, exponent 5) | `Animation` with key frames, or `Transitions`; Avalonia's `ExponentialEaseOut` is 1 - 2^(-10t), so exponent 5 needs a small `Easing` of its own | animations of `TranslateTransform` and `Opacity` run (spin, slide, fade) |
-| `CacheMode = BitmapCache` while grids scroll and sections fade | no equivalent; the renderer redraws only what changed | AvaloniaBench draws dirty regions only |
+| `CacheMode = BitmapCache` while grids scroll and sections fade | `Visual.CacheMode = new BitmapCache()`, the same API (Avalonia 12) | `tiles-cached` (CONSOLE.md) |
 | `CompositionTarget.Rendering` as an idle-work scheduler (`UiIdle`, 30 ms budget) | `TopLevel.RequestAnimationFrame`, or a dispatcher job at `Background` priority | not tried |
 | `DispatcherTimer` (9 of them), `Dispatcher.BeginInvoke` | `DispatcherTimer`, `Dispatcher.UIThread.Post` | `Post` run |
-| `BitmapImage.SetSource(MemoryStream)` of PNG and JPEG; an LRU cache of 120 images | `new Bitmap(stream)`, or `Bitmap.DecodeToWidth` to decode small | Skia's PNG and JPEG decoders run (SkiaScene); Avalonia's `Bitmap` from a stream not tried |
+| `BitmapImage.SetSource(MemoryStream)` of PNG and JPEG; an LRU cache of 120 images | `new Bitmap(stream)`, or `Bitmap.DecodeToWidth` to decode small; Avalonia's can decode on any thread | run (`tiles`: JPEGs decoded on a thread of their own, 6 ms each) |
 | `WriteableBitmap` built from raw RGB; `.Pixels` read for palettes | `WriteableBitmap` and `Lock()` | WriteableBitmap run (the bench's frame) |
 | `WriteableBitmap.Render(element)` (colour sampling, debug screenshots) | `RenderTargetBitmap` | not tried |
 | Custom fonts: embedded TTFs per language (Latin, Noto Sans SC), system Segoe Xbox | `FontManagerOptions`, an embedded font collection | Inter embedded and run; CJK fonts not tried |
@@ -41,7 +41,8 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
 1. **TileGrid** (870 lines), the core of every screen: a virtualized surface of tiles on a Canvas, moved by a
    TranslateTransform in 150 ms eased steps, with its own selection (a ScaleTransform set directly), tile reuse by
    key, D-pad and stick navigation with repeat. It ports almost line for line (Canvas, TranslateTransform, Clip,
-   ScaleTransform), so it's the first thing to bring over and measure.
+   ScaleTransform), so it's the first thing to bring over and measure. Its Canvas is wider than its view: Avalonia
+   centres such a child when its alignment is Stretch, so it needs Left and Top.
 2. **Input.** Silverdash takes the Xbox runtime's routed events `GamePadButtonDown`, `GamePadThumbStickMoved` and
    `GamePadTriggerMoved`, delivered to the focused control. XsdkPlatform turns the controller into keys today
    (AvaloniaXenon maps the D-pad to Tab and Shift+Tab). A port wants the same three events as Avalonia routed events,
