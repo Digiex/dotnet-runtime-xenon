@@ -112,6 +112,45 @@ get_method_nofail (MonoClass *klass, const char *method_name, int param_count, i
 #define EMIT_WIN32_UNWIND_INFO
 #endif
 
+#if defined(TARGET_XSDK) && !defined(MONO_ARCH_GSHAREDVT_SUPPORTED)
+/*
+ * --aot=hybrid on the Xbox 360: the generic instances (List<double>, StyledProperty<bool>, ...) that plain AOT leaves
+ * to the JIT, without gsharedvt and partial sharing, which PowerPC's backend doesn't do (an OP_LDADDR assert).
+ */
+#define XSDK_HYBRID_INSTANCES_ONLY 1
+#else
+#define XSDK_HYBRID_INSTANCES_ONLY 0
+#endif
+
+/*
+ * How deep instances found in compiled code lead to more (32, Mono's guard against generic recursion). Each image of
+ * a statically linked title holds its own copy of an instance, so following them all the way multiplies the code;
+ * MONO_XSDK_AOT_INSTANCE_DEPTH sets a smaller limit.
+ */
+static int
+xsdk_instance_depth (void)
+{
+	static int depth = -1;
+	if (depth < 0) {
+		char *value = g_getenv ("MONO_XSDK_AOT_INSTANCE_DEPTH");
+		depth = value ? atoi (value) : 32;
+		g_free (value);
+	}
+	return depth;
+}
+
+static gboolean
+xsdk_instances_by_calls (void)
+{
+	static int by_calls = -1;
+	if (by_calls < 0) {
+		char *value = g_getenv ("MONO_XSDK_AOT_INSTANCES");
+		by_calls = value && !strcmp (value, "calls");
+		g_free (value);
+	}
+	return by_calls;
+}
+
 #if defined(TARGET_XSDK)
 /* Tables out of .text, where Xenia's analysis took them for code; linked statically, nothing moves at load time */
 #define RODATA_REL_SECT ".rodata"
@@ -1782,6 +1821,17 @@ arch_emit_label_address (MonoAotCompile *acfg, const char *target, gboolean exte
 		fprintf (acfg->fp, ".ltorg\n");
 		*call_size = 8;
 	} else
+#endif
+#if defined(TARGET_XSDK)
+	/*
+	 * A pointer, not a bl: the images are linked statically, nothing relocates at load time, and a bl reaches only
+	 * 32 MB, less than a title's AOT code (ld: "relocation truncated to fit: R_PPC_REL24") with the tables in .rodata.
+	 */
+	{
+		emit_pointer (acfg, target);
+		*call_size = sizeof (target_mgreg_t);
+		return;
+	}
 #endif
 	arch_emit_direct_call (acfg, target, external_call, thumb, ji, call_size);
 }
@@ -5749,6 +5799,10 @@ add_generic_class_with_depth (MonoAotCompile *acfg, MonoClass *klass, int depth,
 	gboolean use_gsharedvt = FALSE;
 	gboolean use_gsharedvt_for_array = FALSE;
 
+	/* Every method of the class: what MONO_XSDK_AOT_INSTANCES=calls leaves out (add_generic_instances ()) */
+	if (xsdk_instances_by_calls ())
+		return;
+
 	if (!acfg->ginst_hash)
 		acfg->ginst_hash = g_hash_table_new (NULL, NULL);
 
@@ -6173,6 +6227,13 @@ add_generic_instances (MonoAotCompile *acfg)
 
 	// TODO: [UnsafeAccessor] if there's a typespec from another assembly that has an
 	//  unsafe accessor, we need to add it here.
+	/*
+	 * MONO_XSDK_AOT_INSTANCES=calls: no whole generic classes (each of their methods, for every instantiation the
+	 * assembly names, its locals' types, CoreLib's usual ones). The instances compiled code calls come in through its
+	 * patches instead (MONO_XSDK_AOT_INSTANCE_DEPTH deep), so an image holds what it uses, not hundreds of MB.
+	 */
+	if (xsdk_instances_by_calls ())
+		return;
 	rows = table_info_get_rows (&acfg->image->tables [MONO_TABLE_TYPESPEC]);
 	for (int i = 0; i < rows; ++i) {
 		ERROR_DECL (error);
@@ -9739,7 +9800,7 @@ compile_method (MonoAotCompile *acfg, MonoMethod *method)
 	 * encountered.
 	 */
 	depth = GPOINTER_TO_UINT (g_hash_table_lookup (acfg->method_depth, method));
-	if (!acfg->aot_opts.no_instances && depth < 32 && (mono_aot_mode_is_full (&acfg->aot_opts) || mono_aot_mode_is_hybrid (&acfg->aot_opts))) {
+	if (!acfg->aot_opts.no_instances && depth < xsdk_instance_depth () && (mono_aot_mode_is_full (&acfg->aot_opts) || mono_aot_mode_is_hybrid (&acfg->aot_opts))) {
 		for (patch_info = cfg->patch_info; patch_info; patch_info = patch_info->next)
 			add_referenced_patch (acfg, patch_info, depth);
 	}
@@ -15013,7 +15074,7 @@ aot_assembly (MonoAssembly *ass, guint32 jit_opts, MonoAotOptions *aot_options)
 	if (acfg->aot_opts.llvm_only) {
 		if (!mono_aot_mode_is_interp (&acfg->aot_opts))
 			acfg->jit_opts |= MONO_OPT_GSHAREDVT;
-	} else if (mono_aot_mode_is_full (&acfg->aot_opts) || mono_aot_mode_is_hybrid (&acfg->aot_opts))
+	} else if (mono_aot_mode_is_full (&acfg->aot_opts) || (mono_aot_mode_is_hybrid (&acfg->aot_opts) && !XSDK_HYBRID_INSTANCES_ONLY))
 		acfg->jit_opts |= MONO_OPT_GSHAREDVT;
 #endif
 
@@ -15247,7 +15308,7 @@ aot_assembly (MonoAssembly *ass, guint32 jit_opts, MonoAotOptions *aot_options)
 
 	acfg->method_index = 1;
 
-	if (mono_aot_mode_is_full (&acfg->aot_opts) || mono_aot_mode_is_hybrid (&acfg->aot_opts))
+	if (mono_aot_mode_is_full (&acfg->aot_opts) || (mono_aot_mode_is_hybrid (&acfg->aot_opts) && !XSDK_HYBRID_INSTANCES_ONLY))
 		mono_set_partial_sharing_supported (TRUE);
 
 	if (!(mono_aot_mode_is_interp (&acfg->aot_opts) && !mono_aot_mode_is_full (&acfg->aot_opts))) {

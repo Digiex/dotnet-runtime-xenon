@@ -657,6 +657,26 @@ What CoreLib needed beyond `basic.dll`:
 - **`decode_uint_with_len`** reads the byte order `encode_int` writes. The extra-method table's keys had decoded as
   garbage, and a runtime-invoke wrapper lookup returned another method's code: a hang as `AppContext.Setup` was called.
 
+### AvaloniaBench ahead of time
+
+AvaloniaBench, Avalonia.Base, Avalonia.Controls, Avalonia.Skia, SkiaSharp, System.Linq, System.Collections and
+CoreLib AOT, linked into the bench title: its 7 scenes pass in Xenia, and the JIT pool falls from 5944 KB (all JIT)
+to 2624 KB. Most of what was left (2681 of 2975 methods not in an image) was generic code over value types
+(`AvaloniaProperty<double>`, `ArrayPool<char>`), which plain AOT leaves to the JIT.
+
+`--aot=hybrid` compiles those instances. On PowerPC it now does so without gsharedvt and partial sharing, which the
+backend can't do (an `OP_LDADDR` assert). As it is, hybrid also adds every method of every generic class it meets,
+each image its own copy: 980 MB of assembly text for those seven assemblies. With `MONO_XSDK_AOT_INSTANCES=calls` it
+adds only the instances compiled code calls, `MONO_XSDK_AOT_INSTANCE_DEPTH` calls deep (3 used): Avalonia.Base's
+image is 72 MB of text instead of 55 MB plain or 372 MB full hybrid. Compile with
+`Aot-Compile.ps1 -Options hybrid -Env MONO_XSDK_AOT_INSTANCES=calls,MONO_XSDK_AOT_INSTANCE_DEPTH=3`. CoreLib still
+compiles plain: hybrid stops on `mini-codegen.c:841` (`i == sel`) in one of its instances, not yet found.
+
+With those images the JIT pool is 1792 KB and 1453 methods miss the images. The method table had been a column of
+`bl <method>`, which reaches 32 MB and no longer did; it is a table of pointers now on xsdk (the title is linked
+statically). Xenia's timings of AOT against JIT code mean little (it translates the two differently); the devkit
+decides.
+
 Debugging a hang like that one: `env:XSDK_STDOUT_UNBUFFERED=1` in `app.txt` (nothing lost in `default.log`), a first
 line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only the first n AOT methods are used), and
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest

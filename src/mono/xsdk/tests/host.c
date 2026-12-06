@@ -121,7 +121,8 @@ static int app_arguments(char **argv, int *regression)
 		if (strncmp(line, "env:", 4) == 0)
 			putenv(strdup(line + 4));
 		else if (line[0])
-			argv[argc++] = *regression ? app_path(line) : strdup(line);
+			// More driver options ("--verbose") pass as they are; the driver's other arguments are files here.
+			argv[argc++] = *regression && strncmp(line, "--", 2) != 0 ? app_path(line) : strdup(line);
 	}
 	if (file)
 		fclose(file);

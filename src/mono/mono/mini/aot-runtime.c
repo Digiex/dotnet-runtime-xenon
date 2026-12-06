@@ -1768,6 +1768,10 @@ get_call_table_entry (void *table, int index, int entry_size)
 #elif defined(TARGET_X86) || defined(TARGET_AMD64)
 	/* The callee expects an ip which points after the call */
 	return mono_arch_get_call_target ((guint8*)table + (index * 5) + 5);
+#elif defined(TARGET_XSDK)
+	/* A table of pointers on the Xbox 360 (arch_emit_label_address ()) */
+	g_assert (entry_size == sizeof (gpointer));
+	return ((char **)table) [index];
 #elif defined(TARGET_POWERPC) && !defined(TARGET_POWERPC64)
 	/* bl <label> (arch_emit_direct_call): opcode 18, a signed 26-bit word offset, AA clear, LK set */
 	guint32 *ins_addr = (guint32 *)table + index;
