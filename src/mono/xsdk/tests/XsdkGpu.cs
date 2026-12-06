@@ -47,6 +47,7 @@ public sealed unsafe class XsdkGpu : ISkiaGpu, IPlatformGraphics
     [DllImport("__Internal")] static extern int xenon_gpu_present(int index);
     [DllImport("__Internal")] static extern void xenon_gpu_wait_vblank();
     [DllImport("__Internal")] static extern void xenon_gpu_shader_counts(uint* counts);
+    [DllImport("__Internal")] static extern void xenon_gpu_present_stats(uint* counts);
 
     const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
     const uint VkApiVersion10 = 1u << 22;
@@ -57,6 +58,7 @@ public sealed unsafe class XsdkGpu : ISkiaGpu, IPlatformGraphics
     // images are only drawn into, but a capture copies one out, which vulkan4xenon allows.
     const uint VkImageUsage = 0x10 | 0x1 | 0x2;
     const uint VkQueueFamilyIgnored = ~0u;
+    const long ResourceCacheBytes = 64L << 20;
 
     readonly object gate = new();
     readonly Dictionary<ulong, SKSurface> surfaces = new();
@@ -93,6 +95,9 @@ public sealed unsafe class XsdkGpu : ISkiaGpu, IPlatformGraphics
         };
         GrContext = GRContext.CreateVulkan(backend, new GRContextOptions { AvoidStencilBuffers = true })
             ?? throw new InvalidOperationException("GRContext.CreateVulkan failed");
+        // Skia's default budget for cached textures and buffers is 256 MB, half the console's memory: covers and layers
+        // past this are dropped and uploaded again when drawn.
+        GrContext.SetResourceCacheLimit(ResourceCacheBytes);
     }
 
     static nint Proc(string name, nint instance, nint device)
@@ -126,6 +131,15 @@ public sealed unsafe class XsdkGpu : ISkiaGpu, IPlatformGraphics
         uint* counts = stackalloc uint[2];
         xenon_gpu_shader_counts(counts);
         return (counts[0], counts[1]);
+    }
+
+    // The display's counts since the start (xsdk's): vblanks, frames flipped onto the screen, and vblanks that showed
+    // the last frame again.
+    public (uint Vblanks, uint Flips, uint Missed) PresentStats()
+    {
+        uint* counts = stackalloc uint[3];
+        xenon_gpu_present_stats(counts);
+        return (counts[0], counts[1], counts[2]);
     }
 
     // IPlatformGraphics: one context, shared by every window (there's one).

@@ -1092,6 +1092,11 @@ public static class AvaloniaBench
             scene?.Animate?.Invoke(root, cancel.Token);
             Console.WriteLine(table ? "results screen" : $"scene {scene.Name}: {scene.What}");
             int[] gcs = { GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2) };
+#if XSDK_GPU
+            // A frame that changes nothing presents nothing: what was shown, besides the loop's passes.
+            int presentedAtStart = screen.Frames;
+            (uint Vblanks, uint Flips, uint Missed) displayAtStart = gpu.PresentStats();
+#endif
             long loadRounds = BackgroundLoad.Rounds;
             var sceneClock = Stopwatch.StartNew();
             double last = clock.Elapsed.TotalMilliseconds;
@@ -1246,6 +1251,12 @@ public static class AvaloniaBench
                 ? $"; background {BackgroundLoad.Kind} {(BackgroundLoad.Rounds - loadRounds) / result.Seconds:F1} rounds/s"
                 : "";
             Console.WriteLine($"  frames over 33.3 ms: {over33}, over 50 ms: {over50}{load}");
+#if XSDK_GPU
+            (uint Vblanks, uint Flips, uint Missed) displayNow = gpu.PresentStats();
+            Console.WriteLine($"  presented {screen.Frames - presentedAtStart} frames ({(screen.Frames - presentedAtStart) / result.Seconds:F1} a second); " +
+                $"display: {displayNow.Vblanks - displayAtStart.Vblanks} vblanks, {displayNow.Flips - displayAtStart.Flips} flips, " +
+                $"{displayNow.Missed - displayAtStart.Missed} showing the last frame again");
+#endif
             if (scene.Report?.Invoke() is string report)
                 Console.WriteLine($"  {report}");
             recent.Clear();

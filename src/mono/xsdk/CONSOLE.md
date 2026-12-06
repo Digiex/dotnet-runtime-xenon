@@ -1134,28 +1134,39 @@ AvaloniaBench built with `XSDK_GPU` (BUILDING.md) draws through Ganesh on the co
 - **Pacing.** A frame that changes nothing draws nothing. So the bench waits for a vblank once a frame
   (`xenon_gpu_wait_vblank`, from xsdk's vblank count), past the one it last waited for. Otherwise empty frames run
   unthrottled. A present alone doesn't pace frames, as it returns at once while a swapchain image is free.
+- **Not yet run:** `xenon_gpu_open` without a display (Xenia), which draws into a texture and presents nothing.
 
-Results on the devkit, the same build with and without `XSDK_GPU` (`dk-benchgpu6`, `dk-benchcpu1`, 2026-12-06, 8 s
-a scene, the shader cache warm):
+Skia's resource cache is held to 64 MB (`SetResourceCacheLimit`): its default, 256 MB, is half the console's memory.
+The bench prints, for each scene on the GPU, the frames presented and xsdk's flips beside its loop's passes, as a
+frame that changes nothing presents nothing.
 
-| Scene | CPU fps | GPU fps | Render, CPU / GPU (ms a frame) |
+Results on the devkit, the same build with and without `XSDK_GPU`, the shader cache warm. The CPU column is from
+`dk-benchcpu1` (8 s a scene) and `dk-benchcpu2` (tiles, 15 s). The GPU column is from `dk-benchgpu7` (15 s a scene),
+with the frames presented a second beside it. Both tiles runs have the covers (`game:\covers`):
+
+| Scene | CPU fps | GPU fps (presented) | Render, CPU / GPU (ms a frame) |
 |---|---|---|---|
-| spin | 57.2 | 56.7 | 6.7 / 2.5 |
-| slide | 41.6 | 57.4 | 21.3 / 4.9 |
-| fade | 51.3 | 57.7 | 17.1 / 2.0 |
-| scroll | 39.9 | 51.7 | 20.2 / 8.0 |
-| full | 33.4 | 57.4 | 27.0 / 1.8 |
-| dots | 34.5 | 43.2 | 26.9 / 14.6 |
-| tiles | 22.5 | 56.0 | 37.5 / 6.7 |
+| spin | 57.2 | 58.1 (58.1) | 6.7 / 2.5 |
+| slide | 41.6 | 58.7 (58.7) | 21.3 / 5.1 |
+| fade | 51.3 | 58.8 (57.9) | 17.1 / 2.3 |
+| scroll | 39.9 | 55.5 (55.6) | 20.2 / 8.0 |
+| full | 33.4 | 58.5 (58.6) | 27.0 / 1.8 |
+| dots | 34.5 | 43.7 (43.7) | 26.9 / 14.6 |
+| **tiles, as Silverdash draws it** | **9.6** | **46.3 (44.2)** | 94.4 / 9.0 |
 
-The render is now a few milliseconds where it was most of the frame. Skia's flush and submit add 0.6 to 2.3 ms, and
-there's no copy into the display's texture (1.3 to 1.6 ms on the CPU path). Most scenes reach the display's rate.
-What's left is managed:
-- **dots:** the UI thread's jobs take 17.6 ms a frame (120 animations).
-- **dots render:** 14.6 ms a frame is still the render thread walking the scene, not drawing.
-- **First frames:** a scene's first frame is its first layout and the JIT, 3.8 s for the static scene's controls and
-  0.7 s for the scroll scene's 300 rows. They're the same on both paths: AOT is what removes them.
+Silverlight on the console drew the tiles at 75 ms a frame, and 29 ms with `BitmapCache` (TileGrid's comment above).
+On the GPU the shelf takes 9 ms to render and 4.6 ms of Skia's flush and submit, which includes each new tile's cover
+upload. Its frames' 95th percentile is 41 ms: a step that makes a column of tiles also decodes and uploads their
+covers.
 
-The first frames before the warm runs (`dk-benchgpu2`): xost made 37 shaders, and one fragment shader of the spin
-scene's turning squares was refused for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one
-multiply-add (`test_fma.py`).
+The render is now a few milliseconds where it was most of the frame. There's no copy into the display's texture any
+more (1.3 to 1.6 ms on the CPU path). Most scenes reach the display's rate. What's left:
+- **dots:** the UI thread's jobs take 18 ms a frame (120 animations), and the render 14.6 ms. Whether that render is
+  drawing or the compositor's own work hasn't been profiled.
+- **First frames:** a scene's first frame is its first layout and the JIT. That's 3.8 s for the static scene's
+  controls and 0.7 s for the scroll scene's 300 rows. They're the same on both paths (`dk-benchcpu1`: 3.7 s), so AOT
+  is what removes them, not the GPU.
+
+GPU and CPU captures of the same scenes match, but for the animations' phase and the HUD. The two runs before the warm
+ones (`dk-benchgpu2`) had xost make 37 shaders, and one fragment shader of the spin scene's turning squares was refused
+for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one multiply-add (`test_fma.py`).

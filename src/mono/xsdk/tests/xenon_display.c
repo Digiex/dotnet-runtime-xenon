@@ -948,6 +948,18 @@ int xenon_gpu_present(int index)
 	return ok("vkQueuePresentKHR", result) ? VK_SUCCESS : result;
 }
 
+// xsdk's display counts since the title started: vblanks, frames flipped onto the screen, and vblanks that showed the
+// last frame again because none was ready.
+void xenon_gpu_present_stats(uint32_t *counts)
+{
+	XsdkPresentStats stats = { 0 };
+	if (display.swapchain)
+		xsdk_present_stats(&stats);
+	counts[0] = stats.vblanks;
+	counts[1] = stats.flips;
+	counts[2] = stats.missed;
+}
+
 // How many shaders vulkan4xenon has compiled, and read back from its cache, since the title started.
 void xenon_gpu_shader_counts(uint32_t *counts)
 {
@@ -1044,6 +1056,7 @@ int mono_test_register(void)
 		{ "xenon_gpu_present", (void *)xenon_gpu_present },
 		{ "xenon_gpu_wait_vblank", (void *)xenon_gpu_wait_vblank },
 		{ "xenon_gpu_shader_counts", (void *)xenon_gpu_shader_counts },
+		{ "xenon_gpu_present_stats", (void *)xenon_gpu_present_stats },
 		{ "xenon_pad_buttons", (void *)xenon_pad_buttons },
 		{ "xenon_thread_move", (void *)xenon_thread_move },
 	};
