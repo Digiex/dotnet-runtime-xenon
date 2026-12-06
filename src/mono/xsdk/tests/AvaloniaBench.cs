@@ -634,6 +634,9 @@ public static class AvaloniaBench
         Silverdash.Controls.TileGrid grid;
         TopLevel window;
         int invoked, edges;
+        // grid-pad: polls, the ones the controller answered, and its last state.
+        int polls, reads;
+        GamePadState read;
 
         public CoverGrid(bool scripted) => this.scripted = scripted;
 
@@ -706,8 +709,14 @@ public static class AvaloniaBench
             GamePadState state;
             if (scripted)
                 state = Script(t);
-            else if (!GamePadInput.ReadController(out state))
-                return;
+            else
+            {
+                polls++;
+                if (!GamePadInput.ReadController(out state))
+                    return;
+                reads++;
+                read = state;
+            }
             pad.Update(state, window, Environment.TickCount64);
         }
 
@@ -715,7 +724,9 @@ public static class AvaloniaBench
             $"focused {grid.HasFocus}, at {grid.SelectedIndex}; {grid.Scrolls} scrolls, tiles made {Silverdash.Controls.TileGrid.TilesMade} " +
             $"({Silverdash.Controls.TileGrid.TileMakingMs} ms), {grid.RealizedTiles} on the surface; pad: {pad.ButtonsDown} downs, " +
             $"{pad.Repeats} repeats, {pad.StickMoves} stick, {pad.TriggerMoves} trigger events; {invoked} invoked, {edges} edges; " +
-            $"covers asked {Covers.Asked}, kept {Covers.Hits}, decoded {Covers.Decoded}";
+            $"covers asked {Covers.Asked}, kept {Covers.Hits}, decoded {Covers.Decoded}" +
+            (scripted ? "" : $"; controller answered {reads} of {polls} polls, last buttons 0x{read.Buttons:X4}, " +
+                $"triggers {read.LeftTrigger}/{read.RightTrigger}, sticks {read.LeftX},{read.LeftY} {read.RightX},{read.RightY}");
 
         public Control Create(object item)
         {

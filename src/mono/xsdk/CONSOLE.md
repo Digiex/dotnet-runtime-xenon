@@ -1185,23 +1185,39 @@ for the controller, in a 12-second round:
 `grid-pad` takes the console's controller instead: A doesn't skip it, BACK ends the run. Unlike `tiles`, whose
 selection steps every 180 ms throughout, the script has pauses, pages and moves that don't scroll.
 
-On the devkit, through the GPU, 15 s (`dk-grid1`):
+On the devkit, through the GPU, 15 s:
+- `dk-grid1`: `tiles`, then `grid`, in one run;
+- `dk-gridload1`: `grid` alone under `env:BENCH_LOAD=alloc-reuse`, the catalogue load of "UI under background load".
 
-| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Jobs / render / Skia's flush ms |
-|---|---|---|---|---|
-| `tiles` | 44.5 | 43.5 | 21.9 / 40.4 / 675 | 4.0 / 9.4 / 4.7 |
-| `grid` | 49.7 | 32.3 | 19.7 / 33.2 / 196 | 3.1 / 5.9 / 2.8 |
+| Scene | Loop fps | Presented a second | Mean / 95% / max ms | Over 33 / 50 ms | Jobs / render / Skia's flush ms |
+|---|---|---|---|---|---|
+| `tiles` | 44.5 | 43.5 | 21.9 / 40.4 / 675 | 86 / 8 | 4.0 / 9.4 / 4.7 |
+| `grid` | 49.7 | 32.3 | 19.7 / 33.2 / 196 | 38 / 17 | 3.1 / 5.9 / 2.8 |
+| `grid`, background load (108 rounds/s) | 42.2 | 26.7 | 23.1 / 39.8 / 815 | 51 / 21 | 4.6 / 6.7 / 3.6 |
 
-In `grid`:
+How to read it:
+- The two scenes aren't the same work. A frame that changes nothing presents nothing, and `grid`'s script has pauses
+  and moves that don't scroll. So a third of its loop passes present nothing, and its fps and its means of each part
+  count those idle passes too. They're lower than a moving frame's, and not comparable with `tiles`'.
+- In the run alone, `grid`'s max is the scene's first frame: the JIT and the first layout, 748 to 815 ms. In
+  `dk-grid1`, `tiles` ran before it and took that frame.
+- What the other slow frames (over 50 ms) are hasn't been profiled. The likely ones are an RT page, which makes a
+  screen of tiles in one frame and asks for their covers, and a column scrolled in.
+
+The scene itself, in `dk-grid1`:
 - The grid kept focus.
 - The pad's events: 5 downs, 35 repeats, 180 stick moves and 2 trigger moves.
 - The selection went from 0 to 86 by 70 scrolls, with A invoking once.
-- 218 tiles were made, in 251 ms in all, and 18 are on the surface at a time. The covers' cache gave 84 and the thread
+- 218 tiles were made, in 251 ms in all, with 18 on the surface at a time. The covers' cache gave 84 and the thread
   decoded 134.
+- Under the load, the same script ended at 92 with 68 scrolls: the repeats are timed, so the moves differ a little
+  with the frame times.
+- The capture shows the selection on title 86, grown, with its frame, and the margin column clipped at the view's edge.
 
-A frame that changes nothing presents nothing, so the presented rate counts only the frames that moved.
-- 38 frames took over 33 ms and 17 over 50 ms: frames that make a column of tiles and ask for their covers.
-- The capture shows the selection on title 86, grown, with its frame, and the margin column clipped at the view's
-  edge.
-- The same scene runs on the PC build (`BENCH_PC`), focused, with the same event counts but for the sticks, which
-  are polled every pass of an unpaced loop there.
+The same scene runs on the PC build (`BENCH_PC`), focused, with the same button and trigger event counts. Its stick
+counts differ, as the PC's unpaced loop polls the stick on every pass.
+
+`grid-pad`, 6 s on the devkit (`dk-gridpad1`), read the console's controller through `xenon_pad_state`:
+- The controller answered all 300 polls.
+- 4 presses during the run moved the selection 4 columns.
+- The left stick rests at -7807,503: just inside XInput's dead zone of 7849, so it raised nothing.

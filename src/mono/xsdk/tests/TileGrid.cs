@@ -5,6 +5,7 @@
 //   Storyboard begun again.
 // - The viewport Canvas is as big as the grid (Bounds), and the surface on it as big as its tiles. A Canvas lays its
 //   children out at their Left and Top, so the surface stays at 0,0 however wide it is.
+// - A scroll starts from where the surface is now, mid-scroll or not, rather than from the last scroll's target.
 // - Focus is Avalonia's: Focusable, and IsFocused's changes.
 // - UiIdle runs on a DispatcherTimer each 16 ms at Background priority, in place of CompositionTarget.Rendering.
 // - Tiles are kept as bitmaps while the grid scrolls only when Motion.CacheWhileScrolling says so: drawn on the GPU

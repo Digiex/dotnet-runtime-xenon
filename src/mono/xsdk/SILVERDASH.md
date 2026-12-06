@@ -46,6 +46,13 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
    centres such a child when its alignment is Stretch, so it needs Left and Top.
    **Ported:** `tests/TileGrid.cs`, with the parts of `Motion` and `UiIdle` it uses (namespace `Silverdash.Controls`).
    Its head comment lists what differs from Silverdash's.
+   Run so far (the `grid` scene): horizontal, two lines, with focus, the D-pad, the stick, the triggers and A.
+   Not run yet:
+   - a vertical list with `TileWidth = 0`, which most pages use;
+   - new `Items` reusing tiles by `TileKey`;
+   - `ShowItems`;
+   - `EdgeReached`;
+   - focus moving away from the grid.
 2. **Input.** Silverdash takes the Xbox runtime's routed events `GamePadButtonDown`, `GamePadThumbStickMoved` and
    `GamePadTriggerMoved`, delivered to the focused control. XsdkPlatform turns the controller into keys today
    (AvaloniaXenon maps the D-pad to Tab and Shift+Tab). A port wants the same three events as Avalonia routed events,
@@ -55,8 +62,10 @@ raise plain C# events. The tiles come from C# factories (`ITileTemplate`) that r
    `ThumbStickMovedEvent`, `TriggerMovedEvent`), taken with `AddHandler`, with Silverlight's argument names. Its
    `GamePadInput` turns a state polled once a frame into them on the focused element. Polled from the console's
    controller, the state comes from `xenon_pad_state` (`tests/xenon_display.c`). A held D-pad direction repeats its
-   down after 400 ms, then every 180 ms. Whether Silverlight's runtime repeated it isn't known; TileGrid has no D-pad
-   repeat of its own, so it's assumed.
+   down after 400 ms, then every 180 ms. Silverlight's runtime repeated it too; Silverdash has no repeat of its own.
+   Its hub's edge cooldown (`HubPage.OnModuleEdge`) is there so that "holding the D-pad" runs to a shelf's end and
+   stops, and its debug server presses a button again and again "as a held button repeats" (`UiCommands`). The
+   runtime's own timings aren't known; 400 and 180 ms are this port's.
 3. **Pages and navigation.** 16 `XboxApplicationPage`s in an `XboxApplicationFrame`, navigated by URI with query
    strings, recreated on each visit, with B as back and custom transitions (`Microsoft.Xbox.Transitions`). The
    navigation already goes through one place (`DashboardContext.Navigate`). Under Avalonia: a ContentControl and a
