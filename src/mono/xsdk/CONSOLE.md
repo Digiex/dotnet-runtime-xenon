@@ -1034,14 +1034,31 @@ Of the 50 modules, 17 compiled at first: every vertex shader was refused. SkSL a
 `sk_Position = float4(sk_Position.xy * sk_RTAdjust.xz + sk_Position.ww * sk_RTAdjust.yw, 0, sk_Position.w)` to each
 vertex shader's main, which reads `gl_Position` back after storing it, and xost kept only the last store. xsdk's
 branch `xost-position-readback` has a load read the store before it in the same block (its test runs Skia's shader on
-xost's simulator and checks the exported position); with it **38 of 50 compile**. The rest:
-- the text vertex shaders (2): their glyph coordinates are `ushort2` converted to float (`OpConvertUToF`). Skia
-  declares them `float2` when its caps say integers aren't supported, which also keeps integers out of other shaders;
-  the vertex format then needs to be `R16G16_USCALED`, which vulkan4xenon reads, rather than `R16G16_UINT`.
-- the blurred shadow (6 of its programs): loops of a shape xost refuses, and `gl_FragCoord.zw`;
-- the path (2): Ganesh's tessellating path renderer; with the GPU path renderers off, paths are drawn as masks on the
-  CPU and uploaded.
+xost's simulator and checks the exported position); with it 38 of 50 compiled. The rest, and how each went:
+- the text vertex shaders (2): their glyph coordinates are `ushort2` converted to float (`OpConvertUToF`). The
+  patch (`SK_VK_XENOS_CAPS`, which `__XSDK__` implies) has `GrVkCaps` say integers aren't supported, so Skia declares
+  them `float2`, and has `GrVkPipeline` fetch such an attribute as `R16G16_USCALED`, which vulkan4xenon reads.
+- the path (2): Ganesh's tessellating path renderer. `GrContextOptions::fDisableTessellationPathRenderer` turns it
+  off (the console's context must set it too); paths are then triangulated or drawn as CPU masks.
+- the Gaussian blur (Avalonia's box shadows; 4): a loop to a constant `kMaxLoopLimit`, which xost lowers only to a
+  uniform bound, and `float2 clampedCoord; clampedCoord.x = ...;`, a local stored in parts before any whole value.
+  The patch writes the blur kernel's taps out (`BlurUtils.cpp`, the loop's count is known when the SkSL is made), and
+  xsdk's xost now starts such a local vector as zeros (`xsc_unroll.c`, `zero_vector`).
+- the rounded-rectangle blur (1): `sk_FragCoord` is built as `float4(x, flipped y, gl_FragCoord.zw)`, and xost has
+  no depth for `zw`. The patch builds it from four scalars with z 0 and w 1 (`SkSLSPIRVCodeGenerator.cpp`); Ganesh
+  reads only xy, but for the coverage of quads drawn in perspective, which then takes w as 1.
 
-Still to find out before Ganesh is worth bringing over: what else vulkan4xenon would refuse (formats, attachments,
-limits; lavapipe offers far more), whether Ganesh draws right on a big-endian CPU, xost's compile times on the console,
-and the CPU's cost a frame with the GPU drawing.
+Skia's questions about the device are now answered by vulkan4xenon's own code built for the PC (`build_v4x_host.sh`,
+its properties, limits, features, formats and image formats, `v4x_shims.c`), and the probe logs every create call
+vulkan4xenon would refuse (vertex formats, render pass attachments, image formats and sizes, descriptor types, push
+constants over 128 bytes, buffer views, compare and anisotropic samplers). What it refused: every render target asks
+for input-attachment usage, and Skia makes a descriptor set layout of input attachments; vulkan4xenon has none. The
+patch leaves both out (`GrVkGpu.cpp`, `GrVkImage.cpp`, `GrVkCaps.cpp`, `GrVkResourceProvider.cpp`), and Skia then
+reads a destination it blends with by copying it.
+
+With all of it, **all 46 modules compile and nothing is refused** (`skia-xsdk.patch`, xsdk's `xost-position-readback`
+branch). The probe also dumps the SkSL of each pipeline (`sksl_NNN.txt`, through Skia's persistent cache) to see
+what a refused module was. `build_skia.sh` builds Ganesh on Vulkan for the console with `SKIA_GPU=vulkan`.
+
+Still to find out on the console: whether Ganesh draws right on a big-endian CPU (vertex colours, uniforms), xost's
+compile times there, and the CPU's cost a frame with the GPU drawing.

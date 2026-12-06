@@ -1,6 +1,8 @@
 // Draws what AvaloniaBench's scenes draw through Skia's Ganesh on Vulkan (lavapipe), at Vulkan 1.0 with no device
 // features or extensions, as vulkan4xenon offers, and writes every SPIR-V module Skia makes to <out>/NNN.spv, so that
-// xost can be tried on each. Usage: probe <out folder>.
+// xost can be tried on each. Skia's questions about the device (properties, limits, features, formats) are answered by
+// vulkan4xenon's own code built for the PC (build_v4x_host.sh), and every create call vulkan4xenon would refuse is
+// logged as "REFUSED". Usage: probe <out folder>.
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,7 @@
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
 #include "include/effects/SkGradientShader.h"
+#include "include/gpu/GrContextOptions.h"
 #include "include/gpu/GrDirectContext.h"
 #include "include/gpu/ganesh/SkImageGanesh.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
@@ -32,9 +35,141 @@
 #include "include/gpu/vk/VulkanMemoryAllocator.h"
 #include "include/ports/SkFontMgr_directory.h"
 
+extern "C" {
+// vulkan4xenon's answers (v4x_rename.h, v4x_shims.c).
+void VKAPI_CALL v4x_GetPhysicalDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+void VKAPI_CALL v4x_GetPhysicalDeviceFeatures(VkPhysicalDevice, VkPhysicalDeviceFeatures*);
+void VKAPI_CALL v4x_GetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties*);
+VkResult VKAPI_CALL v4x_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling,
+                                                               VkImageUsageFlags, VkImageCreateFlags,
+                                                               VkImageFormatProperties*);
+VkResult VKAPI_CALL v4x_EnumerateDeviceExtensionProperties(VkPhysicalDevice, const char*, uint32_t*,
+                                                           VkExtensionProperties*);
+bool v4x_attachment_format(VkFormat);
+bool v4x_probe_vertex_format(VkFormat);
+}
+
+static int gRefused;
+#define REFUSE(...) (gRefused++, printf("REFUSED " __VA_ARGS__), putchar('\n'))
+
+static PFN_vkCreateGraphicsPipelines gRealCreateGraphicsPipelines;
+static PFN_vkCreateRenderPass gRealCreateRenderPass;
+static PFN_vkCreateImage gRealCreateImage;
+static PFN_vkCreateDescriptorSetLayout gRealCreateDescriptorSetLayout;
+static PFN_vkCreatePipelineLayout gRealCreatePipelineLayout;
+static PFN_vkCreateBufferView gRealCreateBufferView;
+static PFN_vkCreateSampler gRealCreateSampler;
+
+static VkResult VKAPI_CALL CheckGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                  const VkGraphicsPipelineCreateInfo* infos,
+                                                  const VkAllocationCallbacks* alloc, VkPipeline* pipelines) {
+    for (uint32_t i = 0; i < count; i++) {
+        const VkPipelineVertexInputStateCreateInfo* v = infos[i].pVertexInputState;
+        for (uint32_t a = 0; v && a < v->vertexAttributeDescriptionCount; a++)
+            if (!v4x_probe_vertex_format(v->pVertexAttributeDescriptions[a].format))
+                REFUSE("pipeline: vertex attribute %u format %d", a, v->pVertexAttributeDescriptions[a].format);
+        const VkPipelineInputAssemblyStateCreateInfo* ia = infos[i].pInputAssemblyState;
+        if (ia && ia->primitiveRestartEnable) REFUSE("pipeline: primitive restart");
+        const VkPipelineColorBlendStateCreateInfo* cb = infos[i].pColorBlendState;
+        if (cb && cb->logicOpEnable) REFUSE("pipeline: logic op");
+        for (uint32_t a = 0; cb && a < cb->attachmentCount; a++) {
+            const VkPipelineColorBlendAttachmentState& b = cb->pAttachments[a];
+            if (b.blendEnable && (b.srcColorBlendFactor >= VK_BLEND_FACTOR_SRC1_COLOR ||
+                                  b.dstColorBlendFactor >= VK_BLEND_FACTOR_SRC1_COLOR ||
+                                  b.srcAlphaBlendFactor >= VK_BLEND_FACTOR_SRC1_COLOR ||
+                                  b.dstAlphaBlendFactor >= VK_BLEND_FACTOR_SRC1_COLOR))
+                REFUSE("pipeline: dual-source blend");
+        }
+        const VkPipelineMultisampleStateCreateInfo* ms = infos[i].pMultisampleState;
+        if (ms && ms->sampleShadingEnable) REFUSE("pipeline: sample shading");
+    }
+    return gRealCreateGraphicsPipelines(device, cache, count, infos, alloc, pipelines);
+}
+
+static VkResult VKAPI_CALL CheckRenderPass(VkDevice device, const VkRenderPassCreateInfo* info,
+                                           const VkAllocationCallbacks* alloc, VkRenderPass* pass) {
+    for (uint32_t a = 0; a < info->attachmentCount; a++) {
+        VkFormat f = info->pAttachments[a].format;
+        if (f != VK_FORMAT_D24_UNORM_S8_UINT && !v4x_attachment_format(f))
+            REFUSE("render pass: attachment %u format %d", a, f);
+    }
+    for (uint32_t s = 0; s < info->subpassCount; s++) {
+        const VkSubpassDescription& d = info->pSubpasses[s];
+        if (d.inputAttachmentCount) REFUSE("render pass: input attachments");
+        if (d.pResolveAttachments) REFUSE("render pass: resolve attachments");
+        for (uint32_t c = 0; c < d.colorAttachmentCount; c++)
+            if (d.pColorAttachments[c].attachment == VK_ATTACHMENT_UNUSED) REFUSE("render pass: unused colour slot");
+    }
+    if (info->subpassCount > 1) REFUSE("render pass: %u subpasses", info->subpassCount);
+    return gRealCreateRenderPass(device, info, alloc, pass);
+}
+
+static VkResult VKAPI_CALL CheckImage(VkDevice device, const VkImageCreateInfo* info,
+                                      const VkAllocationCallbacks* alloc, VkImage* image) {
+    VkImageFormatProperties props;
+    if (v4x_GetPhysicalDeviceImageFormatProperties(VK_NULL_HANDLE, info->format, info->imageType, info->tiling,
+                                                   info->usage, info->flags, &props) != VK_SUCCESS)
+        REFUSE("image: format %d tiling %d usage 0x%x", info->format, info->tiling, info->usage);
+    else if (info->extent.width > props.maxExtent.width || info->extent.height > props.maxExtent.height ||
+             info->mipLevels > props.maxMipLevels || !(info->samples & props.sampleCounts))
+        REFUSE("image: %ux%u, %u levels, %d samples of format %d", info->extent.width, info->extent.height,
+               info->mipLevels, info->samples, info->format);
+    return gRealCreateImage(device, info, alloc, image);
+}
+
+static VkResult VKAPI_CALL CheckDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* info,
+                                                    const VkAllocationCallbacks* alloc,
+                                                    VkDescriptorSetLayout* layout) {
+    for (uint32_t b = 0; b < info->bindingCount; b++) {
+        VkDescriptorType t = info->pBindings[b].descriptorType;
+        if (t != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && t != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+            t != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            REFUSE("descriptor set layout: binding %u type %d", info->pBindings[b].binding, t);
+        if (info->pBindings[b].pImmutableSamplers) printf("note: immutable sampler at binding %u\n", b);
+    }
+    return gRealCreateDescriptorSetLayout(device, info, alloc, layout);
+}
+
+static VkResult VKAPI_CALL CheckPipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info,
+                                               const VkAllocationCallbacks* alloc, VkPipelineLayout* layout) {
+    for (uint32_t r = 0; r < info->pushConstantRangeCount; r++)
+        if (info->pPushConstantRanges[r].offset + info->pPushConstantRanges[r].size > 128)
+            REFUSE("pipeline layout: push constants to %u bytes",
+                   info->pPushConstantRanges[r].offset + info->pPushConstantRanges[r].size);
+    return gRealCreatePipelineLayout(device, info, alloc, layout);
+}
+
+static VkResult VKAPI_CALL CheckBufferView(VkDevice device, const VkBufferViewCreateInfo* info,
+                                          const VkAllocationCallbacks* alloc, VkBufferView* view) {
+    REFUSE("buffer view of format %d", info->format);
+    return gRealCreateBufferView(device, info, alloc, view);
+}
+
+static VkResult VKAPI_CALL CheckSampler(VkDevice device, const VkSamplerCreateInfo* info,
+                                        const VkAllocationCallbacks* alloc, VkSampler* sampler) {
+    if (info->compareEnable) REFUSE("sampler: compare");
+    if (info->anisotropyEnable) REFUSE("sampler: anisotropy");
+    return gRealCreateSampler(device, info, alloc, sampler);
+}
+
+static std::string gOut;
+// Skia's SkSL for each pipeline, as text, to <out>/sksl_NNN.txt (in the order pipelines are made, not the modules').
+class SkSLDump : public GrContextOptions::PersistentCache {
+public:
+    sk_sp<SkData> load(const SkData&) override { return nullptr; }
+    void store(const SkData&, const SkData& data, const SkString&) override {
+        char name[512];
+        snprintf(name, sizeof name, "%s/sksl_%03d.txt", gOut.c_str(), fCount++);
+        if (FILE* f = fopen(name, "wb")) {
+            fwrite(data.data(), 1, data.size(), f);
+            fclose(f);
+        }
+    }
+    int fCount = 0;
+};
+
 static PFN_vkGetInstanceProcAddr gGetInstanceProc;
 static PFN_vkCreateShaderModule gRealCreateShaderModule;
-static std::string gOut;
 static int gModules;
 
 static VkResult VKAPI_CALL DumpShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
@@ -189,6 +324,7 @@ static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, GrDirectContext* ctx, int
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     gOut = argc > 1 ? argv[1] : "spv";
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { puts("no libvulkan"); return 1; }
@@ -231,12 +367,40 @@ int main(int argc, char** argv) {
     backend.fDeviceFeatures = &features;
     backend.fMemoryAllocator = sk_make_sp<SimpleAllocator>(phys, device, vkGetDeviceProcAddr,
                                                            vkGetPhysicalDeviceMemoryProperties);
+#define DPROC(n) gReal##n = (PFN_vk##n)vkGetDeviceProcAddr(device, "vk" #n)
+    DPROC(CreateGraphicsPipelines); DPROC(CreateRenderPass); DPROC(CreateImage); DPROC(CreateDescriptorSetLayout);
+    DPROC(CreatePipelineLayout); DPROC(CreateBufferView); DPROC(CreateSampler);
+#undef DPROC
+    static const struct { const char* name; PFN_vkVoidFunction fn; } kOurs[] = {
+        {"vkCreateShaderModule", (PFN_vkVoidFunction)DumpShaderModule},
+        {"vkCreateGraphicsPipelines", (PFN_vkVoidFunction)CheckGraphicsPipelines},
+        {"vkCreateRenderPass", (PFN_vkVoidFunction)CheckRenderPass},
+        {"vkCreateImage", (PFN_vkVoidFunction)CheckImage},
+        {"vkCreateDescriptorSetLayout", (PFN_vkVoidFunction)CheckDescriptorSetLayout},
+        {"vkCreatePipelineLayout", (PFN_vkVoidFunction)CheckPipelineLayout},
+        {"vkCreateBufferView", (PFN_vkVoidFunction)CheckBufferView},
+        {"vkCreateSampler", (PFN_vkVoidFunction)CheckSampler},
+        {"vkGetPhysicalDeviceProperties", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceProperties},
+        {"vkGetPhysicalDeviceFeatures", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceFeatures},
+        {"vkGetPhysicalDeviceFormatProperties", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceFormatProperties},
+        {"vkGetPhysicalDeviceImageFormatProperties", (PFN_vkVoidFunction)v4x_GetPhysicalDeviceImageFormatProperties},
+        {"vkEnumerateDeviceExtensionProperties", (PFN_vkVoidFunction)v4x_EnumerateDeviceExtensionProperties},
+    };
     backend.fGetProc = [&](const char* name, VkInstance inst, VkDevice dev) -> PFN_vkVoidFunction {
-        if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)DumpShaderModule;
+        for (const auto& o : kOurs)
+            if (!strcmp(name, o.name)) return o.fn;
         if (dev != VK_NULL_HANDLE) return vkGetDeviceProcAddr(dev, name);
         return gGetInstanceProc(inst, name);
     };
-    sk_sp<GrDirectContext> ctx = GrDirectContext::MakeVulkan(backend);
+    VkPhysicalDeviceProperties v4xProps;
+    v4x_GetPhysicalDeviceProperties(phys, &v4xProps);
+    backend.fMaxAPIVersion = v4xProps.apiVersion;
+    GrContextOptions options;
+    SkSLDump sksl;
+    options.fPersistentCache = &sksl;
+    options.fShaderCacheStrategy = GrContextOptions::ShaderCacheStrategy::kSkSL;
+    options.fDisableTessellationPathRenderer = true;  // its shaders don't go through xost (CONSOLE.md)
+    sk_sp<GrDirectContext> ctx = GrDirectContext::MakeVulkan(backend, options);
     if (!ctx) { puts("no Skia context"); return 1; }
     sk_sp<SkFontMgr> fonts = SkFontMgr_New_Custom_Directory("/usr/share/fonts/truetype/dejavu/");
     sk_sp<SkTypeface> face = fonts->legacyMakeTypeface("DejaVu Sans", SkFontStyle());
@@ -249,6 +413,6 @@ int main(int argc, char** argv) {
         ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
         printf("step %d: modules %d..%d\n", step, before, gModules - 1);
     }
-    printf("%d modules\n", gModules);
+    printf("%d modules, %d refusals\n", gModules, gRefused);
     return 0;
 }

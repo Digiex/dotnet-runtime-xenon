@@ -12,6 +12,6 @@ bin/gn gen out/host-vk --args='
   skia_use_system_libjpeg_turbo=false skia_use_system_libpng=false skia_use_system_libwebp=false
   skia_use_system_zlib=false skia_use_dng_sdk=false skia_use_piex=false skia_use_libheif=false
   skia_use_libavif=false skia_use_libjxl_decode=false skia_enable_pdf=false skia_use_xps=false
-  extra_cflags_cc=["-Wno-error","-w"] extra_cflags=["-w"]'
+  extra_cflags_cc=["-Wno-error","-w"] extra_cflags=["-w","-DSK_VK_XENOS_CAPS"]'
 ninja -C out/host-vk skia > ~/build/skia-host-vk.log 2>&1 || { grep -m10 -B2 "error" ~/build/skia-host-vk.log; exit 1; }
 ls -la out/host-vk/libskia.a

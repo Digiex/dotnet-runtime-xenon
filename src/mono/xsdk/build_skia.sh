@@ -1,8 +1,8 @@
 #!/bin/bash
 # Builds SkiaSharp's native halves for the console from mono/skia (the commit SkiaSharp pins in externals/skia):
 # libSkiaSharp.a, Skia's raster backend with SkiaSharp's C API, and libHarfBuzzSharp.a, both static, as a title links
-# them. No GPU backend: Avalonia draws on the CPU and the frame is shown through vulkan4xenon, whose shader compiler
-# (xost) takes a subset of SPIR-V that Ganesh's generated shaders aren't known to fit.
+# them. No GPU backend by default: Avalonia draws on the CPU and the frame is shown through vulkan4xenon. Ganesh on
+# vulkan4xenon (SKIA_GPU=vulkan, below) is being tried: its shaders now go through xost (CONSOLE.md, "The GPU").
 #
 #   XSDK=<xsdk checkout> src/mono/xsdk/build_skia.sh <skia source> [out, default ~/build/skia-xsdk]
 #
@@ -11,9 +11,9 @@
 # each one's commit). skia-xsdk.patch is applied to it: Skia doesn't support big-endian CPUs, and the patch keeps every
 # pixel format's bytes in memory as they are on a little-endian one (BGRA is B, G, R, A at rising addresses), fixing
 # the places that read pixels or colours through integers (SkColor values, the raster pipeline's and skcms's packed
-# loads and stores, the swizzlers), plus build fixes for a GPU-less, dlopen-less target, and a VMX backend for the
-# raster pipeline (CONSOLE.md). Fonts come from game:\fonts\
-# (the custom directory font manager) and from streams, which is how Avalonia loads its own.
+# loads and stores, the swizzlers), plus build fixes for a GPU-less, dlopen-less target, a VMX backend for the
+# raster pipeline, and Ganesh's Vulkan backend kept to what vulkan4xenon and xost take (CONSOLE.md). Fonts come from
+# game:\fonts\ (the custom directory font manager) and from streams, which is how Avalonia loads its own.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -45,6 +45,23 @@ esac
 if [ "${SKIA_SHADOW_MASK_BLUR:-1}" = 0 ]; then
 	simd="$simd"', "-DSK_XSDK_NO_SHADOW_MASK_BLUR"'
 fi
+# SKIA_GPU=vulkan builds Ganesh on Vulkan too (vulkan4xenon; CONSOLE.md, "The GPU"), and only libskia.a, for the GPU probe:
+# SkiaSharp's C API for Ganesh needs the GL backend as well.
+gpu='skia_enable_gpu = false
+skia_enable_ganesh = false
+skia_use_vulkan = false'
+targets="SkiaSharp HarfBuzzSharp"
+case ${SKIA_GPU:-none} in
+	none) ;;
+	vulkan)
+		gpu='skia_enable_gpu = true
+skia_enable_ganesh = true
+skia_use_vulkan = true
+skia_use_vma = false'
+		simd="$simd"', "-DSK_VK_XENOS_CAPS"'
+		targets=skia ;;
+	*) echo "SKIA_GPU is none or vulkan" >&2; exit 1 ;;
+esac
 cflags='"-mcpu=cell", '"$simd"', "-fno-pic", "-mstrict-align", "-I'"$xsdk"'/include", "-DI_ACKNOWLEDGE_SKIA_DOES_NOT_SUPPORT_BIG_ENDIAN", "-DSK_FONT_FILE_PREFIX=\"/game:/fonts/\""'
 mkdir -p "$out"
 cat > "$out/args.gn" << EOF
@@ -57,11 +74,9 @@ target_link = "$gcc/powerpc-xsdk-elf-g++"
 is_official_build = true
 is_static_skiasharp = true
 extra_cflags = [ $cflags ]
-skia_enable_gpu = false
-skia_enable_ganesh = false
+$gpu
 skia_enable_graphite = false
 skia_use_gl = false
-skia_use_vulkan = false
 skia_enable_pdf = false
 skia_enable_svg = false
 skia_enable_tools = false
@@ -90,7 +105,7 @@ skia_use_system_zlib = false
 skia_use_system_harfbuzz = false
 EOF
 "$src/bin/gn" gen "$out" --root="$src"
-ninja -C "$out" SkiaSharp HarfBuzzSharp
+ninja -C "$out" $targets
 
 # The gate: an instruction VMX128 dropped would be an illegal instruction on the console, and GCC emits them for any
 # multiply of integer vectors. Every library is checked (the pipeline is in libskia.a, skcms has vectors of its own).
