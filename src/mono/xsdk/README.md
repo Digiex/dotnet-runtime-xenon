@@ -29,5 +29,26 @@ Everything after that commit (System.Native, the host, AOT, the JIT's later chan
 - **The Xbox 360 ADK:** builds and packages apps, with the native platform (the screen, the GPU and the controller)
   and the Avalonia platform and controls apps run on.
 
+## P/Invoke
+
+A title has no `dlopen`: `mono-xsdk.c` resolves each `DllImport` itself.
+- **`__Internal` and the libraries linked into the title** (System.Native, the crypto shim, SkiaSharp's and
+  HarfBuzzSharp's halves) come from tables the host registers (`mono_xsdk_pinvoke_register`,
+  `mono_xsdk_pinvoke_register_library`).
+- **The console's modules, by ordinal, as Silverlight titles had them:** `[DllImport("xam.xex", EntryPoint = "#714")]`
+  is XAM's export 714, `[DllImport("xboxkrnl.exe", EntryPoint = "#405")]` the kernel's. A module whose name ends in
+  `.xex`, `.exe` or `.dll` is looked up with `XexGetModuleHandle`, and the export with `XexGetProcedureAddress`.
+- **A DLL beside the title** (an xsdk-built `.dll`, such as Https360's) is loaded the first time a `DllImport` names
+  it, with `XexLoadImage("GAME:\<name>", 9)` as Silverlight's runtime loaded one, and stays loaded; a path given as
+  `/dev:/dir/name` is loaded from there. Its base address must be free in a title's process: the console has
+  0x8A000000, 0x8C000000 and 0x8E000000 taken.
+- **A module that isn't there, or won't load, and an ordinal nothing exports** throw `DllNotFoundException` and
+  `EntryPointNotFoundException`. Entry points are `#<ordinal>`, decimal or `0x` hex, and nothing else: Mono asks for
+  `#714W` first for a Unicode import, which misses.
+
+On the devkit (2026-12-06, the JIT): xboxkrnl's `#405` and XAM's calls answered, a missing module and a missing
+ordinal threw, and `https360.dll` loaded from the package and returned its version from `#1`. `unrar360.dll`, built
+at 0x8C000000, was refused with `C0000018` (conflicting addresses) and threw. AOT hasn't run it.
+
 [BUILDING.md](BUILDING.md) says how to build and run it, in Xenia and on a console. [CONSOLE.md](CONSOLE.md) has
 what the console runs found.

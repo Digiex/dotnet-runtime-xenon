@@ -15,6 +15,7 @@
 #include <ifaddrs.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -23,6 +24,7 @@
 
 #include <glib.h>
 #include <xsdk/jit.h>
+#include <xsdk/kernel.h>
 
 #include "mono-xsdk.h"
 
@@ -97,6 +99,102 @@ is_system_native (const char *module)
 
 	return g_str_has_prefix (base, "System.Native") || g_str_has_prefix (base, "libSystem.Native") ||
 		g_str_has_prefix (base, "libmono-native");
+}
+
+enum {
+	/* xboxkrnl.exe's XexLoadImage, which xsdk doesn't import (Silverdash360's AppCommands.cs calls it so). */
+	XEX_LOAD_IMAGE_ORDINAL = 409,
+	/* A DLL (8) into the title's process (1): the console refuses 8 alone from a title (xsdk-built DLLs' notes). */
+	XEX_LOAD_DLL_FLAGS = 9,
+	XEX_PATH_BYTES = 260,
+};
+
+typedef NTSTATUS (*XexLoadImageFunction) (const char *path, uint32_t flags, uint32_t minimum_version, HANDLE *module);
+
+static pthread_mutex_t xex_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * The kernel's path for a module to load: "GAME:\<name>" for a bare name, as Silverlight's runtime loaded a DllImport's
+ * module; a path the title gives as /dev:/dir/name, the form .NET's paths take here (pal_xsdk.c), as dev:\dir\name.
+ */
+static gboolean
+xex_path (const char *module, char *path, size_t path_bytes)
+{
+	const char *at = module [0] == '/' ? module + 1 : module;
+	int written;
+
+	if (strchr (at, ':'))
+		written = snprintf (path, path_bytes, "%s", at);
+	else
+		written = snprintf (path, path_bytes, "GAME:\\%s", module_base (module));
+	if (written < 0 || (size_t)written >= path_bytes)
+		return FALSE;
+	for (char *c = path; *c; c++) {
+		if (*c == '/')
+			*c = '\\';
+	}
+	return TRUE;
+}
+
+/*
+ * A module of the console's, its exports taken by ordinal as Silverlight's runtime let titles take them:
+ * [DllImport("xam.xex", EntryPoint = "#714")] is XAM's export 714 (XamShowMessageBoxUI), the address an import of the
+ * .xex would bind (XexGetProcedureAddress). One already loaded (xam.xex, xboxkrnl.exe) is used as it is; another, a
+ * DLL beside the title such as unrar360.dll, is loaded the first time it's asked for and stays loaded. Only names
+ * ending in ".xex", ".exe" or ".dll" ask the kernel, so Mono's probes for other libraries don't. A module that isn't
+ * there, or that the console won't load (its base address taken: STATUS_CONFLICTING_ADDRESSES), is no module, and the
+ * P/Invoke throws DllNotFoundException rather than calling through nothing.
+ */
+static HANDLE
+xex_module (const char *module)
+{
+	const char *base = module_base (module);
+	size_t length = strlen (base);
+	HANDLE handle = 0;
+	HANDLE kernel = 0;
+	void *load = NULL;
+	char path [XEX_PATH_BYTES];
+	NTSTATUS status;
+
+	if (length < 5 || (g_ascii_strcasecmp (base + length - 4, ".xex") != 0 &&
+	    g_ascii_strcasecmp (base + length - 4, ".exe") != 0 && g_ascii_strcasecmp (base + length - 4, ".dll") != 0))
+		return 0;
+	pthread_mutex_lock (&xex_lock);
+	if (XexGetModuleHandle (base, &handle) != 0 || !handle) {
+		handle = 0;
+		if (xex_path (module, path, sizeof (path)) && XexGetModuleHandle ("xboxkrnl.exe", &kernel) == 0 &&
+		    NT_SUCCESS (XexGetProcedureAddress (kernel, XEX_LOAD_IMAGE_ORDINAL, &load)) && load) {
+			status = ((XexLoadImageFunction)load) (path, XEX_LOAD_DLL_FLAGS, 0, &handle);
+			if (!NT_SUCCESS (status))
+				handle = 0;
+		}
+	}
+	pthread_mutex_unlock (&xex_lock);
+	return handle;
+}
+
+/*
+ * "#<ordinal>", decimal or 0x hex, and nothing after it: Mono asks for "#714W" before "#714" for a Unicode import, and
+ * that must miss rather than take export 714 for a name it doesn't have.
+ */
+static void *
+xex_lookup (const char *module, const char *name)
+{
+	char *end;
+	unsigned long ordinal;
+	HANDLE handle;
+	void *address = NULL;
+
+	if (name [0] != '#' || name [1] < '0' || name [1] > '9')
+		return NULL;
+	errno = 0;
+	ordinal = strtoul (name + 1, &end, 0);
+	if (*end != '\0' || errno != 0 || ordinal == 0 || ordinal > 0xFFFF)
+		return NULL;
+	handle = xex_module (module);
+	if (!handle || !NT_SUCCESS (XexGetProcedureAddress (handle, (uint32_t)ordinal, &address)))
+		return NULL;
+	return address;
 }
 
 /* The C library, by its DllImport name or the one Mono's dllmap gives it (data/config.in): the title's own. */
@@ -192,7 +290,7 @@ mono_xsdk_pinvoke_has_module (const char *module)
 	pthread_mutex_lock (&registry_lock);
 	found = modules && g_hash_table_lookup (modules, module) != NULL;
 	pthread_mutex_unlock (&registry_lock);
-	return found;
+	return found || xex_module (module) != 0;
 }
 
 void *
@@ -217,7 +315,7 @@ mono_xsdk_pinvoke_lookup (const char *module, const char *name)
 		address = g_hash_table_lookup (functions, key);
 	pthread_mutex_unlock (&registry_lock);
 	g_free (key);
-	return address;
+	return address ? address : xex_lookup (module, name);
 }
 
 void *
