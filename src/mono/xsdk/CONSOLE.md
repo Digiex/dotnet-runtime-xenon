@@ -25,7 +25,7 @@ The console raises that exception for `lfs`, `lfd`, `stfs` and `stfd` at an addr
 and its kernel doesn't fix them up, while unaligned integer loads and stores run (xsdk's docs/HARDWARE.md, "Floats at
 any address, milestone 23"). Xenia does the access, so the same title ran there.
 
-The fix (f15237618) is in `mono/mini/memory-access.c`. For xsdk the JIT splits R4 and R8 accesses that the IL marks
+The fix (b642a5f0d) is in `mono/mini/memory-access.c`. For xsdk the JIT splits R4 and R8 accesses that the IL marks
 unaligned into byte copies: the `unaligned.` prefix, `Unsafe.ReadUnaligned` and `Unsafe.WriteUnaligned`. Unaligned
 integer accesses stay single loads and stores. One case is still left: a float at an odd offset in a `Pack=1` struct,
 read with `ldfld`, carries no unaligned flag and still goes through the FPU.
@@ -879,7 +879,7 @@ into further.
   (`run_chunks`, `state` read back as 0x100).
 - A worker is posted only when it has no wake-up pending, so its semaphore can't pile up posts.
 
-Stealing right away, the first version (7a9f1957c), cost the bench about 3 fps with no load (dots 34.5 -> 31.6,
+Stealing right away, the first version (9b3d4152d), cost the bench about 3 fps with no load (dots 34.5 -> 31.6,
 copy 1.5 -> 2.7 ms), even at one chunk per thread. It took chunks from workers that were only waking up. With
 stealing off, or delayed as now, the no-load numbers match the old pool's (old pool rebuilt and rerun the same day:
 slide 41.5, full 34.8, dots 34.5 fps; this pool: slide 40.1, full 34.3, dots 34.4, copy about 1.5 ms).
