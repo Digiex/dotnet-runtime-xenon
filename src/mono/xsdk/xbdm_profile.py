@@ -69,6 +69,7 @@ def fields(line):
 
 
 STACK_SCAN = 0x800
+DEEP_SCAN = 0x2000
 
 
 def kernel(address):
@@ -127,13 +128,15 @@ def sample(args):
                     context = fields(' '.join(x.multiline('getcontext thread=%s control int' % tid)))
                     r1 = int(context['Gpr1'].replace('0q', ''), 16) & 0xffffffff
                     stack = x.memory(r1, STACK_SCAN)
+                    iar, lr = interrupted(stack)
+                    if not iar:  # a wait in the kernel goes deeper than an interrupt
+                        iar, lr = interrupted(stack + x.memory(r1 + STACK_SCAN, DEEP_SCAN - STACK_SCAN))
                 finally:
                     x.command('resume thread=%s' % tid)
             except IOError as e:
                 if 'XBDM closed' in str(e):
                     raise
                 continue  # the thread ended
-            iar, lr = interrupted(stack)
             samples.append([named[tid], iar, lr])
     per = collections.Counter(s[0] for s in samples)
     print('%d samples in %.0f s: %s' % (len(samples), args.seconds, dict(per)))
@@ -143,7 +146,6 @@ def sample(args):
 
 class Symbols:
     def __init__(self, elf, jit_map):
-        self.starts, self.names, self.ends = [], [], []
         entries = []
         if elf:
             wsl = elf.replace('\\', '/')
@@ -161,18 +163,20 @@ class Symbols:
                 parts = line.rstrip('\n').split(' ', 2)
                 if len(parts) == 3:
                     entries.append((int(parts[0], 16), int(parts[1], 16), '[managed] ' + parts[2]))
-        entries.sort()
-        for start, size, name in entries:
-            self.starts.append(start)
-            self.ends.append(start + size)
-            self.names.append(name)
+        # The JIT's code buffers ("[code N]", by MonoProfilerCodeBufferType) hold the methods it names, so a buffer
+        # names an address only where no method does.
+        self.tables = []
+        for wanted in (False, True):
+            table = sorted(e for e in entries if e[2].startswith('[managed] [code') == wanted)
+            self.tables.append(([e[0] for e in table], [e[0] + e[1] for e in table], [e[2] for e in table]))
 
     def name(self, address):
         if 0x80000000 <= address < 0x82000000:
             return '[kernel]'
-        i = bisect.bisect_right(self.starts, address) - 1
-        if i >= 0 and address < self.ends[i]:
-            return self.names[i]
+        for starts, ends, names in self.tables:
+            i = bisect.bisect_right(starts, address) - 1
+            if i >= 0 and address < ends[i]:
+                return names[i]
         return '[0x%08x]' % (address & ~0xfff)
 
 

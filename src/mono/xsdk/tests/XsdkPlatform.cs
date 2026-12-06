@@ -87,7 +87,8 @@ public static class XsdkPlatform
     public sealed class RenderThread
     {
         readonly Thread thread;
-        readonly SemaphoreSlim go = new(0), done = new(0);
+        // Events, not SemaphoreSlims: a SemaphoreSlim spins (Thread.Yield, a kernel call) before it blocks.
+        readonly AutoResetEvent go = new(false), done = new(false);
         readonly Stopwatch part = new();
         readonly int hardwareThread;
         Action<long> after;
@@ -105,17 +106,39 @@ public static class XsdkPlatform
             thread.Start();
         }
 
-        // Starts a render; then after(render microseconds) runs on the render thread.
+        // The batch the UI thread committed last, until the render thread takes it (Avalonia keeps it private).
+        static readonly System.Reflection.FieldInfo pendingBatch = typeof(Compositor).GetField(
+            "_pendingBatch", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        // Starts a render; then after(render microseconds) runs on the render thread. Returns once the render has
+        // taken the batch the UI thread committed: Avalonia's MediaContext commits nothing more while a batch waits,
+        // and hears it was taken through a job it posts. Without the wait, jobs shorter than the render's start ran
+        // before that job came, committed nothing, and every other render had nothing new to draw.
         public void Begin(Action<long> after)
         {
             this.after = after;
-            go.Release();
+            go.Set();
+            if (pendingBatch?.GetValue(Compositor) is Avalonia.Rendering.Composition.Transport.CompositionBatch batch)
+                batch.Processed.Wait(1000);
+        }
+
+        bool finished;
+
+        // Waits for the render Begin started to finish, without End's bookkeeping, for a caller that wants the
+        // render done before it goes on (End then returns at once).
+        public void Finish()
+        {
+            if (!finished)
+                done.WaitOne();
+            finished = true;
         }
 
         // Waits for the render Begin started (and its after); rethrows what either threw.
         public void End()
         {
-            done.Wait();
+            if (!finished)
+                done.WaitOne();
+            finished = false;
             if (failure is Exception e)
             {
                 failure = null;
@@ -129,7 +152,7 @@ public static class XsdkPlatform
                 Console.WriteLine($"render thread: xenon_thread_move({hardwareThread}) failed: 0x{status:X8}");
             for (;;)
             {
-                go.Wait();
+                go.WaitOne();
                 try
                 {
                     part.Restart();
@@ -140,7 +163,7 @@ public static class XsdkPlatform
                 {
                     failure = e;
                 }
-                done.Release();
+                done.Set();
             }
         }
     }

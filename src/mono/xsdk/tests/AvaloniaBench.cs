@@ -34,6 +34,9 @@ public static class AvaloniaBench
     // The render thread's hardware thread (env:BENCH_RENDER_HW=n in app.txt; -1 keeps it on the UI thread's, 0).
     static readonly int RenderHardwareThread =
         int.TryParse(Environment.GetEnvironmentVariable("BENCH_RENDER_HW"), out int hw) ? hw : 1;
+    // Whether the next frame's jobs run while the render thread draws (env:BENCH_OVERLAP=1); by default the UI
+    // thread waits for each render, which measured faster on the devkit (CONSOLE.md).
+    static readonly bool Overlap = Environment.GetEnvironmentVariable("BENCH_OVERLAP") == "1";
     const int OpenedWithDisplay = 0, OpenedWithoutDisplay = 1;
     // xsdk/kernel.h's INPUT_GAMEPAD_* buttons.
     const int Back = 0x0020, A = 0x1000;
@@ -85,6 +88,7 @@ public static class AvaloniaBench
         public readonly List<double> FrameMs = new();
         public double Seconds;
         public long JobsUs, RenderUs, CopyUs, AcquireUs, GpuUs, PresentUs;
+        public int IdleFrames;
         public int Frames => FrameMs.Count;
         public double Fps => Frames / Seconds;
         public double Percentile(double p)
@@ -565,10 +569,12 @@ public static class AvaloniaBench
             hudBox.IsVisible = !table;
             scene?.Animate?.Invoke(root, cancel.Token);
             Console.WriteLine(table ? "results screen" : $"scene {scene.Name}: {scene.What}");
+            int[] gcs = { GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2) };
             var sceneClock = Stopwatch.StartNew();
             double last = clock.Elapsed.TotalMilliseconds;
             bool skip = false;
             var part = new Stopwatch();
+            double hudShown = double.NegativeInfinity;
             while (sceneClock.Elapsed.TotalSeconds < seconds && !skip)
             {
                 int buttons = xenon_pad_buttons();
@@ -581,9 +587,12 @@ public static class AvaloniaBench
                 }
                 part.Restart();
                 scene?.Update?.Invoke(sceneClock.Elapsed.TotalSeconds);
-                if (!table && result.Frames > 0)
+                // The counter changes four times a second, as a frame counter does: new text each frame would have the
+                // UI thread shape it and the render thread draw it every frame, work no scene asks for.
+                if (!table && result.Frames > 0 && clock.Elapsed.TotalMilliseconds - hudShown >= 250)
                 {
                     double now = clock.Elapsed.TotalMilliseconds;
+                    hudShown = now;
                     while (recent.Count > 0 && now - recent.Peek() > 1000)
                         recent.Dequeue();
                     Result r = result;
@@ -612,6 +621,8 @@ public static class AvaloniaBench
                         result.FrameMs.Add(end - last);
                         result.JobsUs += jobsUs;
                         result.RenderUs += frameRenderUs;
+                        if (frameRenderUs < 2000)
+                            result.IdleFrames++;
                         result.CopyUs += times[0];
                         result.AcquireUs += times[1];
                         result.GpuUs += times[2];
@@ -639,6 +650,8 @@ public static class AvaloniaBench
                         SaveRaw(capture, captured);
                 });
                 inFlight = true;
+                if (!Overlap)
+                    renderer.Finish();
             }
             // The scene's last frame, before the next scene changes the tree.
             if (inFlight)
@@ -657,6 +670,26 @@ public static class AvaloniaBench
                 $"95% {result.Percentile(0.95):F1} ms, max {result.FrameMs.DefaultIfEmpty(0).Max():F1} ms; " +
                 $"jobs {result.JobsUs / n} us, render {result.RenderUs / n} us, copy {result.CopyUs / n} us, " +
                 $"acquire {result.AcquireUs / n} us, GPU {result.GpuUs / n} us, present {result.PresentUs / n} us");
+            // Whether the scene slows as it runs: the frame mean in each 10 s, and the collections it made.
+            var slices = new List<string>();
+            double sliceStart = 0, sliceSum = 0, elapsed = 0;
+            int sliceFrames = 0;
+            foreach (double ms in result.FrameMs)
+            {
+                elapsed += ms;
+                sliceSum += ms;
+                sliceFrames++;
+                if (elapsed - sliceStart >= 10000)
+                {
+                    slices.Add($"{sliceSum / sliceFrames:F1}");
+                    sliceStart = elapsed;
+                    sliceSum = 0;
+                    sliceFrames = 0;
+                }
+            }
+            Console.WriteLine($"  frame mean by 10 s: {string.Join(", ", slices)} ms; {result.IdleFrames} renders under 2 ms; collections " +
+                $"{GC.CollectionCount(0) - gcs[0]}/{GC.CollectionCount(1) - gcs[1]}/{GC.CollectionCount(2) - gcs[2]}, " +
+                $"heap {GC.GetTotalMemory(false) / 1024 / 1024} MB");
             recent.Clear();
         }
         xenon_display_close();

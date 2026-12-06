@@ -485,6 +485,29 @@ so the GPU's work overlaps the next frame's render. xsdk's present queues a fram
 finished it, so the present needs no wait. The GPU column is now the submit and that wait: 0.1 ms. The renders took
 3 to 4 ms longer, though, likely the GPU's upload taking memory bandwidth from them.
 
+#### Empty frames, and a render that waits for nothing (2026-12-06)
+
+The HUD's text changed every frame, so the UI thread shaped it and the render thread drew it every frame. Showing it
+four times a second, as frame counters do, made every scene look much faster (`slide` 57 fps), which it wasn't: half
+the renders drew nothing, as the bench now counts (renders under 2 ms). Avalonia's `MediaContext` commits nothing
+while a batch it committed waits for the render thread, and hears the render took it through a job the render posts
+to the UI thread. Jobs shorter than the render's start ran before that job came, committed nothing, and the next
+render had nothing new to draw; long jobs (the HUD's) had hidden it. `RenderThread.Begin` now returns only once the
+render has taken the batch (the compositor's private `_pendingBatch`, its `Processed` task). The numbers above from
+runs with short jobs are inflated the same way, the render-on-0 runs too.
+
+With every frame drawn (each scene 15 s, render thread on hardware thread 1):
+
+| | jobs overlap the render | the UI thread waits for each render |
+|---|---|---|
+| `static`, `spin` | | 49.1, 59.6 fps |
+| `slide`, `fade` | 33.5 fps | 35.1, 45.2 fps |
+| `scroll`, `full` | 33.7, 33.9 fps | 35.6, 34.0 fps |
+| `dots` | 25.8 fps | 24.4 fps |
+
+The renders run 1 to 7 ms longer while the UI thread works beside them, which eats what the overlap saves, so the
+bench now waits for each render (`env:BENCH_OVERLAP=1` overlaps). `dots` renders in 29 ms: 120 small ellipses.
+
 #### Profiling on the devkit (2026-12-06)
 
 `xbdm_profile.py` samples a running title through XBDM: it suspends each thread in turn, reads where it stopped and
