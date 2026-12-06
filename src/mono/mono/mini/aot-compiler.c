@@ -4527,6 +4527,18 @@ add_extra_method_full (MonoAotCompile *acfg, MonoMethod *method, gboolean prefer
 {
 	ERROR_DECL (error);
 
+	if (xsdk_instances_by_calls () && method->is_inflated) {
+		/*
+		 * Not the explicit SIMD code (System.Runtime.Intrinsics, System.Numerics.Vector*): dead on the Xbox 360, where
+		 * Vector.IsHardwareAccelerated is false, and some of it trips the register allocator (VectorMath.SinCosSingle:
+		 * mini-codegen.c "i == sel").
+		 */
+		const char *ns = m_class_get_name_space (method->klass);
+		if (!strncmp (ns, "System.Runtime.Intrinsics", 25) ||
+			(!strcmp (ns, "System.Numerics") && !strncmp (m_class_get_name (method->klass), "Vector", 6)))
+			return;
+	}
+
 	if (method->is_generic && acfg->aot_opts.profile_only) {
 		// Add the fully shared version to its home image
 		// This has already been added just need to add it to profile_methods so its not skipped

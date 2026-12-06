@@ -669,8 +669,8 @@ backend can't do (an `OP_LDADDR` assert). As it is, hybrid also adds every metho
 each image its own copy: 980 MB of assembly text for those seven assemblies. With `MONO_XSDK_AOT_INSTANCES=calls` it
 adds only the instances compiled code calls, `MONO_XSDK_AOT_INSTANCE_DEPTH` calls deep (3 used): Avalonia.Base's
 image is 72 MB of text instead of 55 MB plain or 372 MB full hybrid. Compile with
-`Aot-Compile.ps1 -Options hybrid -Env MONO_XSDK_AOT_INSTANCES=calls,MONO_XSDK_AOT_INSTANCE_DEPTH=3`. CoreLib still
-compiles plain: hybrid stops on `mini-codegen.c:841` (`i == sel`) in one of its instances, not yet found.
+`Aot-Compile.ps1 -Options hybrid -Env MONO_XSDK_AOT_INSTANCES=calls,MONO_XSDK_AOT_INSTANCE_DEPTH=3`. CoreLib was compiled
+plain for these numbers (its hybrid image came later, "Against Silverlight and XboxNGen").
 
 With those images the JIT pool is 1792 KB and 1453 methods miss the images. The method table had been a column of
 `bl <method>`, which reaches 32 MB and no longer did; it is a table of pointers now on xsdk (the title is linked
@@ -682,3 +682,36 @@ line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only th
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
 instruction runs, also in JIT code; the address needs its `0x`).
 
+
+## Against Silverlight and XboxNGen (2026-12-06)
+
+`tests/NGenTiming.cs` runs XboxNGen's NGenBench timing loops (XboxNGen `test\NGenBench\Timing.cs`, compiled in
+unchanged: StringBuilder, Dictionary, List<T>, an object field loop, Mandelbrot, Math calls) with NGenBench's
+arguments and checksums, each twice (the first with the JIT's compiling). Stage it with
+`Stage-Managed.ps1 -Source NGenTiming.cs,<XboxNGen>\test\NGenBench\Timing.cs -App NGenTiming`.
+
+In Xenia only so far (devkit unreachable), in ms; XboxNGen's numbers are its `Bench-Timing.ps1` "ours"
+configuration (its JIT's images of mscorlib, the platform and NGenBench) from 2026-11-04:
+
+| loop | XboxNGen | Mono JIT | Mono AOT, plain CoreLib | Mono AOT, hybrid CoreLib |
+|---|---|---|---|---|
+| StringBuild | 136 | 6919 | 1080 | 176 |
+| DictionaryLookups | 313 | 1721 | 56 | 57 |
+| ListIterate | 240 | 387 | 236 | 235 |
+| FieldObjects | 231 | 211 | 215 | 204 |
+| Mandelbrot | 289 | 128 | 141 | 139 |
+| MathCalls | 177 | 8459 | 399 | 408 |
+
+(AOT: CoreLib and NGenTiming images, NGenTiming's `hybrid` with `MONO_XSDK_AOT_INSTANCES=calls`; warm runs.)
+Xenia runs code the JIT wrote (the title's writable `.jit` section) far slower than code in the image, so the JIT
+column says little about the console; AOT against XboxNGen is code in an image on both sides. `tests/NGenProbe.cs`
+times the slow loops' pieces. What's left behind XboxNGen:
+- **StringBuild**: `Append(int)` formats through CoreLib's generic number code (`Number.*<char>`), which CoreLib's
+  plain image leaves to the JIT; the hybrid image holds it (1080 -> 176 ms). Hybrid CoreLib needed the explicit SIMD
+  instances left out (`VectorMath.SinCosSingle<Vector<float>,...>` trips `mini-codegen.c`'s `i == sel`; that code is
+  dead here, `Vector.IsHardwareAccelerated` being false): 40005 methods, 132 MB of assembly text.
+- **MathCalls**: `Math.Round` isn't an intrinsic on PowerPC without `PPC_ISA_2X` (xsdk sets no hardware caps), and
+  `Math.Sin` calls C.
+
+The PowerPC backend emitted `fsqrt.` and `fabs.` for `Math.Sqrt`/`Math.Abs`: `ppc_fsqrtd` is the record form (it
+sets CR1), not "sqrt double". Now the plain forms; no difference in Xenia, the console to tell.

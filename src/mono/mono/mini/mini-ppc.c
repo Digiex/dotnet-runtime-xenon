@@ -4918,13 +4918,13 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			ppc_frimd (code, ins->dreg, ins->sreg1);
 			break;
 		case OP_ABS:
-			ppc_fabsd (code, ins->dreg, ins->sreg1);
+			ppc_fabs (code, ins->dreg, ins->sreg1); /* not fabs. (the "d" forms set CR1, slow on Xenon) */
 			break;
 		case OP_SQRTF:
-			ppc_fsqrtsd (code, ins->dreg, ins->sreg1);
+			ppc_fsqrts (code, ins->dreg, ins->sreg1);
 			break;
 		case OP_SQRT:
-			ppc_fsqrtd (code, ins->dreg, ins->sreg1);
+			ppc_fsqrt (code, ins->dreg, ins->sreg1);
 			break;
 		case OP_RADD:
 			ppc_fadds (code, ins->dreg, ins->sreg1, ins->sreg2);
