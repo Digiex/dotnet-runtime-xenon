@@ -1133,3 +1133,13 @@ for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one multiply
 Silverdash's TileGrid, hub and page frame, ported to Avalonia, are the Xbox 360 ADK's (`library/Adk360.Controls`).
 Their runs on the devkit (`grid`, `hub`, `pages`, and bitmaps on the GPU) are in the ADK's `docs/console-runs.md`.
 Silverdash360's own `AVALONIA.md` (branch `avalonia-port`) says what its UI needs and the order of the work.
+
+## BitCast on 32-bit (2026-12-06)
+
+A profile of Avalonia's render thread on the devkit showed `BitConverter.DoubleToInt64Bits` and `Int64BitsToDouble`,
+and `Math.Round` (through `CopySign`), as loops of single-byte stores and loads. They are `Unsafe.BitCast`, which
+`mini/intrinsics.c` turns into a register move, or for structs into a load from the value's address. For 8-byte
+primitives on a 32-bit target it gave up (`return NULL`), and the managed body ran instead: `ReadUnaligned`, which on
+PowerPC, a target without unaligned loads in Mono, copies byte by byte. The fix keeps the intrinsic on 32-bit and
+loads the 8 bytes from the local that holds the value. That local is aligned, so the load needs no
+`MONO_INST_UNALIGNED`. The regressions basic, basic-float, basic-long, basic-math and arrays pass in xenia with it.

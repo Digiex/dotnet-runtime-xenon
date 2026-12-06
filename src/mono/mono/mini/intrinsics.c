@@ -675,6 +675,7 @@ MONO_RESTORE_WARNING
 
 		guint32 opcode = OP_LDADDR;
 		MonoStackType tto_stack = STACK_OBJ;
+		int load_flags = MONO_INST_UNALIGNED;
 
 		bool tfrom_is_primitive_or_enum = false;
 		if (m_class_is_primitive(tfrom_klass)) {
@@ -745,7 +746,11 @@ MONO_RESTORE_WARNING
 					tto_stack = STACK_I8;
 				}
 #else
-				return NULL;
+				// 32-bit: no register move for 8 bytes, so the value is read back from the local it's in, which is
+				// aligned. The managed fallback, ReadUnaligned, copied it a byte at a time on targets without
+				// unaligned loads (PowerPC): BitConverter.DoubleToInt64Bits and back, and with them Math.Round
+				// (CopySign), cost dozens of stores and loads each (src/mono/xsdk/CONSOLE.md, "BitCast on 32-bit").
+				load_flags = 0;
 #endif
 			}
 		} else if (mini_class_is_simd (cfg, tfrom_klass) && mini_class_is_simd (cfg, tto_klass)) {
@@ -767,7 +772,7 @@ MONO_RESTORE_WARNING
 			EMIT_NEW_VARLOADA_VREG (cfg, addr, args [0]->dreg, tfrom);
 			addr->klass = tfrom_klass;
 
-			return mini_emit_memory_load (cfg, tto, addr, 0, MONO_INST_UNALIGNED);
+			return mini_emit_memory_load (cfg, tto, addr, 0, load_flags);
 		}
 
 		int dreg = mono_alloc_dreg (cfg, tto_stack);
