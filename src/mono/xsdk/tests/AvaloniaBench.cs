@@ -1009,10 +1009,21 @@ public static class AvaloniaBench
         // A third argument picks scenes by name ("slide,scroll"), for a longer look at a few (a profile, say).
         string[] only = args.Length > 2 ? args[2].Split(',') : null;
         Directory.CreateDirectory(outFolder);
+#if XSDK_GPU
+        // Skia draws on the GPU into the swapchain's images (XsdkGpu.cs), and the render presents them itself.
+        XsdkGpu gpu = XsdkGpu.Open();
+        if (gpu == null)
+        {
+            Console.WriteLine("FAIL: no GPU");
+            return 1;
+        }
+#else
+        const IPlatformGraphics gpu = null;
+#endif
         AppBuilder.Configure<SceneApp>()
             .UseSkia()
             .UseHarfBuzz()
-            .UseXsdk(Width, Height)
+            .UseXsdk(Width, Height, gpu)
             .WithInterFont()
             .With(new FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTextWriter(Console.Out, Avalonia.Logging.LogEventLevel.Warning)
@@ -1034,6 +1045,7 @@ public static class AvaloniaBench
             Console.WriteLine("FAIL: no frame");
             return 1;
         }
+#if !XSDK_GPU
         int opened = xenon_display_open(Width, Height);
         Console.WriteLine($"xenon_display_open: {opened}");
         if (opened != OpenedWithDisplay && opened != OpenedWithoutDisplay)
@@ -1041,6 +1053,7 @@ public static class AvaloniaBench
             Console.WriteLine("FAIL: no GPU");
             return 1;
         }
+#endif
 
         Probes();
         BackgroundLoad.Start();
@@ -1051,6 +1064,9 @@ public static class AvaloniaBench
         var renderer = new XsdkPlatform.RenderThread(RenderHardwareThread);
         bool inFlight = false, frameOk = true;
         long frameRenderUs = 0;
+        // The last frame's jobs, and how long it then waited for the render before and took to Begin its own (which waits
+        // for the render to take the UI thread's batch).
+        long lastJobsUs = 0, beginUs = 0;
         byte[] captured = new byte[Width * Height * TexelBytes];
         var results = new List<Result>();
         var recent = new Queue<double>();
@@ -1123,6 +1139,11 @@ public static class AvaloniaBench
                         break;
                     }
                     double end = clock.Elapsed.TotalMilliseconds;
+                    // A hitch, by its parts: the UI thread's jobs (layout, the JIT the first time), the render, and
+                    // the display's.
+                    if (end - last > 500)
+                        Console.WriteLine($"  slow frame: {end - last:F0} ms; the frame before's jobs {lastJobsUs / 1000} ms and wait and Begin {beginUs / 1000} ms, jobs {jobsUs / 1000} ms, render {frameRenderUs / 1000} ms, " +
+                            $"acquire {times[1] / 1000} ms, GPU {times[2] / 1000} ms, present {times[3] / 1000} ms");
                     if (!table)
                     {
                         result.FrameMs.Add(end - last);
@@ -1142,6 +1163,25 @@ public static class AvaloniaBench
                 // screen as it is, while this thread goes on to the next frame's jobs.
                 bool lastOfScene = !table && sceneClock.Elapsed.TotalSeconds >= seconds;
                 string capture = lastOfScene ? System.IO.Path.Combine(outFolder, scene.Name + ".raw") : null;
+#if XSDK_GPU
+                // The render presents; its parts' times go where the CPU's display put its own: the acquire, Skia's
+                // flush and submit (as "GPU"), and the present. Nothing is copied.
+                gpu.CaptureDone = false;
+                gpu.AcquireUs = gpu.FlushUs = gpu.PresentUs = 0;
+                gpu.CaptureNext = capture != null ? captured : null;
+                renderer.Begin(renderUs =>
+                {
+                    frameRenderUs = renderUs - gpu.FlushUs - gpu.PresentUs - gpu.AcquireUs;
+                    times[0] = 0;
+                    times[1] = (uint)gpu.AcquireUs;
+                    times[2] = (uint)gpu.FlushUs;
+                    times[3] = (uint)gpu.PresentUs;
+                    // One frame a vblank, as the CPU's display's present makes it, drawn or not.
+                    gpu.WaitForVblank();
+                    if (capture != null && gpu.CaptureDone)
+                        SaveRaw(capture, captured);
+                });
+#else
                 renderer.Begin(renderUs =>
                 {
                     frameRenderUs = renderUs;
@@ -1156,6 +1196,9 @@ public static class AvaloniaBench
                     if (capture != null && xenon_display_capture(captured) == Width)
                         SaveRaw(capture, captured);
                 });
+#endif
+                beginUs = part.Elapsed.Ticks / 10 - jobsUs;
+                lastJobsUs = jobsUs;
                 inFlight = true;
                 if (!Overlap)
                     renderer.Finish();
@@ -1207,6 +1250,10 @@ public static class AvaloniaBench
                 Console.WriteLine($"  {report}");
             recent.Clear();
         }
+#if XSDK_GPU
+        (uint compiled, uint read) = gpu.ShaderCounts();
+        Console.WriteLine($"shaders: {compiled} compiled by xost, {read} read from the cache");
+#endif
         xenon_display_close();
         Console.WriteLine($"PASS {results.Count} scenes");
         return 0;

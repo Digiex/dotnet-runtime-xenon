@@ -1,8 +1,8 @@
 #!/bin/bash
 # Builds SkiaSharp's native halves for the console from mono/skia (the commit SkiaSharp pins in externals/skia):
 # libSkiaSharp.a, Skia's raster backend with SkiaSharp's C API, and libHarfBuzzSharp.a, both static, as a title links
-# them. No GPU backend by default: Avalonia draws on the CPU and the frame is shown through vulkan4xenon. Ganesh on
-# vulkan4xenon (SKIA_GPU=vulkan, below) is being tried: its shaders now go through xost (CONSOLE.md, "The GPU").
+# them. No GPU backend by default: Avalonia draws on the CPU and the frame is shown through vulkan4xenon. With
+# SKIA_GPU=vulkan (below) Ganesh draws on vulkan4xenon, its shaders through xost (CONSOLE.md, "Avalonia on the GPU").
 #
 #   XSDK=<xsdk checkout> src/mono/xsdk/build_skia.sh <skia source> [out, default ~/build/skia-xsdk]
 #
@@ -45,8 +45,8 @@ esac
 if [ "${SKIA_SHADOW_MASK_BLUR:-1}" = 0 ]; then
 	simd="$simd"', "-DSK_XSDK_NO_SHADOW_MASK_BLUR"'
 fi
-# SKIA_GPU=vulkan builds Ganesh on Vulkan too (vulkan4xenon; CONSOLE.md, "The GPU"), and only libskia.a, for the GPU probe:
-# SkiaSharp's C API for Ganesh needs the GL backend as well.
+# SKIA_GPU=vulkan builds Ganesh on Vulkan too (vulkan4xenon; CONSOLE.md, "The GPU"): SkiaSharp's GRContext.CreateVulkan,
+# and libskia.a for the GPU probe (skia-gpu/). Name another out folder for it, such as ~/build/skia-xsdk-vk.
 gpu='skia_enable_gpu = false
 skia_enable_ganesh = false
 skia_use_vulkan = false'
@@ -59,7 +59,7 @@ skia_enable_ganesh = true
 skia_use_vulkan = true
 skia_use_vma = false'
 		simd="$simd"', "-DSK_VK_XENOS_CAPS"'
-		targets=skia ;;
+		targets="skia SkiaSharp HarfBuzzSharp" ;;
 	*) echo "SKIA_GPU is none or vulkan" >&2; exit 1 ;;
 esac
 cflags='"-mcpu=cell", '"$simd"', "-fno-pic", "-mstrict-align", "-I'"$xsdk"'/include", "-DI_ACKNOWLEDGE_SKIA_DOES_NOT_SUPPORT_BIG_ENDIAN", "-DSK_FONT_FILE_PREFIX=\"/game:/fonts/\""'

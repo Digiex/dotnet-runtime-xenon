@@ -49,16 +49,19 @@ public static class XsdkPlatform
     }
 
     static int width, height;
+    static IPlatformGraphics graphics;
     static readonly ManualRenderTimer timer = new();
     internal static Compositor Compositor { get; private set; }
 
     // The one window: the first one the app creates. Later ones share it.
     public static XsdkWindowImpl Window { get; private set; }
 
-    public static AppBuilder UseXsdk(this AppBuilder builder, int screenWidth, int screenHeight)
+    // gpu: the GPU to draw with (XsdkGpu.cs), or null to draw on the CPU into the window's framebuffer.
+    public static AppBuilder UseXsdk(this AppBuilder builder, int screenWidth, int screenHeight, IPlatformGraphics gpu = null)
     {
         width = screenWidth;
         height = screenHeight;
+        graphics = gpu;
         return builder.UseStandardRuntimePlatformSubsystem().UseWindowingSubsystem(Initialize, "Xsdk");
     }
 
@@ -73,7 +76,7 @@ public static class XsdkPlatform
             .Bind<IWindowingPlatform>().ToConstant(new WindowingPlatform())
             .Bind<PlatformHotkeyConfiguration>().ToSingleton<PlatformHotkeyConfiguration>()
             .Bind<KeyGestureFormatInfo>().ToConstant(new KeyGestureFormatInfo(new Dictionary<Key, string>()));
-        Compositor = new Compositor(null);
+        Compositor = new Compositor(graphics);
     }
 
     // Renders what changed since the last frame into the window's framebuffer.
@@ -237,6 +240,8 @@ public sealed class XsdkWindowImpl : IWindowImpl, IFramebufferPlatformSurface
     public int RowBytes { get; }
     // How many renders have completed.
     public int Frames { get; private set; }
+    // A render drawn on the GPU completed (XsdkGpu.cs).
+    internal void FrameDone() => Frames++;
 
     internal unsafe XsdkWindowImpl(int width, int height)
     {

@@ -20,6 +20,7 @@
 #include "vulkan4xenon.h"
 #include "xenon_display_shaders.h"
 #include "xsdk/kernel.h"
+#include "xsdk/present.h"
 #include "xsdk/thread.h"
 
 int mono_xsdk_pinvoke_register(const char *module, const char *name, void *address);
@@ -56,6 +57,10 @@ static const char *const device_extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME
 
 static struct {
 	bool open;
+	// Opened by xenon_gpu_open: Skia draws into the swapchain's images itself, and none of the quad's objects are made.
+	bool gpu;
+	// The vblank count xenon_gpu_wait_vblank last returned at.
+	uint32_t last_vblank;
 	uint32_t width;
 	uint32_t height;
 	VkInstance instance;
@@ -206,7 +211,9 @@ static VkResult create_texture(void)
 		.arrayLayers = 1,
 		.samples = VK_SAMPLE_COUNT_1_BIT,
 		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		// A colour attachment too: without a display, xenon_gpu_open hands Skia the texture to draw into.
+		.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
 		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 	};
 	VkResult result = vkCreateImage(display.device, &info, NULL, &display.texture);
@@ -845,9 +852,130 @@ void xenon_display_times(uint32_t *times_us)
 		memcpy(times_us, display.times_us, sizeof display.times_us);
 }
 
-void xenon_display_close(void)
+// Frames drawn on the GPU, by Skia's Ganesh on this device (CONSOLE.md, "Ganesh on the console"), instead of rows
+// uploaded: xenon_gpu_open makes the device and the swapchain alone, the title makes Skia's GRContext over
+// xenon_gpu_handles and xenon_gpu_proc, and each frame Skia draws into the image xenon_gpu_acquire names, which
+// xenon_gpu_present presents. vulkan4xenon replays its one queue in order, so no semaphore is needed between Skia's
+// submits and the present. Without a display (Xenia) Skia draws into the texture instead, and nothing is presented.
+// OPENED_WITH_DISPLAY, OPENED_WITHOUT_DISPLAY, or a VkResult below 0.
+int xenon_gpu_open(void)
 {
-	if (!display.device)
+	if (display.gpu)
+		return display.swapchain ? OPENED_WITH_DISPLAY : OPENED_WITHOUT_DISPLAY;
+	if (display.open)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	display.width = SCREEN_WIDTH;
+	display.height = SCREEN_HEIGHT;
+	// Skia's shaders, compiled by xost the first time (a second or so for its blurs), are kept beside the title and
+	// read back on later runs.
+	v4x_set_shader_cache("/game:/shaders");
+	VkResult result = create_device();
+	if (!ok("device", result)) {
+		xenon_display_close();
+		return result;
+	}
+	if (create_swapchain() != VK_SUCCESS) {
+		printf("xenon_gpu: no display; frames are drawn into a texture alone\n");
+		display.image_count = 0;
+		result = create_texture();
+		if (!ok("texture", result)) {
+			xenon_display_close();
+			return result;
+		}
+	}
+	display.open = display.gpu = true;
+	return display.swapchain ? OPENED_WITH_DISPLAY : OPENED_WITHOUT_DISPLAY;
+}
+
+// The instance, physical device, device and queue (queue family 0), for Skia's GRVkBackendContext.
+void xenon_gpu_handles(void **handles)
+{
+	handles[0] = display.instance;
+	handles[1] = display.physical_device;
+	handles[2] = display.device;
+	handles[3] = display.queue;
+}
+
+// Skia's GetProcedureAddress: vulkan4xenon's functions by name.
+void *xenon_gpu_proc(const char *name, void *instance, void *device)
+{
+	PFN_vkVoidFunction function = NULL;
+	if (device)
+		function = vkGetDeviceProcAddr((VkDevice)device, name);
+	if (!function)
+		function = vkGetInstanceProcAddr(instance ? (VkInstance)instance : display.instance, name);
+	return (void *)function;
+}
+
+// The next image to draw a frame into, into *image (a VkImage); its index, for xenon_gpu_present, or a VkResult
+// below 0. With FIFO it waits here for the display when frames come faster than it shows them.
+int xenon_gpu_acquire(uint64_t *image)
+{
+	if (!display.gpu)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	uint64_t start = now_us();
+	uint32_t index = 0;
+	if (display.swapchain) {
+		VkResult result = vkAcquireNextImageKHR(
+			display.device, display.swapchain, ACQUIRE_TIMEOUT_NS, VK_NULL_HANDLE, VK_NULL_HANDLE, &index);
+		if (!ok("vkAcquireNextImageKHR", result))
+			return result;
+		*image = (uint64_t)display.images[index];
+	} else {
+		*image = (uint64_t)display.texture;
+	}
+	display.times_us[1] = (uint32_t)(now_us() - start);
+	return (int)index;
+}
+
+// Presents the image xenon_gpu_acquire named, once Skia has submitted its frame; 0, or a VkResult below 0.
+int xenon_gpu_present(int index)
+{
+	if (!display.gpu)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	if (!display.swapchain)
+		return VK_SUCCESS;
+	uint64_t start = now_us();
+	const uint32_t image = (uint32_t)index;
+	const VkPresentInfoKHR present = {
+		.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+		.swapchainCount = 1,
+		.pSwapchains = &display.swapchain,
+		.pImageIndices = &image,
+	};
+	VkResult result = vkQueuePresentKHR(display.queue, &present);
+	display.times_us[3] = (uint32_t)(now_us() - start);
+	return ok("vkQueuePresentKHR", result) ? VK_SUCCESS : result;
+}
+
+// How many shaders vulkan4xenon has compiled, and read back from its cache, since the title started.
+void xenon_gpu_shader_counts(uint32_t *counts)
+{
+	const V4xShaderCounts shaders = v4x_shader_counts();
+	counts[0] = shaders.compiled;
+	counts[1] = shaders.read;
+}
+
+// Waits for a vblank past the one the last call returned at (xsdk counts them; vulkan4xenon's swapchain is
+// xsdk_present's), at once if one has passed since: called once a frame, frames keep the display's pace whether or not
+// they present anything (a present returns at once while a swapchain image is free). At once without a display.
+void xenon_gpu_wait_vblank(void)
+{
+	if (!display.swapchain)
+		return;
+	XsdkPresentStats stats;
+	xsdk_present_stats(&stats);
+	const uint64_t begun = now_us();
+	while (stats.vblanks == display.last_vblank && now_us() - begun < 50000) {
+		const struct timespec interval = { 0, 500000 };
+		nanosleep(&interval, NULL);
+		xsdk_present_stats(&stats);
+	}
+	display.last_vblank = stats.vblanks;
+}
+
+void xenon_display_close(void)
+{	if (!display.device)
 		return;
 	(void)wait_pending();
 	(void)vkDeviceWaitIdle(display.device);
@@ -909,6 +1037,13 @@ int mono_test_register(void)
 		{ "xenon_display_capture", (void *)xenon_display_capture },
 		{ "xenon_display_times", (void *)xenon_display_times },
 		{ "xenon_display_close", (void *)xenon_display_close },
+		{ "xenon_gpu_open", (void *)xenon_gpu_open },
+		{ "xenon_gpu_handles", (void *)xenon_gpu_handles },
+		{ "xenon_gpu_proc", (void *)xenon_gpu_proc },
+		{ "xenon_gpu_acquire", (void *)xenon_gpu_acquire },
+		{ "xenon_gpu_present", (void *)xenon_gpu_present },
+		{ "xenon_gpu_wait_vblank", (void *)xenon_gpu_wait_vblank },
+		{ "xenon_gpu_shader_counts", (void *)xenon_gpu_shader_counts },
 		{ "xenon_pad_buttons", (void *)xenon_pad_buttons },
 		{ "xenon_thread_move", (void *)xenon_thread_move },
 	};

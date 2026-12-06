@@ -99,6 +99,13 @@ AvaloniaBench is built the same way, with these changes:
 - `System.Linq` and `System.Threading` added to `-References`;
 - the arguments are the out folder and the seconds each scene runs.
 
+Drawn on the GPU (CONSOLE.md, "Avalonia on the GPU"), AvaloniaBench is built with these changes too:
+- `XsdkGpu.cs` added to `-Source`, and `XSDK_GPU` to `-Defines`;
+- `-CompileReferences <copy of Avalonia.Skia.dll>`, made by the workspace's `Publicize-Assembly.ps1`
+  (`-Types Avalonia.Skia.ISkiaGpu`): `Stage-Managed.ps1` compiles against it, and stages the real one;
+- linked against `SKIA_GPU=vulkan build_skia.sh <source> ~/build/skia-xsdk-vk` (`-SkiaOut ~/build/skia-xsdk-vk`),
+  with xsdk's xost fixes in `libxsdk.a` (branch `xost-position-readback`).
+
 Xenia runs need `--writable_code_segments=true` for the JIT. Treat Xenia's timings and pixels as Xenia's: it doesn't
 check alignment, model GPU time or need a real display (CONSOLE.md).
 

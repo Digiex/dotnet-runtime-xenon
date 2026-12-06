@@ -1104,5 +1104,58 @@ frame (`dk-gpuprobe4`, 2026-12-06):
   waiting in `vkAcquireNextImageKHR` for the display. Whole frames are the same. The layer read back afterwards is
   right.
 
-So Ganesh on vulkan4xenon is the way to draw on the GPU: what's left is SkiaSharp's and Avalonia's side (a
-`GRContext` on vulkan4xenon's device, shared with the display, and Avalonia's Skia backend drawing into it).
+So Ganesh on vulkan4xenon is the way to draw on the GPU.
+
+### Avalonia on the GPU
+
+AvaloniaBench built with `XSDK_GPU` (BUILDING.md) draws through Ganesh on the console. Its parts:
+
+- **SkiaSharp.** `build_skia.sh` with `SKIA_GPU=vulkan` builds SkiaSharp's and HarfBuzzSharp's native halves with
+  Ganesh on Vulkan (`~/build/skia-xsdk-vk`). `GRContext.CreateVulkan` works as it is, with two changes in the patch:
+  - With VMA off, Skia makes no memory allocator, and SkiaSharp hands it none: `GrVkGpu::Make` falls back to one of
+    the patch's (`XenosMemoryAllocator`, a `VkDeviceMemory` for each image and buffer).
+  - SkiaSharp's options can't turn off the tessellation path renderer, whose shaders xost can't take: the console's
+    Vulkan contexts are made without it (`gr_context.cpp`).
+- **The device.** `tests/xenon_display.c`'s `xenon_gpu_open` makes the instance, device and swapchain as
+  `xenon_display_open` does, without the quad, and hands Skia the handles and vulkan4xenon's functions
+  (`xenon_gpu_handles`, `xenon_gpu_proc`). `xenon_gpu_acquire` and `xenon_gpu_present` take no semaphores:
+  vulkan4xenon replays its one queue in order.
+- **Avalonia.** `tests/XsdkGpu.cs` is the GPU `UseXsdk` takes. Avalonia.Skia makes a GPU context only from its own
+  kinds or from an `ISkiaGpu`, which is internal; its Vulkan platform makes its own instance and swapchain through a
+  loader, and its context interface has internal members. So `XsdkGpu` implements `ISkiaGpu` itself: it's compiled
+  against a copy of Avalonia.Skia.dll with that interface public, and runs against the real one, which Mono allows
+  for an assembly that says `IgnoresAccessChecksTo("Avalonia.Skia")` (mono/metadata/assembly.c). The render target
+  doesn't keep its contents, so the compositor draws what changed into a GPU layer of its own and the layer into the
+  swapchain image. Each image's `SKSurface` is made once; Avalonia never disposes it. Skia wants the transfer bits on
+  every image it wraps, which the swapchain's don't have; they're claimed in the `GRVkImageInfo`. A capture reads the
+  image back before it's presented.
+- **Shaders.** `xenon_gpu_open` keeps xost's shaders in `game:\shaders` (`v4x_set_shader_cache`): the first run
+  compiles them (Skia's two blurs about a second between them), later ones read them back. A title can ship that folder.
+- **Pacing.** A frame that changes nothing draws nothing. So the bench waits for a vblank once a frame
+  (`xenon_gpu_wait_vblank`, from xsdk's vblank count), past the one it last waited for. Otherwise empty frames run
+  unthrottled. A present alone doesn't pace frames, as it returns at once while a swapchain image is free.
+
+Results on the devkit, the same build with and without `XSDK_GPU` (`dk-benchgpu6`, `dk-benchcpu1`, 2026-12-06, 8 s
+a scene, the shader cache warm):
+
+| Scene | CPU fps | GPU fps | Render, CPU / GPU (ms a frame) |
+|---|---|---|---|
+| spin | 57.2 | 56.7 | 6.7 / 2.5 |
+| slide | 41.6 | 57.4 | 21.3 / 4.9 |
+| fade | 51.3 | 57.7 | 17.1 / 2.0 |
+| scroll | 39.9 | 51.7 | 20.2 / 8.0 |
+| full | 33.4 | 57.4 | 27.0 / 1.8 |
+| dots | 34.5 | 43.2 | 26.9 / 14.6 |
+| tiles | 22.5 | 56.0 | 37.5 / 6.7 |
+
+The render is now a few milliseconds where it was most of the frame. Skia's flush and submit add 0.6 to 2.3 ms, and
+there's no copy into the display's texture (1.3 to 1.6 ms on the CPU path). Most scenes reach the display's rate.
+What's left is managed:
+- **dots:** the UI thread's jobs take 17.6 ms a frame (120 animations).
+- **dots render:** 14.6 ms a frame is still the render thread walking the scene, not drawing.
+- **First frames:** a scene's first frame is its first layout and the JIT, 3.8 s for the static scene's controls and
+  0.7 s for the scroll scene's 300 rows. They're the same on both paths: AOT is what removes them.
+
+The first frames before the warm runs (`dk-benchgpu2`): xost made 37 shaders, and one fragment shader of the spin
+scene's turning squares was refused for GLSL.std.450's `fma`. xsdk's `xsc_lower_glsl.c` now takes it as one
+multiply-add (`test_fma.py`).
