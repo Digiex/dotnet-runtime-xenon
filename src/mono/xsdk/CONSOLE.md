@@ -636,5 +636,29 @@ What it took (aot-compiler.c, aot-runtime.c):
 
 In Xenia: `basic.dll` (Mono's `basic.cs` regression tests) compiles in 4 s, 166 of 166 methods, 294 KB of assembly
 text; linked in, its 134 tests pass, and with `MONO_LOG_MASK=aot` 135 of its methods come from the image and none
-from the JIT. Not yet on the devkit, and CoreLib, which most time goes to, isn't compiled yet.
+from the JIT.
+
+### System.Private.CoreLib
+
+`Aot-Compile.ps1 -Stage <stage> -Assemblies System.Private.CoreLib` (workspace script, one xenia run) gives 116 MB of
+assembly text: 37187 of CoreLib's 37736 methods compile; the rest (mostly generic code AOT can't share) stay with the
+JIT. Linked in with `basic.dll`'s image, the 134 tests pass and the JIT compiles 192 KB of code instead of 320 KB.
+What CoreLib needed beyond `basic.dll`:
+- **`OP_R4CONST`** in AOT code, a float in the code stream after a branch, as `OP_R8CONST` (the JIT never emits it);
+  `mono_patch_info_hash` knows the R4/R8 patches.
+- **Large frames.** The struct-by-address prolog store takes offsets beyond 16 bits.
+- **Tables in `.rodata`.** In `.text`, xenia's analysis decoded the tables as code and crashed.
+- **r12, not r11, as the PLT's and trampolines' scratch.** r11 is `MONO_ARCH_RGCTX_REG` and `MONO_ARCH_IMT_REG`: the
+  static rgctx trampoline loaded its target through r11, so the method got its own address as its rgctx
+  (`EqualityComparer<T>.CreateComparer` crashed).
+- **`RuntimeHelpers.CreateSpan`.** AOT code would point at the field's RVA data, which is little-endian; for elements
+  wider than a byte it calls the managed helper, which byte-swaps (`HashHelpers.GetPrime`'s 3 had read as
+  `0x03000000` and asked for 800 MB). A faster way would swap the data into the image.
+- **`decode_uint_with_len`** reads the byte order `encode_int` writes. The extra-method table's keys had decoded as
+  garbage, and a runtime-invoke wrapper lookup returned another method's code: a hang as `AppContext.Setup` was called.
+
+Debugging a hang like that one: `env:XSDK_STDOUT_UNBUFFERED=1` in `app.txt` (nothing lost in `default.log`), a first
+line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only the first n AOT methods are used), and
+xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
+instruction runs, also in JIT code; the address needs its `0x`).
 

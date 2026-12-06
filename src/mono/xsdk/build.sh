@@ -15,7 +15,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 xsdk=$(cd "${XSDK:?set XSDK to an xsdk checkout, built}" && pwd)
 aot=${AOT:-0}
-out=${OUT:-$HOME/build/dotnet-xenon-mono$([ "$aot" = 1 ] && echo -aot)}
+out=${OUT:-$HOME/build/dotnet-xenon-mono$([ "$aot" = 1 ] && echo -aot || true)}
 jobs=${JOBS:-$(nproc)}
 config=${CONFIG:-Release}
 openssl=${OPENSSL:-$HOME/build/openssl-xsdk}
