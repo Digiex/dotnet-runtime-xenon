@@ -1070,5 +1070,29 @@ and the pixels compared: the GPU's match but at the edges of large glyphs and of
 two lines of text in an opacity layer) took 15 render passes (a layer each, then the frame, which Skia orders after
 them), 56 draws, 56 pipeline binds and one 78 KB glyph upload, and matched the CPU's to within 11 of 255.
 
-Still to find out on the console: whether Ganesh draws right on a big-endian CPU (vertex colours, uniforms), xost's
-compile times there, and the CPU's cost a frame with the GPU drawing.
+### Ganesh on the console
+
+`skia-gpu/build_probe_xsdk.sh` builds the same probe for the console, against Skia built with `SKIA_GPU=vulkan` (which
+needs SkiaSharp's C API kept off the GL backend it doesn't have: the patch's `SK_ONLY_GL`) and vulkan4xenon, with
+xsdk's `xost-position-readback` branch, into a stage folder (default.xex, fonts\DejaVuSans.ttf, out\). On the
+devkit it draws each step on vulkan4xenon and on Skia's raster backend and compares them, then times the tiles-like
+frame (`dk-gpuprobe4`, 2026-12-06):
+
+- Everything drew and nothing was refused. The first run drew no circle and no rounded rectangle, and radial
+  gradients at their end colour: xost took a vec2's `length` (and `distance`, `normalize`) with a dp4 of the whole
+  register, so Skia's `length(circleEdge.xy)` added the radius in z. xsdk's `xsc_lower.c` now takes a vec2's with
+  dp2add adding zero, as `dot` does (`test_length_vec2.py`, Skia's circle shader on the simulator). With it every
+  step matches the CPU's pixels, but at the edges of large glyphs and circles, as on the PC.
+- A probe's own bitmap written as `SkColor` integers came out with its bytes reversed, on the GPU and in the CPU's
+  mipmaps alike: the patch keeps BGRA's bytes B, G, R, A in memory, and an integer `0xAARRGGBB` stores A, R, G, B on
+  the console. Pixels have to be written as bytes (codecs do), or with Skia's own packing.
+- Making the 54 shader modules took 2.1 s, nearly all of it xost compiling the two unrolled 1D blurs (0.9 s each);
+  the others took 0.2 to 5 ms, and the overlay blend's 70 ms. Pipelines took under a millisecond. A title wants them
+  made before they're needed, or kept (vulkan4xenon has a shader cache).
+- **The tiles frame: 4.5 ms of the CPU** (2.3 ms recording, 2.1 ms flushing), and 6.1 ms a frame waiting for the GPU
+  each time; without its 14 opacity layers 2.6 and 4.1 ms. Drawn by Skia's raster backend on one hardware thread, the
+  same frame took 86 ms (69 without the layers). That is well inside the 23 to 28 ms the GPU had to beat to be
+  worth it (BitmapCache layers composited on the GPU, the other way, could only remove the blit and the clear).
+
+So Ganesh on vulkan4xenon is the way to draw on the GPU: what's left is SkiaSharp's and Avalonia's side (a
+`GRContext` on vulkan4xenon's device, shared with the display, and Avalonia's Skia backend drawing into it).

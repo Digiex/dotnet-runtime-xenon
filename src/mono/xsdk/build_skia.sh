@@ -116,4 +116,4 @@ if [ -n "$dropped" ]; then
 	sort <<< "$dropped" | uniq -c | head -20 >&2
 	exit 1
 fi
-echo "skia (xsdk): $out/libSkiaSharp.a $out/libHarfBuzzSharp.a"
+echo "skia (xsdk): $(for t in $targets; do printf "%s " "$out/lib$t.a"; done)"

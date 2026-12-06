@@ -1,10 +1,17 @@
-// Draws what AvaloniaBench's scenes draw through Skia's Ganesh on Vulkan (lavapipe), at Vulkan 1.0 with no device
-// features or extensions, as vulkan4xenon offers, and writes every SPIR-V module Skia makes to <out>/NNN.spv, so that
-// xost can be tried on each. Skia's questions about the device (properties, limits, features, formats) are answered by
-// vulkan4xenon's own code built for the PC (build_v4x_host.sh), and every create call vulkan4xenon would refuse is
-// logged as "REFUSED". Usage: probe <out folder>.
-#include <dlfcn.h>
+// Draws what AvaloniaBench's scenes draw through Skia's Ganesh on Vulkan, at Vulkan 1.0 with no device features or
+// extensions, as vulkan4xenon offers, each step also on a raster surface to compare the pixels with.
+//
+// On the PC (run_probe.sh) it draws on lavapipe and writes every SPIR-V module Skia makes to <out>/NNN.spv, so that
+// xost can be tried on each; Skia's questions about the device (properties, limits, features, formats) are answered by
+// vulkan4xenon's own code built for the PC (build_v4x_host.sh), and every call vulkan4xenon would refuse is logged as
+// "REFUSED". Usage: probe <out folder>.
+//
+// On the console (__XSDK__, build_probe_xsdk.sh) it draws on vulkan4xenon itself, times what Skia's shaders and
+// pipelines take to make, then times a frame like the tiles scene's on the GPU and on the CPU (CONSOLE.md, "The
+// GPU"). It logs through xsdk's log and writes its pictures to game:\out.
 #include <algorithm>
+#include <cstdarg>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +20,12 @@
 #include <string>
 #include <set>
 #include <vector>
+#ifdef __XSDK__
+#include <vulkan/vulkan.h>
+#include "xsdk/log.h"
+#else
+#include <dlfcn.h>
+#endif
 
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
@@ -39,6 +52,34 @@
 #include "include/gpu/vk/VulkanMemoryAllocator.h"
 #include "include/ports/SkFontMgr_directory.h"
 
+#ifdef __XSDK__
+// vulkan4xenon answers for itself on the console, and refuses for itself.
+#define v4x_GetPhysicalDeviceProperties vkGetPhysicalDeviceProperties
+#define v4x_GetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures
+#define v4x_GetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties
+#define v4x_GetPhysicalDeviceImageFormatProperties vkGetPhysicalDeviceImageFormatProperties
+#define v4x_EnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties
+static bool v4x_attachment_format(VkFormat) { return true; }
+static bool v4x_probe_vertex_format(VkFormat) { return true; }
+
+// printf, a line at a time, to xsdk's log.
+static void LogLine(const char* format, ...) {
+    static char line[1024];
+    static size_t used;
+    va_list args;
+    va_start(args, format);
+    used += vsnprintf(line + used, sizeof line - used, format, args);
+    va_end(args);
+    if (used >= sizeof line) used = sizeof line - 1;
+    if (used && line[used - 1] == '\n') {
+        line[used - 1] = 0;
+        xsdk_log_write("%s", line);
+        used = 0;
+    }
+}
+#define printf LogLine
+#define puts(s) LogLine("%s\n", s)
+#else
 extern "C" {
 // vulkan4xenon's answers (v4x_rename.h, v4x_shims.c).
 void VKAPI_CALL v4x_GetPhysicalDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties*);
@@ -52,6 +93,16 @@ VkResult VKAPI_CALL v4x_EnumerateDeviceExtensionProperties(VkPhysicalDevice, con
 bool v4x_attachment_format(VkFormat);
 bool v4x_probe_vertex_format(VkFormat);
 }
+#endif
+
+static double Now() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+// Milliseconds spent making shader modules and pipelines (xost compiles on the console).
+static double gModuleMs, gPipelineMs;
+static int gPipelines;
 
 static int gRefused;
 
@@ -66,7 +117,7 @@ static Counts gCounts;
 static std::set<std::string> gProcNames;
 
 static bool Is8888(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM; }
-#define REFUSE(...) (gRefused++, printf("REFUSED " __VA_ARGS__), putchar('\n'))
+#define REFUSE(...) (gRefused++, printf("REFUSED " __VA_ARGS__), printf("\n"))
 
 static PFN_vkCreateGraphicsPipelines gRealCreateGraphicsPipelines;
 static PFN_vkCreateRenderPass gRealCreateRenderPass;
@@ -84,6 +135,15 @@ static VkResult VKAPI_CALL CheckGraphicsPipelines(VkDevice device, VkPipelineCac
         for (uint32_t a = 0; v && a < v->vertexAttributeDescriptionCount; a++)
             if (!v4x_probe_vertex_format(v->pVertexAttributeDescriptions[a].format))
                 REFUSE("pipeline: vertex attribute %u format %d", a, v->pVertexAttributeDescriptions[a].format);
+        if (v) {
+            char line[512];
+            int at = snprintf(line, sizeof line, "pipeline %d attributes:", gPipelines + (int)i);
+            for (uint32_t a = 0; a < v->vertexAttributeDescriptionCount && at < (int)sizeof line - 32; a++) {
+                const VkVertexInputAttributeDescription& d = v->pVertexAttributeDescriptions[a];
+                at += snprintf(line + at, sizeof line - at, " %u:%d@%u", d.location, d.format, d.offset);
+            }
+            printf("%s\n", line);
+        }
         const VkPipelineInputAssemblyStateCreateInfo* ia = infos[i].pInputAssemblyState;
         if (ia && ia->primitiveRestartEnable) REFUSE("pipeline: primitive restart");
         const VkPipelineColorBlendStateCreateInfo* cb = infos[i].pColorBlendState;
@@ -99,7 +159,12 @@ static VkResult VKAPI_CALL CheckGraphicsPipelines(VkDevice device, VkPipelineCac
         const VkPipelineMultisampleStateCreateInfo* ms = infos[i].pMultisampleState;
         if (ms && ms->sampleShadingEnable) REFUSE("pipeline: sample shading");
     }
-    return gRealCreateGraphicsPipelines(device, cache, count, infos, alloc, pipelines);
+    const double start = Now();
+    VkResult r = gRealCreateGraphicsPipelines(device, cache, count, infos, alloc, pipelines);
+    gPipelineMs += Now() - start;
+    gPipelines += count;
+    if (r != VK_SUCCESS) printf("pipeline: vkCreateGraphicsPipelines returned %d\n", r);
+    return r;
 }
 
 static VkResult VKAPI_CALL CheckRenderPass(VkDevice device, const VkRenderPassCreateInfo* info,
@@ -330,13 +395,20 @@ static int gModules;
 
 static VkResult VKAPI_CALL DumpShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
                                             const VkAllocationCallbacks* alloc, VkShaderModule* module) {
+#ifndef __XSDK__
     char name[512];
-    snprintf(name, sizeof name, "%s/%03d.spv", gOut.c_str(), gModules++);
+    snprintf(name, sizeof name, "%s/%03d.spv", gOut.c_str(), gModules);
     if (FILE* f = fopen(name, "wb")) {
         fwrite(info->pCode, 1, info->codeSize, f);
         fclose(f);
     }
-    return gRealCreateShaderModule(device, info, alloc, module);
+#endif
+    gModules++;
+    const double start = Now();
+    VkResult r = gRealCreateShaderModule(device, info, alloc, module);
+    gModuleMs += Now() - start;
+    if (r != VK_SUCCESS) printf("shader module %d: vkCreateShaderModule returned %d\n", gModules - 1, r);
+    return r;
 }
 
 // One VkDeviceMemory an allocation, as vulkan4xenon would be given.
@@ -418,19 +490,28 @@ private:
     PFN_vkBindBufferMemory vkBindBufferMemory;
 };
 
+// Bytes in the colour type's order, as a codec writes them: an SkColor stored as an integer has its bytes the other
+// way round on the console, where skia-xsdk.patch keeps BGRA's bytes B, G, R, A in memory as on a little-endian CPU.
 static sk_sp<SkImage> Cover(int w, int h) {
     SkBitmap bitmap;
     bitmap.allocN32Pixels(w, h);
+    const bool bgra = bitmap.colorType() == kBGRA_8888_SkColorType;
     for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            *bitmap.getAddr32(x, y) = SkColorSetARGB(255, x * 255 / w, y * 255 / h, (x ^ y) & 255);
+        for (int x = 0; x < w; x++) {
+            const uint8_t r = x * 255 / w, g = y * 255 / h, b = (x ^ y) & 255;
+            uint8_t* p = (uint8_t*)bitmap.getAddr32(x, y);
+            p[0] = bgra ? b : r;
+            p[1] = g;
+            p[2] = bgra ? r : b;
+            p[3] = 255;
+        }
     bitmap.setImmutable();
     return bitmap.asImage();
 }
 
 // One frame of the bench's tiles scene, roughly: 14 tiles, each a cover scaled into it at a fractional x, a gradient
 // over its foot, a two-line caption, the whole tile in an opacity layer (Avalonia's Opacity).
-static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover) {
+static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover, bool layered = true) {
     c->clear(0xFF101820);
     SkFont font(face, 17);
     SkColor fade[2] = {0x00000000, 0xE0000000};
@@ -438,7 +519,7 @@ static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover) {
         const float x = 24.4f + (i % 7) * 194, y = 24 + (i / 7) * 250;
         SkPaint layer;
         layer.setAlphaf(i == 3 ? 1.0f : 0.85f);
-        c->saveLayer(SkRect::MakeXYWH(x, y, 176, 232), &layer);
+        if (layered) c->saveLayer(SkRect::MakeXYWH(x, y, 176, 232), &layer);
         c->drawImageRect(cover, SkRect::MakeXYWH(x, y, 176, 232), SkSamplingOptions(SkFilterMode::kLinear), nullptr);
         SkPoint pts[2] = {{x, y + 140}, {x, y + 232}};
         SkPaint g;
@@ -452,7 +533,7 @@ static void Tiles(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> cover) {
         c->drawString(line, x + 8, y + 196, font, t);
         t.setColor(0xFFB0B0B0);
         c->drawString("Arcade (34)", x + 8, y + 218, font, t);
-        c->restore();
+        if (layered) c->restore();
     }
 }
 
@@ -510,11 +591,18 @@ static void Scene(SkCanvas* c, sk_sp<SkTypeface> face, sk_sp<SkImage> gpuCover, 
 }
 
 int main(int argc, char** argv) {
+#ifdef __XSDK__
+    gOut = "/game:/out";
+    gGetInstanceProc = vkGetInstanceProcAddr;
+    const char* fontDir = "/game:/fonts/";
+#else
     setvbuf(stdout, nullptr, _IONBF, 0);
     gOut = argc > 1 ? argv[1] : "spv";
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { puts("no libvulkan"); return 1; }
     gGetInstanceProc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    const char* fontDir = "/usr/share/fonts/truetype/dejavu/";
+#endif
     auto createInstance = (PFN_vkCreateInstance)gGetInstanceProc(nullptr, "vkCreateInstance");
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "probe", 0, "probe", 0, VK_API_VERSION_1_0};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr};
@@ -603,7 +691,7 @@ int main(int argc, char** argv) {
     options.fDisableTessellationPathRenderer = true;  // its shaders don't go through xost (CONSOLE.md)
     sk_sp<GrDirectContext> ctx = GrDirectContext::MakeVulkan(backend, options);
     if (!ctx) { puts("no Skia context"); return 1; }
-    sk_sp<SkFontMgr> fonts = SkFontMgr_New_Custom_Directory("/usr/share/fonts/truetype/dejavu/");
+    sk_sp<SkFontMgr> fonts = SkFontMgr_New_Custom_Directory(fontDir);
     sk_sp<SkTypeface> face = fonts->legacyMakeTypeface("DejaVu Sans", SkFontStyle());
     sk_sp<SkSurface> surface = SkSurfaces::RenderTarget(ctx.get(), skgpu::Budgeted::kNo,
                                                         SkImageInfo::MakeN32Premul(1280, 720));
@@ -623,6 +711,10 @@ int main(int argc, char** argv) {
     for (int step = 0; step <= 24; step++) {
         int before = gModules;
         gCounts = {};
+        if (step > 0 && step < 24) {
+            surface->getCanvas()->clear(SK_ColorWHITE);
+            raster->getCanvas()->clear(SK_ColorWHITE);
+        }
         Scene(surface->getCanvas(), face, gpuCover, step);
         ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
         const Counts n = gCounts;
@@ -642,7 +734,7 @@ int main(int argc, char** argv) {
                "binds %d, uploads %d (%d KB), downloads %d, copies %d, blits %d, resolves %d, clears %d\n",
                step, before, gModules - 1, off, worst, n.passes, n.smallAreas, n.draws, n.binds, n.uploads,
                n.uploadBytes / 1024, n.downloads, n.copies, n.blits, n.resolves, n.clears);
-        if (step == 22 || step == 23 || step == 24) {
+        if (step > 0) {
             char name[64];
             snprintf(name, sizeof name, "gpu_%02d.png", step);
             png(gpuPixels, name);
@@ -650,6 +742,45 @@ int main(int argc, char** argv) {
             png(cpuPixels, name);
         }
     }
+    printf("%d shader modules made in %.1f ms, %d pipelines in %.1f ms\n", gModules, gModuleMs, gPipelines,
+           gPipelineMs);
+
+    // A frame like the tiles scene's, over and over: with its opacity layers and without, on the GPU (what recording
+    // and flushing take the CPU; the frame with the GPU waited for) and on the CPU.
+    for (int layered = 1; layered >= 0; layered--) {
+        const int frames = 60;
+        Tiles(surface->getCanvas(), face, gpuCover, layered);  // pipelines made, glyphs uploaded
+        ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
+        double record = 0, flush = 0;
+        const double start = Now();
+        for (int i = 0; i < frames; i++) {
+            const double t0 = Now();
+            Tiles(surface->getCanvas(), face, gpuCover, layered);
+            const double t1 = Now();
+            ctx->flushAndSubmit(surface.get(), GrSyncCpu::kNo);
+            record += t1 - t0;
+            flush += Now() - t1;
+        }
+        ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
+        const double unsynced = (Now() - start) / frames;
+        const double startSync = Now();
+        for (int i = 0; i < frames; i++) {
+            Tiles(surface->getCanvas(), face, gpuCover, layered);
+            ctx->flushAndSubmit(surface.get(), GrSyncCpu::kYes);
+        }
+        const double synced = (Now() - startSync) / frames;
+        Tiles(raster->getCanvas(), face, cover, layered);
+        const double startCpu = Now();
+        for (int i = 0; i < frames / 4; i++) Tiles(raster->getCanvas(), face, cover, layered);
+        const double cpu = (Now() - startCpu) / (frames / 4);
+        printf("tiles %s: GPU %.2f ms a frame (recording %.2f, flushing %.2f), %.2f ms waiting for each; CPU %.2f ms\n",
+               layered ? "with layers" : "without layers", unsynced, record / frames, flush / frames, synced, cpu);
+    }
+    surface->readPixels(gpuPixels, 0, 0);
+    raster->readPixels(cpuPixels, 0, 0);
+    png(gpuPixels, "gpu_tiles.png");
+    png(cpuPixels, "cpu_tiles.png");
+
     if (FILE* f = fopen((gOut + "/procs.txt").c_str(), "w")) {
         for (const std::string& n : gProcNames) fprintf(f, "%s\n", n.c_str());
         fclose(f);
