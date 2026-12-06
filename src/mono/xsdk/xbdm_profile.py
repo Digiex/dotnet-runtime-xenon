@@ -9,6 +9,11 @@ Each sample is one thread stopped for one round trip, a millisecond or two; a th
 in the kernel (addresses from 0x80000000 to 0x82000000). Thread names come from the title's memory, as XBDM's
 threadinfo points at them: xsdk's pthread_setname_np and .NET's Thread.Name set them.
 
+--stacks also walks each sample's stack by its back chain (word 0 of a frame is the caller's frame, and the caller's
+frame's word 1 the return address saved there, in the SysV PowerPC frames both GCC and Mono's JIT lay out), from the
+thread's r1 through the kernel's frames into the title's, up to MAX_FRAMES; the report then adds each function's
+inclusive share: the samples it was anywhere on the stack in.
+
 report: names each address. Code in the title's image from the linked ELF's symbols (powerpc-xsdk-elf-nm, run in
 WSL); JIT-compiled code from the map host.c writes with "env:XSDK_JIT_MAP=<path>" in app.txt (fetch it from the
 console after the run). Prints, per thread, the functions most samples stopped in, and the callers (by Lr) of the
@@ -92,6 +97,35 @@ def interrupted(stack):
     return 0, 0
 
 
+MAX_FRAMES = 24
+
+
+def walk(x, r1, stack):
+    """Return addresses of the title code on the stack, innermost first, by the back chain from r1. stack holds
+    the bytes from r1 on; a frame outside it is read from the console."""
+    def word(address):
+        offset = address - r1
+        if 0 <= offset <= len(stack) - 4:
+            return struct.unpack('>I', stack[offset:offset + 4])[0]
+        return struct.unpack('>I', x.memory(address, 4))[0]
+    returns = []
+    sp = r1
+    for _ in range(MAX_FRAMES + 16):  # the kernel's frames come first
+        try:
+            caller = word(sp)
+            if caller <= sp or caller - sp > 0x10000:
+                break
+            ret = word(caller + 4)
+        except (IOError, struct.error):
+            break
+        if ret >= 0x82000000 and ret & 3 == 0:
+            returns.append(ret)
+            if len(returns) >= MAX_FRAMES:
+                break
+        sp = caller
+    return returns
+
+
 def threads(x):
     """{thread id: name} for the running title's threads."""
     named = {}
@@ -130,14 +164,16 @@ def sample(args):
                     stack = x.memory(r1, STACK_SCAN)
                     iar, lr = interrupted(stack)
                     if not iar:  # a wait in the kernel goes deeper than an interrupt
-                        iar, lr = interrupted(stack + x.memory(r1 + STACK_SCAN, DEEP_SCAN - STACK_SCAN))
+                        stack += x.memory(r1 + STACK_SCAN, DEEP_SCAN - STACK_SCAN)
+                        iar, lr = interrupted(stack)
+                    returns = walk(x, r1, stack) if args.stacks and iar and not kernel(iar) else []
                 finally:
                     x.command('resume thread=%s' % tid)
             except IOError as e:
                 if 'XBDM closed' in str(e):
                     raise
                 continue  # the thread ended
-            samples.append([named[tid], iar, lr])
+            samples.append([named[tid], iar, lr] + ([returns] if args.stacks else []))
     per = collections.Counter(s[0] for s in samples)
     print('%d samples in %.0f s: %s' % (len(samples), args.seconds, dict(per)))
     with open(args.out, 'w') as f:
@@ -184,8 +220,11 @@ def report(args):
     data = json.load(open(args.samples))
     symbols = Symbols(args.elf, args.map)
     by_thread = collections.defaultdict(list)
-    for name, iar, lr in data['samples']:
+    stacks = collections.defaultdict(list)
+    for sample_ in data['samples']:
+        name, iar, lr = sample_[:3]
         by_thread[name].append((iar, lr))
+        stacks[name].append([iar] + (sample_[3] if len(sample_) > 3 else []))
     for name, samples in sorted(by_thread.items(), key=lambda kv: -len(kv[1])):
         if args.thread and name != args.thread:
             continue
@@ -200,6 +239,14 @@ def report(args):
         for function, _ in counts.most_common(5):
             top = ', '.join('%s %d' % (c, n) for c, n in callers[function].most_common(3))
             print('    %s <- %s' % (function[:60], top))
+        walked = [st for st in stacks[name] if len(st) > 1]
+        if walked:
+            inclusive = collections.Counter()
+            for st in walked:
+                inclusive.update(set(symbols.name(a) for a in st))
+            print('  inclusive (on the stack in %d samples with stacks):' % len(walked))
+            for function, n in inclusive.most_common(args.top):
+                print('%6.1f%%  %s' % (100.0 * n / len(walked), function))
 
 
 def main():
@@ -211,6 +258,7 @@ def main():
     s.add_argument('--seconds', type=float, default=20)
     s.add_argument('--after', type=float, default=0)
     s.add_argument('--threads')
+    s.add_argument('--stacks', action='store_true')
     r = sub.add_parser('report')
     r.add_argument('samples')
     r.add_argument('--elf')

@@ -45,7 +45,17 @@
 #define SAVE_REGS_ON_STACK __builtin_unwind_init ();
 #endif
 
+#ifdef HOST_XSDK
+// Every safepoint loads this, and the coop counters below are written on every GC-safe transition (each P/Invoke) by
+// every thread. Sharing Xenon's 128-byte cache line with them made the load miss in L1: a third of Avalonia's render
+// thread sat on it (src/mono/xsdk/CONSOLE.md, "The safepoint flag's cache line"). The counters get a line of their
+// own too (COOP_COUNTER_ALIGN).
+volatile size_t mono_polling_required __attribute__ ((aligned (128)));
+#define COOP_COUNTER_ALIGN __attribute__ ((aligned (128)))
+#else
 volatile size_t mono_polling_required;
+#define COOP_COUNTER_ALIGN
+#endif
 
 // FIXME: This would be more efficient if instead of instantiating the stack it just pushed a simple depth counter up and down,
 // perhaps with a per-thread cookie in the high bits.
@@ -102,7 +112,7 @@ check_info (MonoThreadInfo *info, const gchar *action, const gchar *state, const
 #endif
 }
 
-static int coop_reset_blocking_count;
+static int coop_reset_blocking_count COOP_COUNTER_ALIGN;
 static int coop_try_blocking_count;
 static int coop_do_blocking_count;
 static int coop_do_polling_count;

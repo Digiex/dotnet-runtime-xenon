@@ -1143,3 +1143,28 @@ primitives on a 32-bit target it gave up (`return NULL`), and the managed body r
 PowerPC, a target without unaligned loads in Mono, copies byte by byte. The fix keeps the intrinsic on 32-bit and
 loads the 8 bytes from the local that holds the value. That local is aligned, so the load needs no
 `MONO_INST_UNALIGNED`. The regressions basic, basic-float, basic-long, basic-math and arrays pass in xenia with it.
+
+## The safepoint flag's cache line (2026-12-07)
+
+Every JIT-compiled method's safepoint loads `mono_polling_required`. In the linked host it shared Xenon's 128-byte
+cache line with `coop_do_blocking_count` and the other coop counters, which every thread writes on each GC-safe
+transition (each P/Invoke). A profile of Avalonia's render thread had most of `RenderDataReader.Peek`'s samples on
+that load, so `mono-threads-coop.c` now aligns the flag, and the counters, to lines of their own on xsdk. The render
+thread's time did not measurably change (Silverdash's scroll, the devkit, before and after): the samples there were
+the method's own work, not the miss. It stays, as the cheaper layout.
+
+## Inlining by cost (2026-12-07)
+
+Past the IL size limit (100 bytes on xsdk), Mono inlines a call only if the callee's cost, counted while it is
+compiled into the caller, stays under 60: each branch costs 10 and calls add more, so a span's `Slice` and
+`MemoryMarshal.Read`, with their range checks' throws, put Avalonia's `RenderDataReader.Peek` over it. On xsdk the
+limit is `MONO_INLINE_COST_LIMIT` (60 unless set; `env:MONO_INLINE_COST_LIMIT=150` in app.txt). 150 against 60 on
+Silverdash's held scroll on the devkit: the same frame rate within noise (games 39.5/42.0 against 37.7/41.4 fps,
+apps 23.1/25.5 against 23.2/24.9), so the default stays.
+
+## Profiling with call stacks (2026-12-07)
+
+`xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into
+the title's, and `report` then prints each function's inclusive share. Silverdash's render thread with it: 40% of
+its samples were in `xenon_gpu_acquire` (`vkAcquireNextImageKHR`, `xsdk_present_begin`), waiting for the last frame
+to flip, which led to the ADK's third swapchain image (its docs/console-runs.md, "Three swapchain images").

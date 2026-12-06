@@ -4941,7 +4941,22 @@ inline_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignature *fsig,
 	cfg->disable_inline = prev_disable_inline;
 	cfg->inline_depth --;
 
+#ifdef HOST_XSDK
+	/*
+	 * Xenon: the cost limit is MONO_INLINE_COST_LIMIT, 60 unless set. A span's Slice and MemoryMarshal.Read cost
+	 * more than 60 through their range checks' throw calls, so methods like Avalonia's RenderDataReader.Peek stayed
+	 * calls (src/mono/xsdk/CONSOLE.md, "Inlining by cost").
+	 */
+	static int inline_cost_limit = -1;
+	if (inline_cost_limit < 0) {
+		char *limit = g_getenv ("MONO_INLINE_COST_LIMIT");
+		inline_cost_limit = limit ? atoi (limit) : 60;
+		g_free (limit);
+	}
+	if ((costs >= 0 && costs < inline_cost_limit) || inline_always || (costs >= 0 && aggressive_inline_method (cfg, cmethod))) {
+#else
 	if ((costs >= 0 && costs < 60) || inline_always || (costs >= 0 && aggressive_inline_method (cfg, cmethod))) {
+#endif
 		if (cfg->verbose_level > 2)
 			printf ("INLINE END %s -> %s\n", mono_method_full_name (cfg->method, TRUE), mono_method_full_name (cmethod, TRUE));
 
