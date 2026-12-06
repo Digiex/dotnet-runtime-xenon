@@ -301,6 +301,9 @@ int main(void)
 	mono_xsdk_pinvoke_register_library("libSkiaSharp", skia_lookup);
 	mono_xsdk_pinvoke_register_library("libHarfBuzzSharp", harfbuzz_lookup);
 #endif
+	// app.txt's env:XSDK_STDOUT_UNBUFFERED=1: every line reaches default.log at once, for a title that hangs.
+	if (getenv("XSDK_STDOUT_UNBUFFERED"))
+		setvbuf(stdout, NULL, _IONBF, 0);
 	for (int i = 0; xsdk_aot_modules && xsdk_aot_modules[i]; i++)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)

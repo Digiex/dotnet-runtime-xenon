@@ -95,7 +95,7 @@ vcall_membase: src1:b len:32 clob:c
 call_reg: dest:a src1:i len:16 clob:c
 call_membase: dest:a src1:b len:16 clob:c
 iconst: dest:i len:8
-r4const: dest:f len:12
+r4const: dest:f len:20
 r8const: dest:f len:24
 label: len:0
 store_membase_reg: dest:b src1:i len:12

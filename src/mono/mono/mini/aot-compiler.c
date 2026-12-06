@@ -112,13 +112,16 @@ get_method_nofail (MonoClass *klass, const char *method_name, int param_count, i
 #define EMIT_WIN32_UNWIND_INFO
 #endif
 
-#if defined(TARGET_ANDROID) || defined(__linux__)
+#if defined(TARGET_XSDK)
+/* Tables out of .text, where Xenia's analysis took them for code; linked statically, nothing moves at load time */
+#define RODATA_REL_SECT ".rodata"
+#elif defined(TARGET_ANDROID) || defined(__linux__)
 #define RODATA_REL_SECT ".data.rel.ro"
 #else
 #define RODATA_REL_SECT ".text"
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(TARGET_XSDK)
 #define RODATA_SECT ".rodata"
 #elif defined(TARGET_MACH)
 #define RODATA_SECT ".section __TEXT, __const"
@@ -2031,6 +2034,17 @@ arch_emit_plt_entry (MonoAotCompile *acfg, const char *got_symbol, guint32 plt_i
 #elif defined(TARGET_POWERPC)
 		/* The GOT address is guaranteed to be in r30 by OP_LOAD_GOTADDR */
 		emit_unset_mode (acfg);
+#if defined(TARGET_XSDK)
+		/*
+		 * r12, not r11: r11 is MONO_ARCH_RGCTX_REG and MONO_ARCH_IMT_REG, an argument of calls that go through
+		 * PLT entries (a shared generic method's vtable), which r11 as scratch would lose.
+		 */
+		fprintf (acfg->fp, "lis 12, %d@h\n", offset);
+		fprintf (acfg->fp, "ori 12, 12, %d@l\n", offset);
+		fprintf (acfg->fp, "add 12, 12, 30\n");
+		fprintf (acfg->fp, "%s 12, 0(12)\n", PPC_LD_OP);
+		fprintf (acfg->fp, "mtctr 12\n");
+#else
 		fprintf (acfg->fp, "lis 11, %d@h\n", offset);
 		fprintf (acfg->fp, "ori 11, 11, %d@l\n", offset);
 		fprintf (acfg->fp, "add 11, 11, 30\n");
@@ -2040,6 +2054,7 @@ arch_emit_plt_entry (MonoAotCompile *acfg, const char *got_symbol, guint32 plt_i
 		fprintf (acfg->fp, "%s 11, 0(11)\n", PPC_LD_OP);
 #endif
 		fprintf (acfg->fp, "mtctr 11\n");
+#endif
 		fprintf (acfg->fp, "bctr\n");
 		emit_int32 (acfg, info_offset);
 #else
@@ -2450,19 +2465,22 @@ arch_emit_specific_trampoline (MonoAotCompile *acfg, int offset, int *tramp_size
 	emit_unset_mode (acfg);
 	/* Load mscorlib got address */
 	fprintf (acfg->fp, "%s 0, %d(30)\n", PPC_LD_OP, (int)sizeof (target_mgreg_t));
-	/* Load generic trampoline address */
-	fprintf (acfg->fp, "lis 11, %d@h\n", (int)(offset * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "ori 11, 11, %d@l\n", (int)(offset * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "%s 11, 11, 0\n", PPC_LDX_OP);
+	/*
+	 * Load generic trampoline address. Through r12, not r11: r11 can hold the call's rgctx or IMT argument
+	 * (MONO_ARCH_RGCTX_REG, MONO_ARCH_IMT_REG), which the generic trampoline saves and the method gets.
+	 */
+	fprintf (acfg->fp, "lis 12, %d@h\n", (int)(offset * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "ori 12, 12, %d@l\n", (int)(offset * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "%s 12, 12, 0\n", PPC_LDX_OP);
 #ifdef PPC_USES_FUNCTION_DESCRIPTOR
-	fprintf (acfg->fp, "%s 11, 0(11)\n", PPC_LD_OP);
+	fprintf (acfg->fp, "%s 12, 0(12)\n", PPC_LD_OP);
 #endif
-	fprintf (acfg->fp, "mtctr 11\n");
+	fprintf (acfg->fp, "mtctr 12\n");
 	/* Load trampoline argument */
 	/* On ppc, we pass it normally to the generic trampoline */
-	fprintf (acfg->fp, "lis 11, %d@h\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "ori 11, 11, %d@l\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "%s 0, 11, 0\n", PPC_LDX_OP);
+	fprintf (acfg->fp, "lis 12, %d@h\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "ori 12, 12, %d@l\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "%s 0, 12, 0\n", PPC_LDX_OP);
 	/* Branch to generic trampoline */
 	fprintf (acfg->fp, "bctr\n");
 
@@ -2646,19 +2664,22 @@ arch_emit_static_rgctx_trampoline (MonoAotCompile *acfg, int offset, int *tramp_
 	emit_unset_mode (acfg);
 	/* Load mscorlib got address */
 	fprintf (acfg->fp, "%s 0, %d(30)\n", PPC_LD_OP, (int)sizeof (target_mgreg_t));
-	/* Load rgctx */
-	fprintf (acfg->fp, "lis 11, %d@h\n", (int)(offset * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "ori 11, 11, %d@l\n", (int)(offset * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "%s %d, 11, 0\n", PPC_LDX_OP, MONO_ARCH_RGCTX_REG);
+	/*
+	 * Load rgctx. Through r12: the rgctx goes in r11 (MONO_ARCH_RGCTX_REG), which loading the target address
+	 * through r11 overwrote, so the method got its own address as its rgctx.
+	 */
+	fprintf (acfg->fp, "lis 12, %d@h\n", (int)(offset * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "ori 12, 12, %d@l\n", (int)(offset * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "%s %d, 12, 0\n", PPC_LDX_OP, MONO_ARCH_RGCTX_REG);
 	/* Load target address */
-	fprintf (acfg->fp, "lis 11, %d@h\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "ori 11, 11, %d@l\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
-	fprintf (acfg->fp, "%s 11, 11, 0\n", PPC_LDX_OP);
+	fprintf (acfg->fp, "lis 12, %d@h\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "ori 12, 12, %d@l\n", (int)((offset + 1) * sizeof (target_mgreg_t)));
+	fprintf (acfg->fp, "%s 12, 12, 0\n", PPC_LDX_OP);
 #ifdef PPC_USES_FUNCTION_DESCRIPTOR
-	fprintf (acfg->fp, "%s 2, %d(11)\n", PPC_LD_OP, (int)sizeof (target_mgreg_t));
-	fprintf (acfg->fp, "%s 11, 0(11)\n", PPC_LD_OP);
+	fprintf (acfg->fp, "%s 2, %d(12)\n", PPC_LD_OP, (int)sizeof (target_mgreg_t));
+	fprintf (acfg->fp, "%s 12, 0(12)\n", PPC_LD_OP);
 #endif
-	fprintf (acfg->fp, "mtctr 11\n");
+	fprintf (acfg->fp, "mtctr 12\n");
 	/* Branch to the target address */
 	fprintf (acfg->fp, "bctr\n");
 

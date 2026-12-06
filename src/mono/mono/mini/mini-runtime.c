@@ -1288,8 +1288,10 @@ mono_patch_info_hash (gconstpointer data)
 	case MONO_PATCH_INFO_X128_GOT:
 		return hash | (guint32)*(double*)ji->data.target;
 	case MONO_PATCH_INFO_R8_GOT:
+	case MONO_PATCH_INFO_R8: /* PowerPC's AOT code loads double constants through the GOT (method-to-ir.c) */
 		return hash | (guint32)*(double*)ji->data.target;
 	case MONO_PATCH_INFO_R4_GOT:
+	case MONO_PATCH_INFO_R4:
 		return hash | (guint32)*(float*)ji->data.target;
 	default:
 		printf ("info type: %d\n", ji->type);

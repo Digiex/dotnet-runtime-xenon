@@ -320,8 +320,15 @@ mono_valloc (void *addr, size_t length, int flags, MonoMemAccountType type)
 	}
 	END_CRITICAL_SECTION;
 
-	if (ptr == MAP_FAILED)
+	if (ptr == MAP_FAILED) {
+#ifdef TARGET_XSDK
+		/* xsdk's mmap commits all of it: say how much was asked for, and for what */
+		g_printerr ("mono_valloc: %zu bytes for %s failed\n", length, mono_mem_account_type_name (type));
+		if (g_hasenv ("MONO_XSDK_VALLOC_ABORT"))
+			abort (); /* xsdk's abort prints the callers */
+#endif
 		return NULL;
+	}
 
 	mono_account_mem (type, (ssize_t)length);
 

@@ -378,11 +378,20 @@ decode_uint_with_len (int len, guint8 *p)
 {
 	int value = 0;
 
+	/* encode_int () and encode_int16 () (aot-compiler.c) write the target's byte order */
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+	if (len == 2) {
+		value = ((guint32)p [0] << 8) + (guint32)p [1];
+	} else if (len == 4) {
+		value = ((guint32)p [0] << 24) + ((guint32)p [1] << 16) + ((guint32)p [2] << 8) + (guint32)p [3];
+	} else {
+#else
 	if (len == 2) {
 		value = (guint32)p [0] + ((guint32)p [1] << 8);
 	} else if (len == 4) {
 		value = (guint32)p [0] + ((guint32)p [1] << 8) + ((guint32)p [2] << 16) + ((guint32)p [3] << 24);
 	} else {
+#endif
 		g_assert_not_reached ();
 	}
 	return value;

@@ -1221,6 +1221,15 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 			int alignment = 0;
 			const int element_size = mono_type_size (t, &alignment);
 			const int num_elements = mono_type_size (field->type, &alignment) / element_size;
+#if G_BYTE_ORDER != G_LITTLE_ENDIAN
+			/*
+			 * The field's data is little-endian in the assembly; AOT code would point at it as it is (an RVA patch),
+			 * so on big-endian it calls RuntimeHelpers.CreateSpan, which byte-swaps (mono_get_span_data_from_field).
+			 * Without this, HashHelpers.GetPrime's 3 read as 0x03000000 on the Xbox 360.
+			 */
+			if (cfg->compile_aot && element_size > 1)
+				return NULL;
+#endif
 			const int obj_size = MONO_ABI_SIZEOF (MonoObject);
 
 			MonoInst* span = mono_compile_create_var (cfg, fsig->ret, OP_LOCAL);

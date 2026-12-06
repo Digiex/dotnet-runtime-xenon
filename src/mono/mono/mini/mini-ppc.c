@@ -4762,12 +4762,20 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			ppc_bl (code, 1);
 			ppc_mflr (code, ppc_r12);
 			ppc_b (code, 3);
-			*(double*)code = *(double*)ins->inst_p0;
+			memcpy (code, ins->inst_p0, sizeof (double)); /* code is only word aligned */
 			code += 8;
 			ppc_lfd (code, ins->dreg, 8, ppc_r12);
 			break;
 		case OP_R4CONST:
-			g_assert_not_reached ();
+			g_assert (cfg->compile_aot);
+
+			/* As OP_R8CONST: the float sits in the code, after a branch over it; lfs makes it a double */
+			ppc_bl (code, 1);
+			ppc_mflr (code, ppc_r12);
+			ppc_b (code, 2);
+			memcpy (code, ins->inst_p0, sizeof (float));
+			code += 4;
+			ppc_lfs (code, ins->dreg, 8, ppc_r12);
 			break;
 		case OP_STORER8_MEMBASE_REG:
 			if (ppc_is_imm16 (ins->inst_offset)) {
@@ -5988,8 +5996,12 @@ mono_arch_emit_prolog (MonoCompile *cfg)
 
 				if (inst->opcode == OP_VTARG_ADDR) {
 					/* read where the caller put it (mono_arch_allocate_vars) */
-					g_assert (ppc_is_imm16 (inst->inst_left->inst_offset));
-					ppc_stptr (code, ppc_r12, inst->inst_left->inst_offset, inst->inst_left->inst_basereg);
+					if (ppc_is_imm16 (inst->inst_left->inst_offset)) {
+						ppc_stptr (code, ppc_r12, inst->inst_left->inst_offset, inst->inst_left->inst_basereg);
+					} else {
+						ppc_load (code, ppc_r0, inst->inst_left->inst_offset);
+						ppc_stptr_indexed (code, ppc_r12, inst->inst_left->inst_basereg, ppc_r0);
+					}
 				} else {
 				g_assert (ppc_is_imm16 (inst->inst_offset));
 				code = emit_memcpy (code, ainfo->vtsize, inst->inst_basereg, inst->inst_offset, ppc_r12, 0);
