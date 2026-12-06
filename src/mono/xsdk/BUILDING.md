@@ -109,17 +109,11 @@ System.Collections,System.Threading.Thread,System.ObjectModel,System.ComponentMo
 .\Run-Smoke.ps1 -Title host.c -NoBuild -Skia -V4X -Extra xenon_display.c,xenon_display_shaders.c -Stage $stage -Seconds 560 -IdleSeconds 240 -Gui
 ```
 
-AvaloniaBench is built the same way, with these changes:
-- `-Source AvaloniaScene.cs,AvaloniaBench.cs,XsdkPlatform.cs,GamePad.cs,TileGrid.cs,Hub.cs,Pages.cs -App AvaloniaBench`;
-- `System.Linq` and `System.Threading` added to `-References`;
-- the arguments are the out folder and the seconds each scene runs.
-
-Drawn on the GPU (CONSOLE.md, "Avalonia on the GPU"), AvaloniaBench is built with these changes too:
-- `XsdkGpu.cs` added to `-Source`, and `XSDK_GPU` to `-Defines`;
-- `-CompileReferences <copy of Avalonia.Skia.dll>`, made by the workspace's `Publicize-Assembly.ps1`
-  (`-Types Avalonia.Skia.ISkiaGpu`): `Stage-Managed.ps1` compiles against it, and stages the real one;
-- linked against `SKIA_GPU=vulkan build_skia.sh <source> ~/build/skia-xsdk-vk` (`-SkiaOut ~/build/skia-xsdk-vk`),
-  with xsdk's xost fixes in `libxsdk.a` (branch `xost-position-readback`).
+AvaloniaBench, the Avalonia platform it ran on (`XsdkPlatform.cs`, `XsdkGpu.cs`, `GamePad.cs`) and the Silverdash
+controls ported for it (`TileGrid.cs`, `Hub.cs`, `Pages.cs`) moved to the Xbox 360 Homebrew App Development Kit
+(`tests\AvaloniaBench`, `library\Adk360.Platform`, `library\Adk360.Controls`; its `docs/bench.md`). There it builds as
+an app on the kit's platform. CONSOLE.md keeps the bench's history; its earlier runs were built from this folder
+(git history has the files).
 
 Xenia runs need `--writable_code_segments=true` for the JIT. Treat Xenia's timings and pixels as Xenia's: it doesn't
 check alignment, model GPU time or need a real display (CONSOLE.md).
@@ -163,76 +157,3 @@ Some limits and tools:
 | `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
 | `AvaloniaXenon.cs` | Avalonia on the screen through vulkan4xenon, read back before presenting, controller input, a live loop | `xenon_display.c` |
-| `AvaloniaBench.cs` | animation scenes with an on-screen counter, then a results table, on `XsdkPlatform.cs` | `xenon_display.c` |
-| `XsdkPlatform.cs` | an Avalonia platform of xsdk's own (below), used by AvaloniaBench | — |
-| `GamePad.cs` | the Xbox Silverlight runtime's gamepad events as Avalonia routed events, from a polled controller | `xenon_display.c` (`xenon_pad_state`) |
-| `TileGrid.cs` | Silverdash360's TileGrid ported to Avalonia (SILVERDASH.md), used by AvaloniaBench's `grid` scene | — |
-| `Hub.cs` | Silverdash360's hub ported to Avalonia: sections sliding in, wallpapers fading; AvaloniaBench's `hub` scene | — |
-| `Pages.cs` | Silverdash360's pages and navigation ported to Avalonia: a frame with a back stack, B, page transitions; AvaloniaBench's `pages` scene | — |
-
-AvaloniaBench runs eleven scenes, each for the given seconds:
-1. `static`: AvaloniaScene's controls standing still;
-2. `spin`: 8 squares turning;
-3. `slide`: 5 cards sliding;
-4. `fade`: an 800x440 card fading;
-5. `scroll`: a 300-row list scrolling;
-6. `full`: the whole window's gradient changing;
-7. `dots`: 120 dots circling;
-8. `tiles`: Silverdash's shelf of 300 covers stepping a column every 180 ms (CONSOLE.md);
-9. `grid`: Silverdash's TileGrid, ported, moved by scripted gamepad events;
-10. `hub`: Silverdash's hub, ported: sections sliding in and wallpapers fading, moved by scripted gamepad events;
-11. `pages`: Silverdash's pages, ported: the hub, a title's page and settings pages, A opening and B going back.
-
-A third argument names the scenes to run, comma-separated, variants included (`tiles-cached`, `grid-pad`,
-`grid-nocache`, `hub-nocache` and the rest; AvaloniaBench.cs lists them). `env:BENCH_HUB_TRACE=1` logs where each change of the hub
-script's buttons went: the element that took it and the section shown.
-
-`spin`, `slide` and `fade` move by Avalonia animations, and the other changes are driven from code. The counter in the
-top right is drawn by Avalonia in every frame. It shows the frame rate over the last second, the last frame's time and
-the means of each part:
-- jobs: `Dispatcher.UIThread.RunJobs`, which is layout, animation and input;
-- render: one `XsdkPlatform.Render()`, which is Skia drawing what changed into the window's framebuffer;
-- copy: the framebuffer's rows into the staging buffer;
-- GPU;
-- acquire and present.
-
-The log has the same numbers per scene, plus the 95th percentile and the longest frame. Each scene's last frame is
-written to `out/<scene>.raw`.
-
-A skips to the next scene and BACK ends the run.
-
-Before the scenes, AvaloniaBench logs its probes, each a frame's building block timed alone:
-- copies and fills of a frame;
-- a new framebuffer;
-- Skia's clear, image draws, a half-transparent rectangle, a gradient, a blurred shadow and a layer at half opacity;
-- 120 antialiased circles, as the `dots` scene draws them, alone and each under a clip;
-- the counter's text layout.
-
-`BENCH_PC` builds the same code for a PC, with the display calls stubbed, for comparison; a capture there reads the
-framebuffer last presented, so the PC run writes `out/<scene>.raw` too. The workspace's
-`avalonia-bench-pc\AvaloniaBench.csproj` compiles `AvaloniaScene.cs`, `AvaloniaBench.cs`, `XsdkPlatform.cs`, `GamePad.cs`, `TileGrid.cs`, `Hub.cs` and `Pages.cs` with
-`AVALONIA_XENON` and `BENCH_PC`, and `AllowUnsafeBlocks`, against Avalonia's `lib\` assemblies (next section). Run it as
-`dotnet AvaloniaBench.dll <out> <seconds>`.
-
-## XsdkPlatform
-
-`XsdkPlatform.cs` is an Avalonia 12.2.1 platform for one full-screen window, in place of Avalonia.Headless. An app
-sets it up with `AppBuilder.Configure<App>().UseSkia().UseXsdk(width, height)`; the first window it shows is
-`XsdkPlatform.Window`. A frame is three calls on the app's own thread:
-1. `Dispatcher.UIThread.RunJobs()`: layout, animations, input;
-2. `XsdkPlatform.Render()`: the compositor draws into `Window.Framebuffer`;
-3. present `Window.Framebuffer` with `Window.RowBytes` (`xenon_display_present`).
-
-The window keeps one framebuffer for its life: native memory, BGRA premultiplied, rows aligned to 128 bytes. Its
-render target says it keeps the last frame (`RetainsFrameContents`, `PreviousFrameIsRetained`), so Avalonia's
-compositor draws straight into it, and only where something changed. The headless platform hands each render a new
-framebuffer, so the compositor there keeps a layer of its own and blends all of it over the new framebuffer each
-frame. The render timer fires only from `Render`; animations take their time from its stopwatch. Controller input goes
-in as keys through `Window.KeyPress` and `KeyRelease`. Popups are drawn in the window's overlay layer.
-
-Avalonia's reference assemblies (`ref\` in its NuGet packages) lock `ITopLevelImpl`, `IWindowImpl` and
-`IPlatformRenderSurface` against implementations outside Avalonia: each has an internal member no C# can name, and some
-of their members are internal there. Its runtime assemblies (`lib\`) have neither, so the platform compiles against
-those. `Stage-Managed.ps1` does that already, since it compiles against the DLLs it stages. The PC project swaps
-`ref\` for `lib\` in a target of its own (`CompileAgainstAvaloniaLib`). This ties the platform to Avalonia's internals,
-so check it on each Avalonia update.
