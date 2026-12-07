@@ -1190,6 +1190,16 @@ Silverdash on the devkit, both in one session (on / off):
 
 The images must be compiled again for the new entry: `New-RuntimeProfile.ps1 -Aot` empties the ADK's image cache.
 
+## The GC-safe transition's register copy (2026-12-08)
+
+Each P/Invoke enters a GC-safe region, and `copy_stack_data_internal` copies the stack from there down. It does so
+after `__builtin_unwind_init`, which on xsdk stores r14-r31 and also f14-f31 and v14-v31, so the copy grew by a
+700-byte frame. In a profile of Avalonia's text layout (`ui.textbench` looped, the main thread sampled with
+`xbdm_profile.py`), this function was the second most common leaf, at 4.3%. On xsdk it now stores only the general
+registers, the only ones that can hold a reference. Silverdash on the devkit afterwards: text layout 0.778 ms a line
+against 0.788, the warm games scroll 13.4 ms a frame against 13.7, apps 17.1 against 17.3, and the hub 0.03 s sooner.
+That's small, but it's on every P/Invoke, and the render thread makes thousands of them a frame into Skia.
+
 ## Profiling with call stacks (2026-12-07)
 
 `xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into

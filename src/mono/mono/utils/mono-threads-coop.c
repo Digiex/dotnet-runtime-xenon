@@ -41,6 +41,9 @@
 #elif defined (HOST_WASM)
 //TODO: figure out wasm stack scanning
 #define SAVE_REGS_ON_STACK do {} while (0)
+#elif defined (HOST_XSDK)
+// copy_stack_data_internal () stores the general registers itself (XSDK_SAVE_GREGS).
+#define SAVE_REGS_ON_STACK do {} while (0)
 #else
 #define SAVE_REGS_ON_STACK __builtin_unwind_init ();
 #endif
@@ -182,7 +185,27 @@ copy_stack_data_internal (MonoThreadInfo *info, MonoStackData *stackdata_begin, 
 	MonoThreadUnwindState *state;
 	int stackdata_size;
 	gpointer dummy;
+#ifdef HOST_XSDK
+	/*
+	 * Only r14-r31, the callee-saved general registers, where the caller may keep a reference: __builtin_unwind_init
+	 * also stores f14-f31 and v14-v31, which hold none, and they made the frame copied below 700 bytes bigger. This ran
+	 * on every P/Invoke, 4% of Avalonia's text layout on the console (src/mono/xsdk/CONSOLE.md).
+	 */
+	guint64 saved_gregs [18];
+	__asm__ volatile (
+		"std 14, 0(%0)\n\tstd 15, 8(%0)\n\tstd 16, 16(%0)\n\tstd 17, 24(%0)\n\t"
+		"std 18, 32(%0)\n\tstd 19, 40(%0)\n\tstd 20, 48(%0)\n\tstd 21, 56(%0)\n\t"
+		"std 22, 64(%0)\n\tstd 23, 72(%0)\n\tstd 24, 80(%0)\n\tstd 25, 88(%0)\n\t"
+		"std 26, 96(%0)\n\tstd 27, 104(%0)\n\tstd 28, 112(%0)\n\tstd 29, 120(%0)\n\t"
+		"std 30, 128(%0)\n\tstd 31, 136(%0)"
+		: : "b" (saved_gregs) : "memory");
 	void* stackdata_end = return_stack_ptr (&dummy);
+	// The copy starts at the lower of the two, so that it holds the registers.
+	if ((char*)saved_gregs < (char*)stackdata_end)
+		stackdata_end = saved_gregs;
+#else
+	void* stackdata_end = return_stack_ptr (&dummy);
+#endif
 
 	SAVE_REGS_ON_STACK;
 
