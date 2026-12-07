@@ -1174,40 +1174,44 @@ to flip, which led to the ADK's third swapchain image (its docs/console-runs.md,
 The test host prints where its start went, in milliseconds on the monotonic clock: `host: main at <ms> ms; starting
 .NET at <ms> ms`, `host: .NET initialized at`, and `host: <assembly> opened at`, just before `mono_jit_exec`. It's the
 clock `Environment.TickCount64` reads, so a title's own marks line up with them (the ADK's `XboxApp.Mark` writes
-`startup: <what> at <ms> ms`). Silverdash's Avalonia port on the devkit, JIT only, from the host's `main`:
+`startup: <what> at <ms> ms`).
 
-| Step | Took |
+Silverdash's Avalonia port on the devkit, from the launch to its first frame on screen:
+
+| build | first frame |
 |---|---|
-| `main` to the app's assembly opened | 0.16 s |
-| to `XboxApp.Run` (Main's first methods compiled) | 0.6 s |
-| Avalonia set up (`SetupWithoutStarting`) | 4.6 s |
-| the dashboard's services, modules and hub page | 2.4 s |
-| `Window.Show` (the first measure and arrange) | 4.2 s |
-| the first frame begun, then presented | 2.3 s, 2.7 s |
+| JIT only | 18.4 s |
+| AOT, every method of twenty assemblies (a 99 MB XEX) | about 8 s |
+| AOT from a profile (43 MB) | 6.3–6.5 s |
+| Silverlight's NGen build, its hub page up | 4.5 s |
 
-That is 17 s to the first frame, almost all of it the JIT compiling the code each step runs for the first time; the
-dashboard's own work (reading the library cache) is under a second. Silverdash on Silverlight (NGen) shows its hub
-about 5.6 s after the launch.
+With the JIT, `main` to the first frame is 17 s, almost all of it compiling: Avalonia's setup 4.6 s, the first
+`Window.Show` 4.2 s. The ADK's docs/console-runs.md, "Startup", has each step.
 
 ### Ahead of time, from a profile
 
-The same start with AOT images linked in (the ADK's `Aot-XboxApp.ps1`): `main` to the first frame presented in 5.5 s
-with every method of twenty assemblies compiled (a 99 MB XEX), and 4.4 s with only the methods an AOT profile listed
-(51 MB). Launch to the hub on screen: about 16 s with the JIT, 8.3 s, then 5.8–6.3 s.
+Mono's AOT logging (`env:MONO_LOG_LEVEL=debug`, `env:MONO_LOG_MASK=aot`) showed what images without a profile left to
+the JIT: 1156 methods against 7848 found. They were mostly:
+- instances over value types that compiled code reaches through a virtual call (`SharedArrayPool<char>.Rent`);
+- P/Invoke and icall wrappers.
 
-Mono's AOT logging (`env:MONO_LOG_LEVEL=debug`, `env:MONO_LOG_MASK=aot`) showed what the images without a profile left
-to the JIT: 1156 methods against 7848 found, mostly instances over value types that compiled code reaches through a
-virtual call (`SharedArrayPool<char>.Rent`), and P/Invoke and icall wrappers. `--aot=hybrid` compiles those wrappers
-only in full AOT.
+**The profiler.** `build.sh` now builds Mono's AOT profiler (`libmono-profiler-aot.a`). `link_check.sh` links it when
+it's there, and `host.c` starts it when app.txt sets `env:XSDK_AOT_PROFILE=<options>`. The options are those of
+`--profile=aot:`, such as `output=/game:/app.aotprofile,duration=150`.
 
-- **The profiler.** `build.sh` now builds Mono's AOT profiler (`libmono-profiler-aot.a`). `link_check.sh` links it
-  when it's there, and `host.c` starts it when app.txt sets `env:XSDK_AOT_PROFILE=<options>` (those of
-  `--profile=aot:`, such as `output=/game:/app.aotprofile,duration=150`).
-- **The compiler** takes the profile with `--aot=...,profile=<file>[,profile-only]`.
-- **A fix for big-endian targets.** `profread_int` read the profile's ints in the host's order, though the profiler
-  writes them little-endian, so on PowerPC the compiler refused the file ("wrong version 0x 100"). It now converts
-  from little-endian.
+**The compiler** takes the profile with `--aot=...,profile=<file>[,profile-only]`. Three changes:
+- **Big-endian targets.** `profread_int` read the profile's ints in the host's order, but the profiler writes them
+  little-endian, so on PowerPC the compiler refused the file ("wrong version 0x 100"). It now converts from
+  little-endian.
+- **Wrappers in hybrid mode.** On xsdk, `--aot=hybrid` compiles P/Invoke and icall wrappers as full AOT does
+  (`add_managed_to_native_wrappers`). Of the methods the JIT still compiled at Silverdash's start, 346 of 482 were
+  those wrappers.
+- **What's left.** With the profile and the wrappers, about 160 methods still go through the JIT, mostly
+  runtime-invoke wrappers.
 
-`xbdm_profile.py sample` has `--refresh`: it lists threads again each second, which a title's start needs, and stamps
-each sample with its time, which `report --since/--until` select by. `--skip XAM,Audio` leaves out the system's
-threads.
+**The link.** `link_check.sh` links with `--gc-sections`.
+
+**The profiler script.** `xbdm_profile.py sample` has `--refresh`:
+- it lists threads again each second, which a title's start needs;
+- it stamps each sample with its time, which `report --since/--until` select by;
+- `--skip XAM,Audio` leaves out the system's threads.

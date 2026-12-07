@@ -112,7 +112,7 @@ if [ -n "${AOT_ASM:-}" ]; then
 	aot_objects+=("$out/aot_modules.o")
 fi
 set +e
-"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
+"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" -Wl,--gc-sections \
 	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
 	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"

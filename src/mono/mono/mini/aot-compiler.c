@@ -5442,7 +5442,16 @@ add_managed_to_native_wrappers (MonoAotCompile *acfg)
 	MonoMethod *method;
 	guint32 token;
 
-	if (!mono_aot_mode_is_full (&acfg->aot_opts) && !is_direct_pinvoke_enabled (acfg))
+	/*
+	 * On the Xbox 360, --aot=hybrid compiles the P/Invoke and icall wrappers too, as full AOT does: otherwise each is
+	 * JIT-compiled the first time it's called, hundreds in an Avalonia app's start (CONSOLE.md, "Startup").
+	 */
+#if defined(TARGET_XSDK)
+	gboolean all_wrappers = mono_aot_mode_is_full (&acfg->aot_opts) || mono_aot_mode_is_hybrid (&acfg->aot_opts);
+#else
+	gboolean all_wrappers = mono_aot_mode_is_full (&acfg->aot_opts);
+#endif
+	if (!all_wrappers && !is_direct_pinvoke_enabled (acfg))
 		return;
 
 	/* pinvoke wrappers */
@@ -5454,7 +5463,7 @@ add_managed_to_native_wrappers (MonoAotCompile *acfg)
 		report_loader_error (acfg, error, TRUE, "Failed to load method token 0x%x due to %s\n", i, mono_error_get_message (error));
 
 		if ((method->flags & METHOD_ATTRIBUTE_PINVOKE_IMPL) || (method->iflags & METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL)) {
-			if (mono_aot_mode_is_full (&acfg->aot_opts) || is_direct_pinvoke_specified_for_method (acfg, method))
+			if (all_wrappers || is_direct_pinvoke_specified_for_method (acfg, method))
 				add_method (acfg, mono_marshal_get_native_wrapper (method, TRUE, TRUE));
 		}
 
