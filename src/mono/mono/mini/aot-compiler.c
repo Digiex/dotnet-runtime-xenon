@@ -13591,7 +13591,8 @@ profread_int (FILE *infile)
 	size_t res = fread (&i, 4, 1, infile);
 
 	g_assert (res == 1);
-	return i;
+	/* The AOT profiler writes its ints little-endian whatever the target (emit_int32 in profiler/aot.c) */
+	return GINT32_FROM_LE (i);
 }
 
 static char*

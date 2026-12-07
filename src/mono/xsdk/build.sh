@@ -45,7 +45,9 @@ cmake -S "$root/src/mono" -B "$out" -G Ninja \
 # reload and diagnostics (EventPipe), which the console doesn't have yet.
 components=(mono-component-marshal-ilgen-static mono-component-debugger-stub-static
 	mono-component-hot_reload-stub-static mono-component-diagnostics_tracing-stub-static)
-cmake --build "$out" -j"$jobs" --target monosgen-static "${components[@]}"
+# Mono's AOT profiler, which a title links to record the methods it runs for the AOT compiler's profile= (CONSOLE.md,
+# "Startup").
+cmake --build "$out" -j"$jobs" --target monosgen-static "${components[@]}" mono-profiler-aot-static
 
 # System.Native, the C half of the class libraries (files, sockets, time, threads), static: the runtime finds its
 # entry points through mono_xsdk_native_lookup (src/native/libs/System.Native/pal_xsdk.c).

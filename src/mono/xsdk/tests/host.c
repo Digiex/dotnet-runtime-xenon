@@ -291,6 +291,14 @@ static void jit_map_start(void)
 	printf("host: JIT map in %s\n", path);
 }
 
+#ifdef HOST_AOT_PROFILER
+// Mono's AOT profiler, linked in (link_check.sh, when build.sh built it): with "env:XSDK_AOT_PROFILE=<options>" in
+// app.txt, its options as --profile=aot: takes them ("output=/game:/app.aotprofile,duration=60": the methods run in
+// the first 60 s), it records the methods the title runs, compiled or loaded from an AOT image, for the AOT
+// compiler's profile= (CONSOLE.md, "Startup").
+void mono_profiler_init_aot(const char *desc);
+#endif
+
 // MONO_API, declared in mini-runtime.h, which only the runtime itself includes.
 int mono_main(int argc, char *argv[]);
 
@@ -463,6 +471,15 @@ int main(void)
 	}
 	printf("host: .NET initialized at %llu ms\n", host_ms());
 	jit_map_start();
+#ifdef HOST_AOT_PROFILER
+	const char *aot_profile = getenv("XSDK_AOT_PROFILE");
+	if (aot_profile) {
+		char desc[512];
+		snprintf(desc, sizeof desc, "aot:%s", aot_profile);
+		mono_profiler_init_aot(desc);
+		printf("host: AOT profiler on (%s)\n", aot_profile);
+	}
+#endif
 	domain = mono_jit_init_version("app", "v4.0.30319");
 	if (!domain) {
 		printf("host: the JIT didn't start\n");

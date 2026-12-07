@@ -12,6 +12,8 @@
 # SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (Digiex/skia-xenon's xsdk/build_skia.sh's, over
 # SKIA_OUT), with P/Invoke tables pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA. It says so
 # if they weren't built from the skia-xenon commit in skia-xenon.commit, the one this runtime was tested with.
+# Mono's AOT profiler (build.sh's libmono-profiler-aot.a) is linked when it was built, and the title compiled with
+# HOST_AOT_PROFILER.
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
 # headers.
 set -euo pipefail
@@ -48,6 +50,12 @@ if [ -n "${SKIA:-}" ]; then
 		"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/$table.c" -o "$out/$table.o"
 		skia_objects+=("$out/$table.o")
 	done
+fi
+
+profiler_libraries=()
+if [ -f "$out/mono/profiler/libmono-profiler-aot.a" ]; then
+	crypto_define+=(-DHOST_AOT_PROFILER)
+	profiler_libraries=("$out/mono/profiler/libmono-profiler-aot.a")
 fi
 
 v4x=${V4X_DIR:-$HOME/build/vulkan4xenon}
@@ -106,7 +114,7 @@ fi
 set +e
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" \
 	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
-	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
 status=$?
 set -e

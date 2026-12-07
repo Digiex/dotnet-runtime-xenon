@@ -1188,3 +1188,26 @@ clock `Environment.TickCount64` reads, so a title's own marks line up with them 
 That is 17 s to the first frame, almost all of it the JIT compiling the code each step runs for the first time; the
 dashboard's own work (reading the library cache) is under a second. Silverdash on Silverlight (NGen) shows its hub
 about 5.6 s after the launch.
+
+### Ahead of time, from a profile
+
+The same start with AOT images linked in (the ADK's `Aot-XboxApp.ps1`): `main` to the first frame presented in 5.5 s
+with every method of twenty assemblies compiled (a 99 MB XEX), and 4.4 s with only the methods an AOT profile listed
+(51 MB). Launch to the hub on screen: about 16 s with the JIT, 8.3 s, then 5.8–6.3 s.
+
+Mono's AOT logging (`env:MONO_LOG_LEVEL=debug`, `env:MONO_LOG_MASK=aot`) showed what the images without a profile left
+to the JIT: 1156 methods against 7848 found, mostly instances over value types that compiled code reaches through a
+virtual call (`SharedArrayPool<char>.Rent`), and P/Invoke and icall wrappers. `--aot=hybrid` compiles those wrappers
+only in full AOT.
+
+- **The profiler.** `build.sh` now builds Mono's AOT profiler (`libmono-profiler-aot.a`). `link_check.sh` links it
+  when it's there, and `host.c` starts it when app.txt sets `env:XSDK_AOT_PROFILE=<options>` (those of
+  `--profile=aot:`, such as `output=/game:/app.aotprofile,duration=150`).
+- **The compiler** takes the profile with `--aot=...,profile=<file>[,profile-only]`.
+- **A fix for big-endian targets.** `profread_int` read the profile's ints in the host's order, though the profiler
+  writes them little-endian, so on PowerPC the compiler refused the file ("wrong version 0x 100"). It now converts
+  from little-endian.
+
+`xbdm_profile.py sample` has `--refresh`: it lists threads again each second, which a title's start needs, and stamps
+each sample with its time, which `report --since/--until` select by. `--skip XAM,Audio` leaves out the system's
+threads.

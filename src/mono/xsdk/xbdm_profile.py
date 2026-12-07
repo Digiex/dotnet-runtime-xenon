@@ -1,13 +1,20 @@
 """A sampling profiler for a title running on a devkit, through XBDM (the devkit's debug monitor, port 730).
 
-    python xbdm_profile.py sample HOST samples.json [--seconds 20] [--after 0] [--threads NAME,NAME]
+    python xbdm_profile.py sample HOST samples.json [--seconds 20] [--after 0] [--threads NAME,NAME] [--stacks]
+                              [--refresh] [--skip PREFIX,PREFIX]
     python xbdm_profile.py report samples.json --elf title.elf [--map jit.map] [--top 40] [--thread NAME]
+                              [--since S] [--until S]
 
 sample: waits --after seconds, then for --seconds takes turns over the title's threads (those named in --threads, or
 all): XBDM suspends one, reads its context (Iar, the instruction address, and Lr, the return address) and resumes it.
 Each sample is one thread stopped for one round trip, a millisecond or two; a thread waiting in the kernel shows up
 in the kernel (addresses from 0x80000000 to 0x82000000). Thread names come from the title's memory, as XBDM's
 threadinfo points at them: xsdk's pthread_setname_np and .NET's Thread.Name set them.
+
+--refresh lists the title's threads again each second, for a title's start (whose threads come as it goes, and
+which a launch's dropped connection means sampling begins before); each sample then keeps its second since the
+sampling began, and report's --since and --until take a window of them. --skip leaves out threads whose names start
+with one of the prefixes (XAM, Audio for the system's).
 
 --stacks also walks each sample's stack by its back chain (word 0 of a frame is the caller's frame, and the caller's
 frame's word 1 the return address saved there, in the SysV PowerPC frames both GCC and Mono's JIT lay out), from the
@@ -146,15 +153,30 @@ def sample(args):
     if args.after:
         time.sleep(args.after)  # before connecting: a title launch drops XBDM's connections
     x = Xbdm(args.host)
-    named = threads(x)
     wanted = set(args.threads.split(',')) if args.threads else None
-    targets = [t for t, n in named.items() if wanted is None or n in wanted]
-    if not targets:
+    skip = tuple(args.skip.split(',')) if args.skip else ()
+
+    def pick(named):
+        return [t for t, n in named.items() if (wanted is None or n in wanted) and not (skip and n.startswith(skip))]
+    named = threads(x)
+    targets = pick(named)
+    if not targets and not args.refresh:
         sys.exit('no threads named %s among %s' % (args.threads, sorted(named.values())))
     print('sampling %s' % ', '.join('%s (%s)' % (named[t], t) for t in targets))
     samples = []
-    end = time.time() + args.seconds
+    start = time.time()
+    end = start + args.seconds
+    listed = start
     while time.time() < end:
+        if args.refresh and time.time() - listed >= 1:
+            # Threads made since: a title's start makes its threads as it goes.
+            listed = time.time()
+            named.update(threads(x))
+            targets = pick(named)
+        if not targets:
+            time.sleep(0.05)
+            continue
+        at = time.time() - start
         for tid in targets:
             try:
                 x.command('suspend thread=%s' % tid)
@@ -173,7 +195,7 @@ def sample(args):
                 if 'XBDM closed' in str(e):
                     raise
                 continue  # the thread ended
-            samples.append([named[tid], iar, lr] + ([returns] if args.stacks else []))
+            samples.append([named[tid], iar, lr] + ([returns] if args.stacks or args.refresh else []) + ([round(at, 2)] if args.refresh else []))
     per = collections.Counter(s[0] for s in samples)
     print('%d samples in %.0f s: %s' % (len(samples), args.seconds, dict(per)))
     with open(args.out, 'w') as f:
@@ -223,6 +245,10 @@ def report(args):
     stacks = collections.defaultdict(list)
     for sample_ in data['samples']:
         name, iar, lr = sample_[:3]
+        # With --refresh each sample has its second since the start: --since and --until take a window of it.
+        at = sample_[4] if len(sample_) > 4 else 0
+        if (args.since is not None and at < args.since) or (args.until is not None and at >= args.until):
+            continue
         by_thread[name].append((iar, lr))
         stacks[name].append([iar] + (sample_[3] if len(sample_) > 3 else []))
     for name, samples in sorted(by_thread.items(), key=lambda kv: -len(kv[1])):
@@ -259,12 +285,16 @@ def main():
     s.add_argument('--after', type=float, default=0)
     s.add_argument('--threads')
     s.add_argument('--stacks', action='store_true')
+    s.add_argument('--refresh', action='store_true')
+    s.add_argument('--skip')
     r = sub.add_parser('report')
     r.add_argument('samples')
     r.add_argument('--elf')
     r.add_argument('--map')
     r.add_argument('--top', type=int, default=40)
     r.add_argument('--thread')
+    r.add_argument('--since', type=float)
+    r.add_argument('--until', type=float)
     args = p.parse_args()
     sample(args) if args.mode == 'sample' else report(args)
 
