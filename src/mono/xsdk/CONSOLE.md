@@ -1162,6 +1162,34 @@ limit is `MONO_INLINE_COST_LIMIT` (60 unless set; `env:MONO_INLINE_COST_LIMIT=15
 Silverdash's held scroll on the devkit: the same frame rate within noise (games 39.5/42.0 against 37.7/41.4 fps,
 apps 23.1/25.5 against 23.2/24.9), so the default stays.
 
+## AOT calls as direct branches (2026-12-08)
+
+Without LLVM, a call from AOT code to another method goes `bl` to the callee's PLT entry, which loads the target from
+its GOT slot and jumps there with `mtctr`/`bctr`: four instructions and an indirect branch per call, slow on Xenon's
+in-order cores. Mono makes direct calls only to callees with no GOT slots, so in Avalonia.Base none of its 33,456
+calls was direct.
+
+On xsdk a PLT entry now starts with a `nop`. When the runtime resolves the entry (`mono_aot_patch_plt_entry`), it
+writes the GOT slot as before and turns the `nop` into `b target` when the target is within a branch's ±32 MB, then
+flushes the line. Later calls are two direct branches. A target out of reach puts the `nop` back, and the entry goes
+through the GOT slot. The rest of the entry is unchanged, so the runtime still reads the GOT offset and the info word
+from it (`tramp-ppc.c`).
+
+Writing there works because elf2xex marks the image's `.text` Code, the same as xsdk's `.jit` pool that the JIT
+writes into. The kernel reports those pages execute-read (`0x20`), and writes to them stick (xsdk's GUIDE.md).
+`MmSetAddressProtect` doesn't change them. Each module logs whether its PLT takes the branches (`MONO_LOG_MASK=aot`).
+`env:MONO_XSDK_PLT_BRANCHES=0` in app.txt turns the branches off.
+
+Silverdash on the devkit, both in one session (on / off):
+
+| | on | off |
+|---|---|---|
+| Games shelf, warm, average frame | 13.7 ms | 14.8 ms |
+| Apps shelf, warm, average frame | 17.3 ms | 18.3 ms |
+| Launch to hub | 5.11–5.14 s | 5.12–5.21 s |
+
+The images must be compiled again for the new entry: `New-RuntimeProfile.ps1 -Aot` empties the ADK's image cache.
+
 ## Profiling with call stacks (2026-12-07)
 
 `xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into

@@ -418,6 +418,27 @@ mono_xsdk_jit_used (void)
 	return used;
 }
 
+/*
+ * Whether the range, of the title's image, is code the title can write: the AOT runtime turns resolved PLT entries into
+ * direct branches there (aot-runtime.c, mono_aot_patch_plt_entry ()). elf2xex marks .text Code, as it does .jit, the
+ * pool written code runs from: the kernel reports those pages execute-read (0x20), and writes to them stick (xsdk's
+ * docs/GUIDE.md and HARDWARE.md, milestone 55). Pages of other kinds are refused.
+ */
+int
+mono_xsdk_code_writable (void *start, size_t size)
+{
+	const uintptr_t page = 65536;
+	uintptr_t base = (uintptr_t)start & ~(page - 1);
+	uintptr_t end = ((uintptr_t)start + size + page - 1) & ~(page - 1);
+	uint32_t first, last;
+
+	if (!size)
+		return 0;
+	first = MmQueryAddressProtect ((uint32_t)base) & 0xFF;
+	last = MmQueryAddressProtect ((uint32_t)(end - page)) & 0xFF;
+	return (first == 0x20 || first == 0x40) && (last == 0x20 || last == 0x40);
+}
+
 void
 mono_xsdk_instruction_sync (void)
 {

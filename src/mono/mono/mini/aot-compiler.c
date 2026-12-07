@@ -2126,7 +2126,13 @@ arch_emit_plt_entry (MonoAotCompile *acfg, const char *got_symbol, guint32 plt_i
 		/*
 		 * r12, not r11: r11 is MONO_ARCH_RGCTX_REG and MONO_ARCH_IMT_REG, an argument of calls that go through
 		 * PLT entries (a shared generic method's vtable), which r11 as scratch would lose.
+		 *
+		 * The nop first: once the entry is resolved, the runtime makes it a branch straight to the target where the
+		 * page can be written and the target is within a branch's reach (mono_aot_patch_plt_entry ()), so calls skip
+		 * the load and the indirect bctr, which the console's in-order cores take slowly. The rest stays as it was,
+		 * for the GOT slot's offset and for a target out of reach.
 		 */
+		fprintf (acfg->fp, "nop\n");
 		fprintf (acfg->fp, "lis 12, %d@h\n", offset);
 		fprintf (acfg->fp, "ori 12, 12, %d@l\n", offset);
 		fprintf (acfg->fp, "add 12, 12, 30\n");

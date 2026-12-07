@@ -57,6 +57,9 @@
 #include <mono/metadata/mono-endian.h>
 #include <mono/utils/mono-logger-internals.h>
 #include <mono/utils/mono-mmap.h>
+#ifdef TARGET_XSDK
+#include <mono/utils/mono-xsdk.h>
+#endif
 #include <mono/utils/mono-compiler.h>
 #include <mono/utils/mono-counters.h>
 #include <mono/utils/mono-digest.h>
@@ -126,6 +129,10 @@ struct MonoAotModule {
 	guint8 *llvm_code_end;
 	guint8 *plt;
 	guint8 *plt_end;
+#ifdef TARGET_XSDK
+	/* Whether the PLT's pages could be written, so that resolved entries become direct branches */
+	gboolean plt_writable;
+#endif
 	guint8 *blob;
 	gpointer weak_field_indexes;
 	guint8 *method_flags_table;
@@ -2397,6 +2404,16 @@ load_aot_module (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer 
 		/* Directly called methods might make calls through the PLT */
 		init_plt (amodule);
 
+#ifdef TARGET_XSDK
+	/* MONO_XSDK_PLT_BRANCHES=0 leaves the entries going through the GOT (mono_aot_patch_plt_entry ()) */
+	{
+		const char *branches = g_getenv ("MONO_XSDK_PLT_BRANCHES");
+		if (!branches || strcmp (branches, "0"))
+			amodule->plt_writable = mono_xsdk_code_writable (amodule->plt, amodule->plt_end - amodule->plt);
+		mono_trace (G_LOG_LEVEL_INFO, MONO_TRACE_AOT, "AOT: %s's PLT, %d bytes: %s", amodule->aot_name,
+			(int)(amodule->plt_end - amodule->plt), amodule->plt_writable ? "direct branches" : "through the GOT");
+	}
+#endif
 	/*
 	 * Register the plt region as a single trampoline so we can unwind from this code
 	 */
@@ -5332,6 +5349,21 @@ mono_aot_patch_plt_entry (gpointer aot_module, guint8 *code, guint8 *plt_entry, 
 	mono_arch_patch_plt_entry_exec_only (&amodule->info, plt_entry, amodule->got, regs, addr);
 #else
 	mono_arch_patch_plt_entry (plt_entry, amodule->got, regs, addr);
+#endif
+#ifdef TARGET_XSDK
+	/*
+	 * The entry's nop becomes "b addr", so later calls go straight there rather than through the GOT slot and a bctr;
+	 * back to the nop for a target out of a branch's reach, which then goes through the GOT slot written above.
+	 */
+	if (amodule->plt_writable) {
+		guint32 *entry = (guint32 *)plt_entry;
+		gssize disp = (guint8 *)addr - plt_entry;
+		guint32 ins = disp >= -0x2000000 && disp < 0x2000000 && !(disp & 3) ? 0x48000000 | (guint32)(disp & 0x03fffffc) : 0x60000000;
+		if (*entry != ins) {
+			*entry = ins;
+			mono_arch_flush_icache ((guint8 *)entry, 4);
+		}
+	}
 #endif
 }
 

@@ -40,6 +40,8 @@ void *mono_xsdk_jit_alloc (size_t size);
 /* Bytes of the JIT's pool handed out so far. */
 size_t mono_xsdk_jit_used (void);
 void mono_xsdk_instruction_sync (void);
+/* Whether the range is image code the title can write (mono-xsdk.c) */
+int mono_xsdk_code_writable (void *start, size_t size);
 
 #ifdef __cplusplus
 }

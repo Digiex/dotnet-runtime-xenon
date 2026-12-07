@@ -190,6 +190,10 @@ mono_arch_patch_plt_entry (guint8 *code, gpointer *got, host_mgreg_t *regs, guin
 
 	/* Patch the jump table entry used by the plt entry */
 
+#ifdef MONO_ARCH_XSDK
+	/* A nop, or the branch it became, comes first (arch_emit_plt_entry ()) */
+	code += 4;
+#endif
 	/* Should be a lis+ori */
 	ins1 = ((guint32*)code)[0];
 	g_assert (ins1 >> 26 == 15);
@@ -725,6 +729,9 @@ mono_arch_get_plt_info_offset (guint8 *plt_entry, host_mgreg_t *regs, guint8 *co
 {
 #ifdef PPC_USES_FUNCTION_DESCRIPTOR
 	return ((guint32*)plt_entry) [8];
+#elif defined(MONO_ARCH_XSDK)
+	/* nop, lis, ori, add, lwz, mtctr, bctr (arch_emit_plt_entry ()) */
+	return ((guint32*)plt_entry) [7];
 #else
 	return ((guint32*)plt_entry) [6];
 #endif
