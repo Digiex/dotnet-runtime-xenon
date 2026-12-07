@@ -1168,3 +1168,23 @@ apps 23.1/25.5 against 23.2/24.9), so the default stays.
 the title's, and `report` then prints each function's inclusive share. Silverdash's render thread with it: 40% of
 its samples were in `xenon_gpu_acquire` (`vkAcquireNextImageKHR`, `xsdk_present_begin`), waiting for the last frame
 to flip, which led to the ADK's third swapchain image (its docs/console-runs.md, "Three swapchain images").
+
+## Startup (2026-12-07)
+
+The test host prints where its start went, in milliseconds on the monotonic clock: `host: main at <ms> ms; starting
+.NET at <ms> ms`, `host: .NET initialized at`, and `host: <assembly> opened at`, just before `mono_jit_exec`. It's the
+clock `Environment.TickCount64` reads, so a title's own marks line up with them (the ADK's `XboxApp.Mark` writes
+`startup: <what> at <ms> ms`). Silverdash's Avalonia port on the devkit, JIT only, from the host's `main`:
+
+| Step | Took |
+|---|---|
+| `main` to the app's assembly opened | 0.16 s |
+| to `XboxApp.Run` (Main's first methods compiled) | 0.6 s |
+| Avalonia set up (`SetupWithoutStarting`) | 4.6 s |
+| the dashboard's services, modules and hub page | 2.4 s |
+| `Window.Show` (the first measure and arrange) | 4.2 s |
+| the first frame begun, then presented | 2.3 s, 2.7 s |
+
+That is 17 s to the first frame, almost all of it the JIT compiling the code each step runs for the first time; the
+dashboard's own work (reading the library cache) is under a second. Silverdash on Silverlight (NGen) shows its hub
+about 5.6 s after the launch.

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include <mono/jit/jit.h>
 #include <mono/jit/mono-private-unstable.h>
@@ -393,8 +394,18 @@ static void show_splash(void)
 }
 #endif
 
+// Milliseconds on the monotonic clock, the one .NET's Environment.TickCount64 reads: the host's startup marks and a
+// title's own can be put on one line (CONSOLE.md, "Startup").
+static unsigned long long host_ms(void)
+{
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return (unsigned long long)time.tv_sec * 1000u + (unsigned long long)time.tv_nsec / 1000000u;
+}
+
 int main(void)
 {
+	const unsigned long long started = host_ms();
 #ifdef HOST_V4X
 	show_splash();
 #endif
@@ -431,7 +442,7 @@ int main(void)
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
-	printf("host: starting .NET (%s)\n", values[0]);
+	printf("host: main at %llu ms; starting .NET at %llu ms (%s)\n", started, host_ms(), values[0]);
 	fflush(stdout);
 	status = monovm_initialize((int)(sizeof keys / sizeof keys[0]), keys, values);
 	if (status != 0) {
@@ -450,6 +461,7 @@ int main(void)
 		fflush(stdout);
 		return status;
 	}
+	printf("host: .NET initialized at %llu ms\n", host_ms());
 	jit_map_start();
 	domain = mono_jit_init_version("app", "v4.0.30319");
 	if (!domain) {
@@ -462,6 +474,8 @@ int main(void)
 		return 1;
 	}
 	const unsigned long r2 = read_r2(), r13 = read_r13();
+	printf("host: %s opened at %llu ms\n", argv[0], host_ms());
+	fflush(stdout);
 	status = mono_jit_exec(domain, assembly, argc, argv);
 	if (passed_count || failed_count) {
 		// r2 is the small-data pointer xsdk keeps for C, and r13 the kernel's processor block: managed code and the
