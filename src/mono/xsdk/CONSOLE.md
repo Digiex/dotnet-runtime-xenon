@@ -1208,6 +1208,13 @@ it's there, and `host.c` starts it when app.txt sets `env:XSDK_AOT_PROFILE=<opti
   those wrappers.
 - **What's left.** With the profile and the wrappers, about 160 methods still go through the JIT, mostly
   runtime-invoke wrappers.
+- **Small methods (`MONO_XSDK_AOT_PROFILE_SMALL`, off by default).** A later JIT map of Silverdash's start had 370
+  methods compiled, many of them one-line getters and setters (`Visual.get_VisualParent`, `SKImageInfo.set_Width`):
+  the run that recorded the profile had them inlined, so it never entered them, and calls through delegates,
+  interfaces or reflection then reach them uncompiled. With `MONO_XSDK_AOT_PROFILE_SMALL=<bytes>` a profile-only
+  compile also keeps every method whose IL is that size or smaller. At 16 bytes Silverdash's XEX grew by 8 MB and its
+  start was no faster (`main` to the first frame 3.25 s either way): the load of the larger XEX ate what the JIT saved.
+  It's there for apps where that comes out the other way.
 
 **The link.** `link_check.sh` links with `--gc-sections`.
 

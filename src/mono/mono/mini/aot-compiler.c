@@ -151,6 +151,44 @@ xsdk_instances_by_calls (void)
 	return by_calls;
 }
 
+/*
+ * With profile-only, methods whose IL is at most this many bytes are compiled too (MONO_XSDK_AOT_PROFILE_SMALL; 0, the
+ * default, for none). The profile lists the methods a run entered, and the JIT inlines small getters and setters into
+ * their callers, so the run never enters them: a property read through a delegate, an interface or reflection then
+ * goes through the JIT, method by method, at the start (Silverdash: Visual.get_VisualParent, SKImageInfo.set_Width).
+ */
+static int
+xsdk_profile_small_il (void)
+{
+	static int limit = -1;
+	if (limit < 0) {
+		char *value = g_getenv ("MONO_XSDK_AOT_PROFILE_SMALL");
+		limit = value ? atoi (value) : 0;
+		g_free (value);
+	}
+	return limit;
+}
+
+static gboolean
+is_small_il_method (MonoMethod *method)
+{
+	int limit = xsdk_profile_small_il ();
+	if (limit <= 0 || method->wrapper_type != MONO_WRAPPER_NONE)
+		return FALSE;
+	if ((method->flags & (METHOD_ATTRIBUTE_ABSTRACT | METHOD_ATTRIBUTE_PINVOKE_IMPL)) ||
+		(method->iflags & (METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL | METHOD_IMPL_ATTRIBUTE_RUNTIME)))
+		return FALSE;
+	ERROR_DECL (error);
+	MonoMethodHeader *header = mono_method_get_header_checked (method, error);
+	if (!header) {
+		mono_error_cleanup (error);
+		return FALSE;
+	}
+	gboolean small = header->code_size <= (guint32)limit;
+	mono_metadata_free_mh (header);
+	return small;
+}
+
 #if defined(TARGET_XSDK)
 /* Tables out of .text, where Xenia's analysis took them for code; linked statically, nothing moves at load time */
 #define RODATA_REL_SECT ".rodata"
@@ -4926,7 +4964,7 @@ mono_aot_can_enter_interp (MonoMethod *method)
 	g_assert (acfg);
 	if (always_aot (method))
 		return FALSE;
-	if (acfg->aot_opts.profile_only && !g_hash_table_lookup (acfg->profile_methods, method))
+	if (acfg->aot_opts.profile_only && !g_hash_table_lookup (acfg->profile_methods, method) && !is_small_il_method (method))
 		return TRUE;
 	return FALSE;
 }
@@ -9655,7 +9693,7 @@ compile_method (MonoAotCompile *acfg, MonoMethod *method)
 			if (!keep)
 				return;
 		} else {
-			gboolean keep = method->is_inflated;
+			gboolean keep = method->is_inflated || is_small_il_method (method);
 
 			/* Keep managed-to-native and native-to-managed wrappers */
 			switch (method->wrapper_type) {
