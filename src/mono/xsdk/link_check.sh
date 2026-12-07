@@ -12,6 +12,8 @@
 # SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (Digiex/skia-xenon's xsdk/build_skia.sh's, over
 # SKIA_OUT), with P/Invoke tables pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA. It says so
 # if they weren't built from the skia-xenon commit in skia-xenon.commit, the one this runtime was tested with.
+# SKIA_KEEP and HARFBUZZ_KEEP name files of the entry points the tables keep (pinvoke_table.sh's KEEP): those the
+# title's assemblies can call, so that the link drops the native code nothing calls.
 # Mono's AOT profiler (build.sh's libmono-profiler-aot.a) is linked when it was built, and the title compiled with
 # HOST_AOT_PROFILER.
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
@@ -44,8 +46,8 @@ if [ -n "${SKIA:-}" ]; then
 		"$skia_out/libskresources.a" "$skia_out/libskia.a" "$skia_out/libskcms.a" "$skia_out/libpng.a"
 		"$skia_out/libjpeg.a" "$skia_out/libwebp.a" "$skia_out/libwuffs.a" "$skia_out/libzlib.a"
 		"$skia_out/libfreetype2.a" "$skia_out/libHarfBuzzSharp.a")
-	bash "$root/src/mono/xsdk/pinvoke_table.sh" skia_lookup 'sk_|gr_|skottie_|sksg_|skresources_' 		"$skia_out/libSkiaSharp.a" "$skia_out/libskia.a" "$skia_out/libskottie.a" "$skia_out/libsksg.a" 		"$skia_out/libskresources.a" > "$out/skia_table.c"
-	bash "$root/src/mono/xsdk/pinvoke_table.sh" harfbuzz_lookup 'hb_' "$skia_out/libHarfBuzzSharp.a" > "$out/harfbuzz_table.c"
+	KEEP=${SKIA_KEEP:-} bash "$root/src/mono/xsdk/pinvoke_table.sh" skia_lookup 'sk_|gr_|skottie_|sksg_|skresources_' 		"$skia_out/libSkiaSharp.a" "$skia_out/libskia.a" "$skia_out/libskottie.a" "$skia_out/libsksg.a" 		"$skia_out/libskresources.a" > "$out/skia_table.c"
+	KEEP=${HARFBUZZ_KEEP:-} bash "$root/src/mono/xsdk/pinvoke_table.sh" harfbuzz_lookup 'hb_' "$skia_out/libHarfBuzzSharp.a" > "$out/harfbuzz_table.c"
 	for table in skia_table harfbuzz_table; do
 		"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/$table.c" -o "$out/$table.o"
 		skia_objects+=("$out/$table.o")
@@ -112,7 +114,7 @@ if [ -n "${AOT_ASM:-}" ]; then
 	aot_objects+=("$out/aot_modules.o")
 fi
 set +e
-"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" -Wl,--gc-sections \
+"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
 	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
 	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
