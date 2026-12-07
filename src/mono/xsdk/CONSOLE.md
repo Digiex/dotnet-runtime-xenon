@@ -1182,7 +1182,7 @@ Silverdash's Avalonia port on the devkit, from the launch to its first frame on 
 |---|---|
 | JIT only | 18.4 s |
 | AOT, every method of twenty assemblies (a 99 MB XEX) | about 8 s |
-| AOT from a profile (43 MB) | 6.3–6.5 s |
+| AOT from a profile (43 MB) | 5.6–5.8 s (6.3–6.5 s before xsdk's splash faded in on its own thread) |
 | Silverlight's NGen build, its hub page up | 4.5 s |
 
 With the JIT, `main` to the first frame is 17 s, almost all of it compiling: Avalonia's setup 4.6 s, the first
