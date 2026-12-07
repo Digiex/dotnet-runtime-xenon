@@ -1199,6 +1199,11 @@ the JIT: 1156 methods against 7848 found. They were mostly:
 it's there, and `host.c` starts it when app.txt sets `env:XSDK_AOT_PROFILE=<options>`. The options are those of
 `--profile=aot:`, such as `output=/game:/app.aotprofile,duration=150`.
 
+The profiler writes the whole profile when its duration runs out, but then crashes in `prof_shutdown` (from its
+`helper_thread`), freeing a block the heap doesn't know (seen as `free(0x78140)`, 2026-12-07). The crashed thread
+still holds the heap's lock, so the app freezes at its next allocation. The profile file is complete by then; reboot
+the console and fetch it. Only a recording run is affected; not fixed yet.
+
 **The compiler** takes the profile with `--aot=...,profile=<file>[,profile-only]`. Three changes:
 - **Big-endian targets.** `profread_int` read the profile's ints in the host's order, but the profiler writes them
   little-endian, so on PowerPC the compiler refused the file ("wrong version 0x 100"). It now converts from
