@@ -1948,6 +1948,12 @@ arch_emit_got_offset (MonoAotCompile *acfg, guint8 *code, int *code_size)
 	fprintf (acfg->fp, "%s 30, 0(30)\n", PPC_LD_OP);
 	acfg->label_generator ++;
 	*code_size = 16;
+#elif defined(TARGET_POWERPC) && defined(TARGET_XSDK)
+	/* mono_arch_emit_load_got_addr ()'s lis r30/addi r30: the title is linked at a fixed address. */
+	emit_unset_mode (acfg);
+	fprintf (acfg->fp, "lis 30, %s@ha\n", acfg->got_symbol);
+	fprintf (acfg->fp, "addi 30, 30, %s@l\n", acfg->got_symbol);
+	*code_size = 8;
 #elif defined(TARGET_POWERPC)
 	emit_unset_mode (acfg);
 	fprintf (acfg->fp, ".L%d:\n", acfg->label_generator);

@@ -6713,6 +6713,20 @@ mono_arch_get_patch_offset (guint8 *code)
 guint8*
 mono_arch_emit_load_got_addr (guint8 *start, guint8 *code, MonoCompile *cfg, MonoJumpInfo **ji)
 {
+#if defined(MONO_ARCH_XSDK) && !defined(TARGET_POWERPC64)
+	/*
+	 * An xsdk title is linked at a fixed address, so the GOT's address is a constant: lis/addi, which
+	 * arch_emit_got_offset () writes out with the GOT symbol's @ha and @l, without bcl and mflr.
+	 */
+	if (cfg)
+		mono_add_patch_info (cfg, code - start, MONO_PATCH_INFO_GOT_OFFSET, NULL);
+	else
+		*ji = mono_patch_info_list_prepend (*ji, code - start, MONO_PATCH_INFO_GOT_OFFSET, NULL);
+	ppc_lis (code, ppc_r30, 0);
+	ppc_addi (code, ppc_r30, ppc_r30, 0);
+	set_code_cursor (cfg, code);
+	return code;
+#endif
 	ppc_get_pc_into_lr (code);
 	ppc_mflr (code, ppc_r30);
 	if (cfg)

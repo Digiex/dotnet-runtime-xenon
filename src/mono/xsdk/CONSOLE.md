@@ -1268,6 +1268,17 @@ Silverdash's XEX went from 29.27 to 29.00 MB. The kit's tile bench (`ui.tilebenc
 alternated) made a tile in 4.75-4.81 ms against 4.81-5.16 before. Hub drawn 4.37-4.38 s either way, and the
 functional tests (15) passed.
 
+## The GOT's address in two instructions (2026-12-08)
+
+A method that uses the GOT loaded its address in its prologue with `bcl` / `mflr` / `lis` / `ori` / `add`, a
+position-independent sequence. The image is loaded at a fixed address on the console, so on xsdk
+`mono_arch_emit_load_got_addr` now emits `lis r30,0` / `addi r30,r30,0`, and `arch_emit_got_offset` writes them
+out as `lis 30,got@ha` / `addi 30,30,got@l`. The linker fills in the address.
+
+Silverdash's XEX went from 29.00 to 28.82 MB. Functional tests (15) passed. `framework.indexof` (nine runs a
+build, alternated twice) had medians of 12.06 and 12.48 ms against 13.22 and 12.90 before; an earlier pair went
+the other way, so it is within the noise. The tile bench didn't change.
+
 ## 64-bit arithmetic helpers called without a wrapper (2026-12-08)
 
 On 32-bit PowerPC, Mono emulates 64-bit multiply, divide and remainder, and conversions between `long` and
