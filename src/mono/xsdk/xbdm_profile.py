@@ -18,7 +18,8 @@ with one of the prefixes (XAM, Audio for the system's).
 
 --stacks also walks each sample's stack by its back chain (word 0 of a frame is the caller's frame, and the caller's
 frame's word 1 the return address saved there, in the SysV PowerPC frames both GCC and Mono's JIT lay out), from the
-thread's r1 through the kernel's frames into the title's, up to MAX_FRAMES; the report then adds each function's
+thread's r1 through the kernel's frames into the title's, up to --depth frames (24 by default; a layout pass of a
+UI goes hundreds deep, and reaching its top costs a round trip a 4 KB of stack); the report then adds each function's
 inclusive share: the samples it was anywhere on the stack in.
 
 report: names each address. Code in the title's image from the linked ELF's symbols (powerpc-xsdk-elf-nm, run in
@@ -107,17 +108,22 @@ def interrupted(stack):
 MAX_FRAMES = 24
 
 
-def walk(x, r1, stack):
-    """Return addresses of the title code on the stack, innermost first, by the back chain from r1. stack holds
-    the bytes from r1 on; a frame outside it is read from the console."""
+def walk(x, r1, stack, depth=MAX_FRAMES):
+    """Return addresses of the title code on the stack, innermost first, by the back chain from r1, up to depth of
+    them. stack holds the bytes from r1 on; the rest is read from the console a 4 KB block at a time."""
+    blocks = {}
+
     def word(address):
         offset = address - r1
         if 0 <= offset <= len(stack) - 4:
             return struct.unpack('>I', stack[offset:offset + 4])[0]
-        return struct.unpack('>I', x.memory(address, 4))[0]
+        block = address & ~0xfff
+        if block not in blocks:
+            blocks[block] = x.memory(block, 0x1000)
+        return struct.unpack('>I', blocks[block][address - block:address - block + 4])[0]
     returns = []
     sp = r1
-    for _ in range(MAX_FRAMES + 16):  # the kernel's frames come first
+    for _ in range(depth + 16):  # the kernel's frames come first
         try:
             caller = word(sp)
             if caller <= sp or caller - sp > 0x10000:
@@ -127,7 +133,7 @@ def walk(x, r1, stack):
             break
         if ret >= 0x82000000 and ret & 3 == 0:
             returns.append(ret)
-            if len(returns) >= MAX_FRAMES:
+            if len(returns) >= depth:
                 break
         sp = caller
     return returns
@@ -188,7 +194,7 @@ def sample(args):
                     if not iar:  # a wait in the kernel goes deeper than an interrupt
                         stack += x.memory(r1 + STACK_SCAN, DEEP_SCAN - STACK_SCAN)
                         iar, lr = interrupted(stack)
-                    returns = walk(x, r1, stack) if args.stacks and iar and not kernel(iar) else []
+                    returns = walk(x, r1, stack, args.depth) if args.stacks and iar and not kernel(iar) else []
                 finally:
                     x.command('resume thread=%s' % tid)
             except IOError as e:
@@ -286,6 +292,7 @@ def main():
     s.add_argument('--threads')
     s.add_argument('--stacks', action='store_true')
     s.add_argument('--refresh', action='store_true')
+    s.add_argument('--depth', type=int, default=MAX_FRAMES)
     s.add_argument('--skip')
     r = sub.add_parser('report')
     r.add_argument('samples')
