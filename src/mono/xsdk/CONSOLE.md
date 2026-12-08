@@ -1215,6 +1215,21 @@ symbol keeps the runtime's 4 MB. Silverdash with 2 MB: 4.77-4.81 s to the hub ag
 of it used at the hub. An AOT title whose JIT outgrows 2 MB gets Mono's warning that the pool "has no room", and
 sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
 
+## typeof (T) == typeof (X) folded in AOT code (2026-12-08)
+
+Silverdash's largest managed functions were `Guid.TryParseExactD<char>` (150 KB), `TryParseExactN<char>` (148 KB),
+`KnownHeaders.GetCandidate<char>` and `<byte>` (122 KB each), `IPv6AddressHelper.Parse<char>` (70 KB). Their code
+compared two GOT entries, `typeof (TChar) == typeof (char)` left to run time, and so kept every type's branch: 512
+boxing allocations in one function, Decimal and Half calls in a parser of chars. `intrinsics.c` folds such a
+comparison when both sides are ldtoken constants (`get_class_from_ldtoken_ins`), but it knew only `OP_AOTCONST`, and
+a backend with a GOT variable, PowerPC's, makes them `OP_GOT_ENTRY` (`NEW_AOTCONST_TOKEN_GOT_VAR`): on PowerPC no
+such comparison ever folded in AOT code. It also resolved the token in the compiled method's generic context, not the
+token's own (an inlined generic method's). It now takes `OP_GOT_ENTRY`, resolves in the token's context, takes the
+JIT's `OP_PCONST` RuntimeType too, and two closed types that aren't type parameters compare by identity. Those five
+functions are now 22, 22, 15, 15 and 13 KB; CoreLib's assembly text 37.9 MB from 43.5, Silverdash's XEX 37.4 MB from
+39.8, and the launch to the hub 4.63-4.65 s from 4.73-4.74. The warm scroll is the same (games 13.6 ms a frame,
+apps 17.4).
+
 ## Unwind tables left out (2026-12-08)
 
 xsdk's linker script keeps every object's `.eh_frame` for libgcc's unwinder (xsdk's start.c registers it), and the

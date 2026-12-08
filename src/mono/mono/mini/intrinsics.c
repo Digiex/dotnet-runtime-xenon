@@ -936,23 +936,41 @@ byref_arg_is_reference (MonoType *t)
 static MonoClass*
 get_class_from_ldtoken_ins (MonoCompile *cfg, MonoInst *ins)
 {
-	// FIXME: The JIT case uses PCONST
+	MonoJumpInfoToken *token = NULL;
 
 	if (ins->opcode == OP_AOTCONST) {
 		if (ins->inst_p1 != (gpointer)MONO_PATCH_INFO_TYPE_FROM_HANDLE)
 			return NULL;
-		MonoJumpInfoToken *token = (MonoJumpInfoToken*)ins->inst_p0;
-		MonoClass *handle_class;
-		ERROR_DECL (error);
-		gpointer handle = mono_ldtoken_checked (token->image, token->token, &handle_class, cfg->generic_context, error);
-		mono_error_assert_ok (error);
-		MonoType *t = (MonoType*)handle;
-		return mono_class_from_mono_type_internal (t);
+		token = (MonoJumpInfoToken*)ins->inst_p0;
+	} else if (ins->opcode == OP_GOT_ENTRY) {
+		/*
+		 * A backend with a GOT variable (PowerPC's) has its AOT constants as GOT entries, the patch in an OP_PATCH_INFO
+		 * (NEW_AOTCONST_TOKEN_GOT_VAR): without this, typeof (T) == typeof (char) in AOT code never folded, and an
+		 * instance kept every type's branch (Guid.TryParseExactD<char>: 150 KB of code, boxing for each other type).
+		 */
+		MonoInst *patch = (MonoInst*)ins->inst_p1;
+		if (!patch || patch->opcode != OP_PATCH_INFO || patch->inst_p1 != (gpointer)MONO_PATCH_INFO_TYPE_FROM_HANDLE)
+			return NULL;
+		token = (MonoJumpInfoToken*)patch->inst_p0;
+	} else if (ins->opcode == OP_PCONST && ins->klass == mono_defaults.runtimetype_class && ins->inst_p0) {
+		/* The JIT's ldtoken+GetTypeFromHandle: the RuntimeType object itself */
+		return mono_class_from_mono_type_internal (((MonoReflectionType*)ins->inst_p0)->type);
 	} else if (ins->opcode == OP_RTTYPE) {
 		return (MonoClass*)ins->inst_p0;
 	} else {
 		return NULL;
 	}
+
+	/* The token's own context, as the patch is resolved with: an inlined method's, not the method being compiled's */
+	MonoClass *handle_class;
+	ERROR_DECL (error);
+	gpointer handle = mono_ldtoken_checked (token->image, token->token, &handle_class, token->has_context ? &token->context : NULL, error);
+	if (!is_ok (error)) {
+		mono_error_cleanup (error);
+		return NULL;
+	}
+	MonoType *t = (MonoType*)handle;
+	return mono_class_from_mono_type_internal (t);
 }
 
 /*
@@ -993,6 +1011,9 @@ get_rttype_ins_relation (MonoCompile *cfg, MonoInst *ins1, MonoInst *ins2, gbool
 			rel = CMP_NE;
 		} else if (MONO_TYPE_IS_PRIMITIVE (t2) && MONO_TYPE_ISSTRUCT (t1)) {
 			rel = CMP_NE;
+		} else if (!mono_class_is_gparam (k2) && !mono_class_is_open_constructed_type (t1) && !mono_class_is_open_constructed_type (t2)) {
+			/* Two closed types, neither a type parameter: a RuntimeType is one object per type */
+			rel = k1 == k2 ? CMP_EQ : CMP_NE;
 		}
 	}
 	return rel;
