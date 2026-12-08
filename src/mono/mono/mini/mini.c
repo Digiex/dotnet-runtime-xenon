@@ -2951,6 +2951,80 @@ mono_insert_branches_between_bblocks (MonoCompile *cfg)
 	}
 }
 
+#ifdef TARGET_POWERPC
+/*
+ * fold_bool_branches:
+ *
+ *   Turn
+ *     compare a, b; int_cXX r; icompare_imm r, 0; int_bne_un/int_beq
+ * into
+ *     compare a, b; int_bXX
+ * when r is a local vreg, so the icompare_imm is its only use. Runs after
+ * spill_global_vars and the local passes that follow, which leave the bool in
+ * the vreg the icompare_imm reads. The pattern comes from inlined methods that
+ * return a comparison result, like
+ * SpanHelpers.NonPackedIndexOfValueType's TNegator.NegateIfNeeded (a == b).
+ * On PowerPC the bool costs four instructions and a branch.
+ */
+static int
+bool_branch_opcode (int cond_opcode, gboolean when_true)
+{
+	switch (cond_opcode) {
+	case OP_ICEQ: return when_true ? OP_IBEQ : OP_IBNE_UN;
+	case OP_ICNEQ: return when_true ? OP_IBNE_UN : OP_IBEQ;
+	case OP_ICGT: return when_true ? OP_IBGT : OP_IBLE;
+	case OP_ICGT_UN: return when_true ? OP_IBGT_UN : OP_IBLE_UN;
+	case OP_ICLT: return when_true ? OP_IBLT : OP_IBGE;
+	case OP_ICLT_UN: return when_true ? OP_IBLT_UN : OP_IBGE_UN;
+	case OP_ICGE: return when_true ? OP_IBGE : OP_IBLT;
+	case OP_ICGE_UN: return when_true ? OP_IBGE_UN : OP_IBLT_UN;
+	case OP_ICLE: return when_true ? OP_IBLE : OP_IBGT;
+	case OP_ICLE_UN: return when_true ? OP_IBLE_UN : OP_IBGT_UN;
+	default: return -1;
+	}
+}
+
+static void
+fold_bool_branches (MonoCompile *cfg)
+{
+	for (MonoBasicBlock *bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		MonoInst *br = bb->last_ins;
+		if (!br || (br->opcode != OP_IBNE_UN && br->opcode != OP_IBEQ))
+			continue;
+		MonoInst *cmp = br->prev;
+		if (!cmp || cmp->opcode != OP_ICOMPARE_IMM || cmp->inst_imm != 0)
+			continue;
+		MonoInst *cond = cmp->prev;
+		/* Neither emits code that touches the condition register */
+		while (cond && (cond->opcode == OP_NOP || cond->opcode == OP_IL_SEQ_POINT))
+			cond = cond->prev;
+		/* A local vreg: the icompare_imm, in the same bblock, is its only use */
+		if (!cond || cond->dreg != cmp->sreg1 || cond->dreg < MONO_MAX_IREGS || get_vreg_to_inst (cfg, cond->dreg))
+			continue;
+		MonoInst *first = cond->prev;
+		if (!first || (first->opcode != OP_ICOMPARE && first->opcode != OP_ICOMPARE_IMM && first->opcode != OP_COMPARE && first->opcode != OP_COMPARE_IMM))
+			continue;
+		int op = bool_branch_opcode (cond->opcode, br->opcode == OP_IBNE_UN);
+		if (op == -1)
+			continue;
+		br->opcode = op;
+		MONO_DELETE_INS (bb, cmp);
+		MONO_DELETE_INS (bb, cond);
+		/*
+		 * The backend reads a compare's next instruction, to pick a signed or
+		 * an unsigned compare and to drop compares no branch reads: keep the
+		 * branch right after it.
+		 */
+		for (MonoInst *ins = first->next; ins != br;) {
+			MonoInst *next = ins->next;
+			MONO_REMOVE_INS (bb, ins);
+			mono_bblock_insert_before_ins (bb, first, ins);
+			ins = next;
+		}
+	}
+}
+#endif
+
 static G_GNUC_UNUSED void
 remove_empty_finally_pass (MonoCompile *cfg)
 {
@@ -3976,6 +4050,10 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 				MONO_TIME_TRACK (mono_jit_stats.jit_local_deadce3, mono_local_deadce (cfg));
 			mono_cfg_dump_ir (cfg, "needs_local_opts");
 		}
+#ifdef TARGET_POWERPC
+		/* After the copies are gone, which leave the bool in another vreg before */
+		fold_bool_branches (cfg);
+#endif
 	}
 
 	mono_insert_branches_between_bblocks (cfg);

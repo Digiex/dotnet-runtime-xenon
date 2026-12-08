@@ -1268,6 +1268,22 @@ Silverdash's XEX went from 29.27 to 29.00 MB. The kit's tile bench (`ui.tilebenc
 alternated) made a tile in 4.75-4.81 ms against 4.81-5.16 before. Hub drawn 4.37-4.38 s either way, and the
 functional tests (15) passed.
 
+## A comparison's bool branched on directly (2026-12-08)
+
+An inlined method that returns a comparison, like `SpanHelpers.NonPackedIndexOfValueType`'s
+`TNegator.NegateIfNeeded (a == b)`, left IR that made a 0 or 1 and then compared it with 0 to branch:
+`cmpw` / `li r3,0` / `bne` / `li r3,1` / `cmplwi r3,0` / `bne`. `fold_bool_branches` in `mini.c` turns
+`compare; int_cXX r; icompare_imm r,0; int_beq/int_bne_un` into `compare; int_bXX` when `r` is a local vreg, so
+that compare is its only use. It runs after `spill_global_vars` and the local passes after it: before them, the
+bool is still copied through the inlined method's return variable. It unlinks the two instructions, and moves an
+`il_seq_point` between them above the compare, because the backend reads the instruction after a compare (to
+choose `cmpw` or `cmplw`, and in the lowering pass to drop a compare that no branch reads).
+
+In Silverdash's image the pattern went from 1,462 places to 254, and the XEX from 28.82 to 28.78 MB. On the kit
+`framework.indexof` (nine runs a build, two rounds alternated) had medians of 10.14 and 10.18 ms against 12.46 and
+12.16 before; `json.write` was about the same. The regressions, a probe of the loop and the functional tests (15)
+passed.
+
 ## Logs of runs that stop early (2026-12-08)
 
 An xsdk title rewrites `default.log` in place: it doesn't truncate it. A run that crashed early, before writing as
