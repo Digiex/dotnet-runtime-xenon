@@ -386,6 +386,10 @@ struct MonoVTable {
 struct _MonoGenericInst {
 #ifndef MONO_SMALL_CONFIG
 	gint32 id;			/* unique ID for debugging */
+	/* mono_metadata_generic_inst_hash's value, kept once the inst is canonical (id != 0): the hash recurses through
+	 * every type argument's own generic arguments, and the inflated-method and generic-class caches hash an inst
+	 * each lookup. */
+	guint hash;
 #endif
 	guint type_argc    : 22;	/* number of type arguments */
 	guint is_open      :  1;	/* if this is an open type */

@@ -1880,6 +1880,12 @@ mono_metadata_generic_inst_hash (gconstpointer data)
 	g_assert (ginst);
 	g_assert (ginst->type_argv);
 
+#ifndef MONO_SMALL_CONFIG
+	/* A canonical inst's hash, kept when it was made canonical; candidates (id 0) are hashed in full. */
+	if (ginst->id && ginst->hash)
+		return ginst->hash;
+#endif
+
 	uint32_t h1 = ginst->type_argc;
 
 	for (guint i = 0; i < ginst->type_argc; ++i) {
@@ -3525,6 +3531,10 @@ mono_metadata_get_canonical_generic_inst (MonoGenericInst *candidate)
 		for (int i = 0; i < type_argc; ++i)
 			ginst->type_argv [i] = mono_metadata_type_dup (NULL, candidate->type_argv [i]);
 
+#ifndef MONO_SMALL_CONFIG
+		/* Its contents are the candidate's, so the hash is too; kept before it can be found. */
+		ginst->hash = mono_metadata_generic_inst_hash (candidate);
+#endif
 		g_hash_table_insert (mm->ginst_cache, ginst, ginst);
 	}
 

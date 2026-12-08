@@ -1240,6 +1240,20 @@ and the runtime walks native frames by the back chain. `link_check.sh` now write
 exceptions; `EH_FRAME=keep` keeps them all). Silverdash: `.eh_frame` 142 KB, the XEX 39.8 MB from 41.7, and the
 launch to the hub 4.73-4.74 s from 4.78-4.81 (same session); a tour of its pages ran as before.
 
+## A canonical generic inst keeps its hash (2026-12-08)
+
+A profile of Silverdash's start had `mono_metadata_generic_inst_hash` as its busiest named function, with
+`mono_generic_class_equal` and `mono_metadata_generic_inst_equal` next to it. Most calls came through
+`mono_metadata_generic_context_hash`, from the caches of inflated methods and generic classes. The hash goes through
+each type argument, and a generic one's own arguments in turn. A canonical inst (one with an `id`, made once and
+never changed) now keeps its hash in `MonoGenericInst.hash`, set when it's made canonical; candidates (id 0) are
+hashed in full as before. Main to the first frame went from 2.99-3.00 to 2.97 s, three runs each, interleaved.
+
+**Measuring by swapping XEXs.** The app's own assembly changes with each build (Silverdash puts the build time in
+it), and an AOT image made for another build of an assembly isn't used, so its code is JIT'd. A/B runs have to swap
+the package's assemblies with the XEX. The JIT pool's use (`host: JIT pool ... used`) shows it: 1152 KB with
+Silverdash's matching images, 1792 KB without.
+
 ## Wrappers in profile-only images (2026-12-08, left out)
 
 Silverdash's JIT map shows what its AOT images still leave to the JIT at the start: about 120 wrappers (a
