@@ -46,6 +46,35 @@
 #include <sys/resource.h>
 #endif
 
+#ifdef HOST_XSDK
+#include <stdlib.h>
+#include <xsdk/thread.h>
+#include <mono/utils/atomic.h>
+
+/*
+ * A thread starts on its creator's hardware thread and stays there unless placed, so every thread the runtime
+ * started shared the main thread's hardware thread 0. Each new thread goes to the next of 4, 5, 1 and 3 instead:
+ * core 2 first, which only system threads share, then the main thread's core, then hardware thread 2's. 0 stays the
+ * main thread's and 2 is left to a title's render thread (Adk360 puts Avalonia's there). XSDK_THREAD_SPREAD=0 in the
+ * environment keeps them all on 0.
+ */
+static void
+xsdk_place_new_thread (pthread_t thread)
+{
+	static const guint32 order [] = { 4, 5, 1, 3 };
+	static gint32 next = -1;
+	static gint32 spread = -1;
+	if (spread < 0) {
+		const char *value = getenv ("XSDK_THREAD_SPREAD");
+		spread = !(value && value [0] == '0');
+	}
+	if (!spread)
+		return;
+	gint32 index = mono_atomic_inc_i32 (&next);
+	(void)xsdk_thread_place (xsdk_pthread_handle (thread), order [index % G_N_ELEMENTS (order)]);
+}
+#endif
+
 static pthread_mutex_t memory_barrier_process_wide_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void *memory_barrier_process_wide_helper_page;
 
@@ -100,6 +129,10 @@ mono_thread_platform_create_thread (MonoThreadStart thread_fn, gpointer thread_d
 
 	if (tid)
 		*tid = thread;
+
+#ifdef HOST_XSDK
+	xsdk_place_new_thread (thread);
+#endif
 
 	if (stack_size) {
 		res = pthread_attr_getstacksize (&attr, stack_size);

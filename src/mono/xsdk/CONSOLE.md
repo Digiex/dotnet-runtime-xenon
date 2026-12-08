@@ -1268,6 +1268,22 @@ Silverdash's XEX went from 29.27 to 29.00 MB. The kit's tile bench (`ui.tilebenc
 alternated) made a tile in 4.75-4.81 ms against 4.81-5.16 before. Hub drawn 4.37-4.38 s either way, and the
 functional tests (15) passed.
 
+## The runtime's threads spread over the hardware threads (2026-12-08)
+
+A thread starts on its creator's hardware thread and stays there unless placed (xsdk's docs/GUIDE.md, "Threads").
+XBDM's `threadinfo` (its `proc=`) showed Silverdash with eleven threads on hardware thread 0 and only its render
+thread, which Adk360 places, elsewhere: the thread pool, the finalizer, the debug server and the cover decoder took
+turns with the UI thread. `mono_thread_platform_create_thread` now places each thread it starts on the next of 4, 5,
+1 and 3 (`xsdk_place_new_thread` in `mono-threads-posix.c`): core 2 first, then the main thread's core, then that of
+hardware thread 2, which is left to a title's render thread. `XSDK_THREAD_SPREAD=0` in the environment keeps them
+on the creator's.
+
+With it and Adk360's render thread on 2 rather than 1 (Silverdash on the kit, two runs each, alternated), the
+title's threads ran on all six hardware threads. Text laid out while the games shelf scrolled into new tiles took
+128-133 ms for 152 layouts against 300-331 before, and the `text.layout` bench 27 ms for 50 against 33-40. The
+shelf's frames went from 33.4 to 31.2-31.6 ms on average, held by more than the UI thread. The regressions and the
+functional tests (15) passed.
+
 ## A comparison's bool branched on directly (2026-12-08)
 
 An inlined method that returns a comparison, like `SpanHelpers.NonPackedIndexOfValueType`'s
