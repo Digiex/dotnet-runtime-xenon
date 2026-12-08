@@ -493,6 +493,43 @@ mono_decompose_opcode (MonoCompile *cfg, MonoInst *ins)
 			NULLIFY_INS (ins);
 		}
 		break;
+#elif defined(TARGET_XSDK)
+	case OP_LDIV:
+	case OP_LREM:
+	case OP_LDIV_UN:
+	case OP_LREM_UN:
+		/*
+		 * Still emulated, but checked here so that the helper never fails and
+		 * can be called without a wrapper (see XSDK_EMUL_NO_WRAPPER).
+		 */
+		emulate = TRUE;
+		if (!COMPILE_LLVM (cfg)) {
+			int reg1 = alloc_ireg (cfg);
+			int reg2 = alloc_ireg (cfg);
+			int reg3 = alloc_lreg (cfg);
+			/* b == 0, as LCOMPARE + LCEQ: the 32-bit long decomposition handles that pair */
+			MONO_EMIT_NEW_I8CONST (cfg, reg3, 0);
+			MONO_EMIT_NEW_BIALU (cfg, OP_LCOMPARE, -1, ins->sreg2, reg3);
+			MONO_EMIT_NEW_UNALU (cfg, OP_LCEQ, reg1, -1);
+			MONO_EMIT_NEW_ICOMPARE_IMM (cfg, reg1, 1);
+			MONO_EMIT_NEW_COND_EXC (cfg, IEQ, "DivideByZeroException");
+			reg1 = alloc_ireg (cfg);
+			reg3 = alloc_lreg (cfg);
+			if (ins->opcode == OP_LDIV || ins->opcode == OP_LREM) {
+				/* b == -1 && a == 0x8000000000000000 */
+				MONO_EMIT_NEW_I8CONST (cfg, reg3, -1);
+				MONO_EMIT_NEW_BIALU (cfg, OP_LCOMPARE, -1, ins->sreg2, reg3);
+				MONO_EMIT_NEW_UNALU (cfg, OP_LCEQ, reg1, -1);
+				reg3 = alloc_lreg (cfg);
+				MONO_EMIT_NEW_I8CONST (cfg, reg3, (gint64)0x8000000000000000ULL);
+				MONO_EMIT_NEW_BIALU (cfg, OP_LCOMPARE, -1, ins->sreg1, reg3);
+				MONO_EMIT_NEW_UNALU (cfg, OP_LCEQ, reg2, -1);
+				MONO_EMIT_NEW_BIALU (cfg, OP_IAND, reg1, reg1, reg2);
+				MONO_EMIT_NEW_ICOMPARE_IMM (cfg, reg1, 1);
+				MONO_EMIT_NEW_COND_EXC (cfg, IEQ, "OverflowException");
+			}
+		}
+		break;
 #endif
 
 	case OP_DIV_IMM:

@@ -1254,6 +1254,20 @@ it), and an AOT image made for another build of an assembly isn't used, so its c
 the package's assemblies with the XEX. The JIT pool's use (`host: JIT pool ... used`) shows it: 1152 KB with
 Silverdash's matching images, 1792 KB without.
 
+## 64-bit arithmetic helpers called without a wrapper (2026-12-08)
+
+On 32-bit PowerPC, Mono emulates 64-bit multiply, divide and remainder, and conversions between `long` and
+floating point, by calls to C helpers in `jit-icalls.c`. Each call went through a managed-to-native wrapper,
+which checks for a pending exception afterwards. `__icall_wrapper___emul_lrem` and `__emul_fconv_to_i8` together
+took about 1% of Silverdash's Main thread while it scrolled. On xsdk the helpers are now registered without a
+wrapper (`XSDK_EMUL_NO_WRAPPER` in `mini-runtime.c`):
+- multiply and the conversions can't fail;
+- the divisions get their checks in IR first (`mono_decompose_opcode`): divide by zero, and `MinValue / -1` for
+  the signed ones, like the 64-bit targets. The helper's own checks are then never reached.
+
+The regressions all pass, including `exceptions`, which tests both cases. The games row scrolled at 15-16.5 ms a
+frame either way: the saving is too small to see there.
+
 ## Threads' stacks: 512 KB (2026-12-08)
 
 The console has no paging: a thread's stack is memory held for as long as the thread lives. Mono gives a thread
