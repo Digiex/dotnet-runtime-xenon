@@ -1435,3 +1435,15 @@ the console and fetch it. Only a recording run is affected; not fixed yet.
 - it lists threads again each second, which a title's start needs;
 - it stamps each sample with its time, which `report --since/--until` select by;
 - `--skip XAM,Audio` leaves out the system's threads.
+
+## JIT code at 0x84000000 in Xenia (2026-12-08)
+
+The Xbox 360 ADK's media host links FFmpeg's libraries (`FFMPEG=1`, Digiex/FFmpeg-xenon's `xsdk/build_ffmpeg.sh`), 7.6
+MB more code, so its JIT pool starts at 0x83D30000 and holds 0x84000000. In xenia-edge the app crashed once its JIT
+code reached that address: a call from 0x83FFCAE8 to 0x84000000, `Code fetch fault at 84000000`, no function found.
+With the image padded so that the pool started at 0x84000000 itself, the first JIT code there faulted the same way;
+padded so that it started at 0x84030000 or past, the app ran, 3.6 MB of JIT code above 0x84000000 among it. A
+title's own code runs at that address (Silverdash's image is past 32 MB). So JIT code in the 64 KB from 0x84000000
+doesn't run in Xenia; why isn't known, nor whether the console does the same. `link_check.sh` now says so when a
+pool holds that address, and `JIT_AVOID_84=1` pads the `.bss` so that the pool starts past it, for a run in Xenia:
+2.9 MB for the media host. A pool that ends below 0x84000000, as every host's but the media one's did, isn't touched.

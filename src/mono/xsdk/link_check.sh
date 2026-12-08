@@ -19,6 +19,10 @@
 # JIT_POOL sets the size of host.c's .jit pool (below), and EH_FRAME=keep keeps every library's unwind tables (below).
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
 # headers.
+# FFMPEG=1 links FFmpeg's libraries (Digiex/FFmpeg-xenon's xsdk/build_ffmpeg.sh's, over FFMPEG_OUT) and compiles NATIVE
+# with their headers, for a native library that plays media (the Xbox 360 ADK's). It says so if they weren't built from
+# the FFmpeg-xenon commit in ffmpeg-xenon.commit, the one this runtime was tested with.
+# JIT_AVOID_84=1 moves the JIT pool past 0x84000000, where Xenia can't run JIT code (below).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -70,6 +74,20 @@ if [ -n "${V4X:-}" ]; then
 	v4x_libraries=("$v4x/build/libvulkan4xenon.a")
 fi
 
+ffmpeg_out=${FFMPEG_OUT:-$HOME/build/ffmpeg-xsdk}
+ffmpeg_includes=()
+ffmpeg_libraries=()
+if [ -n "${FFMPEG:-}" ]; then
+	tested=$(cat "$root/src/mono/xsdk/ffmpeg-xenon.commit")
+	built=$(cat "$ffmpeg_out/ffmpeg-xenon.commit" 2> /dev/null | tr '\n' ' ' || true)
+	if [ "${built% }" != "$tested" ]; then
+		echo "link_check: $ffmpeg_out was built from FFmpeg-xenon ${built:-(unknown)}; this runtime was tested with $tested" >&2
+	fi
+	ffmpeg_includes=(-I"$ffmpeg_out/include")
+	ffmpeg_libraries=("$ffmpeg_out/lib/libavformat.a" "$ffmpeg_out/lib/libavcodec.a" "$ffmpeg_out/lib/libswscale.a"
+		"$ffmpeg_out/lib/libswresample.a" "$ffmpeg_out/lib/libavutil.a")
+fi
+
 # JIT_POOL: the bytes of the title's .jit pool host.c lays out, in place of the runtime's 4 MB (HOST_JIT_POOL). 16 MB
 # by default, 2 MB when AOT_ASM links AOT images: their code is in the image, and the pool costs launch time and memory
 # whether it is used or not.
@@ -88,7 +106,7 @@ done
 for file in ${NATIVE:-}; do
 	name=$(basename "${file%.*}")
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
-		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" -c "$file" -o "$out/native_$name.o"
+		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" "${ffmpeg_includes[@]}" -c "$file" -o "$out/native_$name.o"
 	extra_objects+=("$out/native_$name.o")
 done
 {
@@ -130,17 +148,46 @@ if [ "${EH_FRAME:-}" != keep ]; then
 	discard=""
 	for library in libmonosgen-2.0.a 'libmono-component-*.a' libSystem.Native.a 'libSystem.Security.Cryptography.Native*.a' \
 		libcrypto.a libssl.a libskia.a libskottie.a libsksg.a libskresources.a libSkiaSharp.a libHarfBuzzSharp.a \
-		libvulkan4xenon.a libmono-profiler-aot.a; do
+		libvulkan4xenon.a libmono-profiler-aot.a libavformat.a libavcodec.a libswscale.a libswresample.a libavutil.a; do
 		discard="$discard *$library:*(.eh_frame)"
 	done
 	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$xsdk/src/xsdk.ld" > "$ldscript"
 fi
+link() {
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
+		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
+		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${ffmpeg_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+		-Wl,--end-group 2> "$out/link_check.log"
+}
+# The JIT pool's first and last address, from the link.
+jit_range() {
+	"$gcc/powerpc-xsdk-elf-nm" "$out/link_check.elf" | awk '$3 == "xsdk_jit_start" { s = $1 } $3 == "xsdk_jit_end" { e = $1 } END { print s, e }'
+}
 set +e
-"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
-	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
-	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
-	-Wl,--end-group 2> "$out/link_check.log"
+link
 status=$?
 set -e
+# Xenia (xenia-edge) faults on JIT code in the 64 KB at 0x84000000: a call there finds no function, though the same
+# code runs from any other address of the pool, and a title's own code runs there (an image past 32 MB). Why isn't
+# known, nor whether the console does the same. A pool that holds that page is said so; JIT_AVOID_84=1 pads the
+# .bss so the pool starts past it, at the cost of the pad's memory (up to the pool's size), for a run in Xenia.
+if [ "$status" = 0 ]; then
+	read -r jit_start jit_end <<< "$(jit_range)"
+	if [ -n "$jit_start" ] && (( 0x$jit_start < 0x84010000 && 0x$jit_end > 0x84000000 )); then
+		if [ -n "${JIT_AVOID_84:-}" ]; then
+			pad=$(( 0x84010000 - 0x$jit_start ))
+			printf 'char xsdk_jit_avoid_pad[%d];\n' "$pad" > "$out/jit_avoid_pad.c"
+			"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/jit_avoid_pad.c" -o "$out/jit_avoid_pad.o"
+			set +e
+			link "$out/jit_avoid_pad.o" -Wl,-u,xsdk_jit_avoid_pad
+			status=$?
+			set -e
+			read -r jit_start jit_end <<< "$(jit_range)"
+			echo "link_check: JIT_AVOID_84: $pad bytes of .bss move the JIT pool to 0x$jit_start-0x$jit_end" >&2
+		else
+			echo "link_check: the JIT pool (0x$jit_start-0x$jit_end) holds 0x84000000, where Xenia can't run JIT code; JIT_AVOID_84=1 moves it past" >&2
+		fi
+	fi
+fi
 grep -o "undefined reference to \`[^']*'" "$out/link_check.log" | sort | uniq -c | sort -rn || true
 echo "link_check: link exited $status; full log in $out/link_check.log"
