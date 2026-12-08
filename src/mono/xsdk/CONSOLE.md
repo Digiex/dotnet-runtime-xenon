@@ -1254,6 +1254,12 @@ use from 1152 to 448 KB and the XEX to 44.0 MB, and the hub came 0.03 s later. T
 cheaper than loading the code for it, so both are left out. A cheaper way would be a profile that lists the wrappers
 a run used.
 
+The other way round was tried too. `profile_only` keeps every inflated method, listed in the profile or not.
+Compiling only the instances the profile lists took the XEX from 37.4 to 29.3 MB: CoreLib's assembly text went from
+37.9 to 16.4 MB and Avalonia.Base's from 27.3 to 19.3 MB. The JIT's use stayed at 1152 KB. Main to the first frame
+still went from 3.18 to 4.02 s, likely because the instances left out are reached through the shared generic code's
+slower lookups. Left out as well.
+
 ## Profiling with call stacks (2026-12-07)
 
 `xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into
