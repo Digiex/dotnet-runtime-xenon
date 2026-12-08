@@ -1215,6 +1215,16 @@ symbol keeps the runtime's 4 MB. Silverdash with 2 MB: 4.77-4.81 s to the hub ag
 of it used at the hub. An AOT title whose JIT outgrows 2 MB gets Mono's warning that the pool "has no room", and
 sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
 
+## Unwind tables left out (2026-12-08)
+
+xsdk's linker script keeps every object's `.eh_frame` for libgcc's unwinder (xsdk's start.c registers it), and the
+libraries' made 2 MB of Silverdash's image: Skia 782 KB, OpenSSL's libcrypto 521 KB, the runtime 396 KB. None of
+them needs it: the runtime and OpenSSL are C, Skia, HarfBuzz and vulkan4xenon throw no C++ exception and catch none,
+and the runtime walks native frames by the back chain. `link_check.sh` now writes a copy of xsdk.ld with a
+`/DISCARD/` of those archives' `.eh_frame` (xsdk's, libstdc++'s, libgcc's and the C library's stay, for a title's own
+exceptions; `EH_FRAME=keep` keeps them all). Silverdash: `.eh_frame` 142 KB, the XEX 39.8 MB from 41.7, and the
+launch to the hub 4.73-4.74 s from 4.78-4.81 (same session); a tour of its pages ran as before.
+
 ## Wrappers in profile-only images (2026-12-08, left out)
 
 Silverdash's JIT map shows what its AOT images still leave to the JIT at the start: about 120 wrappers (a

@@ -16,7 +16,7 @@
 # title's assemblies can call, so that the link drops the native code nothing calls.
 # Mono's AOT profiler (build.sh's libmono-profiler-aot.a) is linked when it was built, and the title compiled with
 # HOST_AOT_PROFILER.
-# JIT_POOL sets the size of host.c's .jit pool (below).
+# JIT_POOL sets the size of host.c's .jit pool (below), and EH_FRAME=keep keeps every library's unwind tables (below).
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
 # headers.
 set -euo pipefail
@@ -120,8 +120,23 @@ if [ -n "${AOT_ASM:-}" ]; then
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/aot_modules.c" -o "$out/aot_modules.o"
 	aot_objects+=("$out/aot_modules.o")
 fi
+# The unwind tables (.eh_frame) of the libraries no C++ exception goes through are left out: the runtime, OpenSSL and
+# the rest are C, and Skia, HarfBuzz and vulkan4xenon throw none and catch none. That's 1.9 MB of Silverdash's image the
+# loader maps and hashes for nothing. xsdk's, libstdc++'s, libgcc's and the C library's stay, for a title's own C++
+# exceptions. EH_FRAME=keep keeps them all.
+ldscript="$xsdk/src/xsdk.ld"
+if [ "${EH_FRAME:-}" != keep ]; then
+	ldscript="$out/xsdk.ld"
+	discard=""
+	for library in libmonosgen-2.0.a 'libmono-component-*.a' libSystem.Native.a 'libSystem.Security.Cryptography.Native*.a' \
+		libcrypto.a libssl.a libskia.a libskottie.a libsksg.a libskresources.a libSkiaSharp.a libHarfBuzzSharp.a \
+		libvulkan4xenon.a libmono-profiler-aot.a; do
+		discard="$discard *$library:*(.eh_frame)"
+	done
+	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$xsdk/src/xsdk.ld" > "$ldscript"
+fi
 set +e
-"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$xsdk/src/xsdk.ld" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
+"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
 	"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" -o "$out/link_check.elf" \
 	-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 	-Wl,--end-group 2> "$out/link_check.log"
