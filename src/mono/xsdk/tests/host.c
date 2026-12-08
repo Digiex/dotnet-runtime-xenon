@@ -29,12 +29,21 @@ size_t mono_xsdk_jit_used(void);
 // opens it as it is.
 #define BASE "/game:/"
 
-// 12 MB of the title's .jit pool beside the runtime's own 4 MB (mono-xsdk.c; xsdk:docs/GUIDE.md): `mono --regression`
-// compiles every test again under each of 22 optimisation sets, and Mono's code is never freed.
+// HOST_JIT_POOL bytes of the title's .jit pool beside the runtime's own 4 MB (mono-xsdk.c; xsdk:docs/GUIDE.md), from
+// link_check.sh's JIT_POOL. 12 MB by default: `mono --regression` compiles every test again under each of 22
+// optimisation sets, and Mono's code is never freed. A title of AOT images adds none: the pool is part of the image,
+// zeros the XEX doesn't store but the loader still maps, and 12 MB of it cost 0.3 s of launch and as much memory.
+#ifndef HOST_JIT_POOL
+#define HOST_JIT_POOL 0xC00000
+#endif
+#define HOST_STRING_(x) #x
+#define HOST_STRING(x) HOST_STRING_(x)
+#if HOST_JIT_POOL > 0
 __asm__(".section .jit.host,\"awx\",@nobits\n"
 	".balign 0x10000\n"
-	".skip 0xC00000\n"
+	".skip " HOST_STRING(HOST_JIT_POOL) "\n"
 	".previous\n");
+#endif
 
 #ifdef HOST_CRYPTO
 // The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table, and the runtime's

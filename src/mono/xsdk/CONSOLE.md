@@ -1200,6 +1200,17 @@ registers, the only ones that can hold a reference. Silverdash on the devkit aft
 against 0.788, the warm games scroll 13.4 ms a frame against 13.7, apps 17.1 against 17.3, and the hub 0.03 s sooner.
 That's small, but it's on every P/Invoke, and the render thread makes thousands of them a frame into Skia.
 
+## The host's JIT pool (2026-12-08)
+
+`tests/host.c` added 12 MB to the title's `.jit` pool, beside the runtime's 4 MB (`mono --regression` needs it). The
+pool is part of the image: zeros the XEX doesn't store, but the loader maps them all the same. Silverdash's AOT build
+used 1.1 MB of the 16 MB. With the 12 MB left out, from the launch to the hub's first frame on the devkit took
+4.81-4.86 s against 5.07-5.12 s, measured in the same session; the debug server was up 0.3 s sooner, so the time
+goes to the load. The title also has 12 MB more memory. A tour of seven pages took the JIT to 1216 KB of the 4 MB.
+`link_check.sh` now takes `JIT_POOL`, the bytes host.c adds (`HOST_JIT_POOL`): 12 MB by default, none when
+`AOT_ASM` links AOT images. An AOT title whose JIT outgrows the 4 MB gets Mono's warning that the pool "has no room",
+and sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
+
 ## Profiling with call stacks (2026-12-07)
 
 `xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into
