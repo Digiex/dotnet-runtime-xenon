@@ -4,6 +4,7 @@
 // self-contained app are; names.txt maps the ones renamed to fit the drive's 42 characters back to their names.
 // Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
 #include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -421,6 +422,15 @@ static unsigned long long host_ms(void)
 	return (unsigned long long)time.tv_sec * 1000u + (unsigned long long)time.tv_nsec / 1000000u;
 }
 
+// The runtime's (metadata/threads.c), in no installed header.
+void mono_threads_set_default_stacksize(uint32_t stacksize);
+
+// Threads the runtime starts without a size of their own (the thread pool's, a new Thread()) get this much stack,
+// not Mono's 1 MB: the console has no paging, so each stack is that much memory held for the thread's life.
+// Silverdash's threads used at most 55 KB after a tour of every page (the Main thread, the XEX's own, 336 KB).
+// app.txt's "env:XSDK_THREAD_STACK=<bytes>" sets another size.
+#define HOST_THREAD_STACK (512 * 1024)
+
 int main(void)
 {
 	const unsigned long long started = host_ms();
@@ -460,6 +470,8 @@ int main(void)
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
+	const char *thread_stack = getenv("XSDK_THREAD_STACK");
+	mono_threads_set_default_stacksize(thread_stack ? (uint32_t)strtoul(thread_stack, NULL, 0) : HOST_THREAD_STACK);
 	printf("host: main at %llu ms; starting .NET at %llu ms (%s)\n", started, host_ms(), values[0]);
 	fflush(stdout);
 	status = monovm_initialize((int)(sizeof keys / sizeof keys[0]), keys, values);

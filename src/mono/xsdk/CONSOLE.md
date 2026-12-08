@@ -1254,6 +1254,17 @@ it), and an AOT image made for another build of an assembly isn't used, so its c
 the package's assemblies with the XEX. The JIT pool's use (`host: JIT pool ... used`) shows it: 1152 KB with
 Silverdash's matching images, 1792 KB without.
 
+## Threads' stacks: 512 KB (2026-12-08)
+
+The console has no paging: a thread's stack is memory held for as long as the thread lives. Mono gives a thread
+started without a size of its own (the thread pool's, a `new Thread()`, the runtime's own) 1 MB, and Silverdash had
+12 to 25 of them: XBDM's `memory` put the title's stacks at 14.9 MB. The devkit's kernel fills a new stack with
+`6b617453`, so the deepest a thread has gone is the first word above its limit that isn't the fill. After a tour of
+every page and a scroll of both shelves, the Main thread (its 1 MB is the XEX's) had used 336 KB, the busiest other
+thread 55 KB, the rest 5 to 15 KB. The test host now sets Mono's default (`mono_threads_set_default_stacksize`) to
+512 KB, and app.txt's `env:XSDK_THREAD_STACK=<bytes>` sets another. Silverdash's stacks went to 6.9 MB, 8 MB more
+for the rest, and scrolling and the tour ran as before.
+
 ## Wrappers and instances in profile-only images (2026-12-08)
 
 Silverdash's JIT map shows what its AOT images still leave to the JIT at the start: about 120 wrappers (a
