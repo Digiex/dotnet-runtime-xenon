@@ -1446,4 +1446,8 @@ padded so that it started at 0x84030000 or past, the app ran, 3.6 MB of JIT code
 title's own code runs at that address (Silverdash's image is past 32 MB). So JIT code in the 64 KB from 0x84000000
 doesn't run in Xenia; why isn't known, nor whether the console does the same. `link_check.sh` now says so when a
 pool holds that address, and `JIT_AVOID_84=1` pads the `.bss` so that the pool starts past it, for a run in Xenia:
-2.9 MB for the media host. A pool that ends below 0x84000000, as every host's but the media one's did, isn't touched.
+2.9 MB for the media host. A pool that ends below 0x84000000 isn't touched.
+
+The ADK has since moved FFmpeg out of the host into a title DLL that the runtime loads by ordinal (`adkmedia.dll`,
+its `native/media`), so its host no longer has FFmpeg linked in. Its plain host's pool, 0x83350000-0x84350000, still
+holds the address, but JIT code reaches it only after 12.8 MB of the pool: VideoApp's run used 3.6 MB.
