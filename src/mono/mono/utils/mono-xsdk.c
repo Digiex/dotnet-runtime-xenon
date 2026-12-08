@@ -52,13 +52,10 @@ static struct {
 static int library_count;
 
 /*
- * Mono's own 4 MB of the title's .jit pool, which comes with the JIT as this file does: the linker lays every .jit
- * section side by side as the one pool (xsdk:src/xsdk.ld), so a title that runs more code adds a section of its own.
+ * Mono's own 4 MB of the title's .jit pool are in mono-xsdk-jit-pool.c, which this symbol brings into the link unless
+ * the title defines it and lays out the whole pool itself.
  */
-__asm__ (".section .jit.mono,\"awx\",@nobits\n"
-	"\t.balign 0x10000\n"
-	"\t.skip 0x400000\n"
-	"\t.previous\n");
+extern const int mono_xsdk_jit_pool_owner;
 
 static pthread_mutex_t jit_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char *jit_pool;
@@ -395,6 +392,7 @@ mono_xsdk_jit_alloc (size_t size)
 
 		xsdk_jit_pool (&base, &jit_pool_bytes);
 		jit_pool = (unsigned char *)base;
+		(void)*(volatile const int *)&mono_xsdk_jit_pool_owner;
 	}
 	if (aligned <= jit_pool_bytes - jit_used) {
 		result = jit_pool + jit_used;

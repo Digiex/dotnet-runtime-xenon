@@ -120,6 +120,7 @@ set(utils_common_sources
     mono-threads-posix-signals.c
     mono-threads-xsdk.c
     mono-xsdk.c
+    mono-xsdk-jit-pool.c
     mono-xsdk.h
     mono-threads-mach.c
     mono-threads-mach-helper.c

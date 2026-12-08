@@ -1207,9 +1207,13 @@ pool is part of the image: zeros the XEX doesn't store, but the loader maps them
 used 1.1 MB of the 16 MB. With the 12 MB left out, from the launch to the hub's first frame on the devkit took
 4.81-4.86 s against 5.07-5.12 s, measured in the same session; the debug server was up 0.3 s sooner, so the time
 goes to the load. The title also has 12 MB more memory. A tour of seven pages took the JIT to 1216 KB of the 4 MB.
-`link_check.sh` now takes `JIT_POOL`, the bytes host.c adds (`HOST_JIT_POOL`): 12 MB by default, none when
-`AOT_ASM` links AOT images. An AOT title whose JIT outgrows the 4 MB gets Mono's warning that the pool "has no room",
-and sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
+The runtime's own 4 MB went the same way: they're in `mono/utils/mono-xsdk-jit-pool.c` now, an archive member
+`mono-xsdk.c` brings in through `mono_xsdk_jit_pool_owner`, and a title that defines that symbol keeps it out of the
+link and lays out the whole pool itself. host.c does: `link_check.sh`'s `JIT_POOL` is its size (`HOST_JIT_POOL`),
+16 MB by default, as before, and 2 MB when `AOT_ASM` links AOT images. A title of its own that doesn't define the
+symbol keeps the runtime's 4 MB. Silverdash with 2 MB: 4.77-4.81 s to the hub against 4.81-4.86 s with 4 MB, 1152 KB
+of it used at the hub. An AOT title whose JIT outgrows 2 MB gets Mono's warning that the pool "has no room", and
+sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
 
 ## Profiling with call stacks (2026-12-07)
 

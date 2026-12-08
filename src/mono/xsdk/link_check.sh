@@ -16,7 +16,7 @@
 # title's assemblies can call, so that the link drops the native code nothing calls.
 # Mono's AOT profiler (build.sh's libmono-profiler-aot.a) is linked when it was built, and the title compiled with
 # HOST_AOT_PROFILER.
-# JIT_POOL sets how much host.c adds to the .jit pool (below).
+# JIT_POOL sets the size of host.c's .jit pool (below).
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
 # headers.
 set -euo pipefail
@@ -70,10 +70,10 @@ if [ -n "${V4X:-}" ]; then
 	v4x_libraries=("$v4x/build/libvulkan4xenon.a")
 fi
 
-# JIT_POOL: the bytes host.c adds to the title's .jit pool beside the runtime's 4 MB (HOST_JIT_POOL). 12 MB by default,
-# none when AOT_ASM links AOT images: their code is in the image, and the pool costs launch time and memory whether it
-# is used or not.
-if [ -n "${JIT_POOL:-}" ]; then jit_pool=$JIT_POOL; elif [ -n "${AOT_ASM:-}" ]; then jit_pool=0; else jit_pool=0xC00000; fi
+# JIT_POOL: the bytes of the title's .jit pool host.c lays out, in place of the runtime's 4 MB (HOST_JIT_POOL). 16 MB
+# by default, 2 MB when AOT_ASM links AOT images: their code is in the image, and the pool costs launch time and memory
+# whether it is used or not.
+if [ -n "${JIT_POOL:-}" ]; then jit_pool=$JIT_POOL; elif [ -n "${AOT_ASM:-}" ]; then jit_pool=0x200000; else jit_pool=0x1000000; fi
 crypto_define+=(-DHOST_JIT_POOL=$jit_pool)
 
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
