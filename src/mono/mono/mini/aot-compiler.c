@@ -139,6 +139,23 @@ xsdk_instance_depth (void)
 	return depth;
 }
 
+/*
+ * MONO_XSDK_AOT_PROFILE_INSTANCES=listed: with profile-only, generic instances are compiled only when the profile
+ * lists them (or their IL is small), not every instance a compiled method calls. Smaller images; see CONSOLE.md,
+ * "Wrappers and instances in profile-only images".
+ */
+static gboolean
+xsdk_listed_instances_only (void)
+{
+	static int listed = -1;
+	if (listed < 0) {
+		char *value = g_getenv ("MONO_XSDK_AOT_PROFILE_INSTANCES");
+		listed = value && !strcmp (value, "listed");
+		g_free (value);
+	}
+	return listed;
+}
+
 static gboolean
 xsdk_instances_by_calls (void)
 {
@@ -9699,7 +9716,11 @@ compile_method (MonoAotCompile *acfg, MonoMethod *method)
 			if (!keep)
 				return;
 		} else {
+#ifdef TARGET_XSDK
+			gboolean keep = (method->is_inflated && !xsdk_listed_instances_only ()) || is_small_il_method (method);
+#else
 			gboolean keep = method->is_inflated || is_small_il_method (method);
+#endif
 
 			/* Keep managed-to-native and native-to-managed wrappers */
 			switch (method->wrapper_type) {

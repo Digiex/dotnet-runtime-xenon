@@ -1254,7 +1254,7 @@ it), and an AOT image made for another build of an assembly isn't used, so its c
 the package's assemblies with the XEX. The JIT pool's use (`host: JIT pool ... used`) shows it: 1152 KB with
 Silverdash's matching images, 1792 KB without.
 
-## Wrappers in profile-only images (2026-12-08, left out)
+## Wrappers and instances in profile-only images (2026-12-08)
 
 Silverdash's JIT map shows what its AOT images still leave to the JIT at the start: about 120 wrappers (a
 runtime-invoke wrapper per signature and image, `object:runtime_invoke_void` twenty times over; icall, alloc,
@@ -1268,11 +1268,14 @@ use from 1152 to 448 KB and the XEX to 44.0 MB, and the hub came 0.03 s later. T
 cheaper than loading the code for it, so both are left out. A cheaper way would be a profile that lists the wrappers
 a run used.
 
-The other way round was tried too. `profile_only` keeps every inflated method, listed in the profile or not.
-Compiling only the instances the profile lists took the XEX from 37.4 to 29.3 MB: CoreLib's assembly text went from
-37.9 to 16.4 MB and Avalonia.Base's from 27.3 to 19.3 MB. The JIT's use stayed at 1152 KB. Main to the first frame
-still went from 2.98-2.99 to 3.77-3.98 s (runs interleaved), likely because the instances left out are reached through the shared generic code's
-slower lookups. Left out as well.
+The other way round works. `profile_only` kept every inflated method, listed in the profile or not.
+`MONO_XSDK_AOT_PROFILE_INSTANCES=listed` compiles only the instances the profile lists (and small methods), and the
+ADK's `Aot-XboxApp.ps1` sets it for profile-only builds. Silverdash's XEX went from 37.4 to 29.3 MB: CoreLib's
+assembly text from 37.9 to 16.4 MB, Avalonia.Base's from 27.3 to 19.3 MB. The JIT's use stayed at 1152 KB, main to the
+first frame at 2.94-2.97 s, and the launch to the hub went from 4.62-4.64 to 4.35-4.40 s, the smaller image's load.
+Those are three runs each, interleaved, with the console's output off. Scrolling was no slower, and a tour of the
+pages took the JIT to 1216 KB of its 2 MB. (A first measure had it slower. That run swapped the XEX alone, so
+Silverdash's own image didn't match its assembly and its code went through the JIT: "Measuring by swapping XEXs".)
 
 ## Profiling with call stacks (2026-12-07)
 
