@@ -1257,7 +1257,7 @@ a run used.
 The other way round was tried too. `profile_only` keeps every inflated method, listed in the profile or not.
 Compiling only the instances the profile lists took the XEX from 37.4 to 29.3 MB: CoreLib's assembly text went from
 37.9 to 16.4 MB and Avalonia.Base's from 27.3 to 19.3 MB. The JIT's use stayed at 1152 KB. Main to the first frame
-still went from 3.18 to 4.02 s, likely because the instances left out are reached through the shared generic code's
+still went from 2.98-2.99 to 3.77-3.98 s (runs interleaved), likely because the instances left out are reached through the shared generic code's
 slower lookups. Left out as well.
 
 ## Profiling with call stacks (2026-12-07)
