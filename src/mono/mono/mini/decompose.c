@@ -528,6 +528,14 @@ mono_decompose_opcode (MonoCompile *cfg, MonoInst *ins)
 				MONO_EMIT_NEW_ICOMPARE_IMM (cfg, reg1, 1);
 				MONO_EMIT_NEW_COND_EXC (cfg, IEQ, "OverflowException");
 			}
+			/*
+			 * The division after its checks: the instruction being decomposed is
+			 * already in the bblock, ahead of them. mono_local_emulate_ops turns
+			 * the copy into the call; the lookup below sees only the NOP.
+			 */
+			MONO_EMIT_NEW_BIALU (cfg, ins->opcode, ins->dreg, ins->sreg1, ins->sreg2);
+			NULLIFY_INS (ins);
+			cfg->has_emulated_ops = TRUE;
 		}
 		break;
 #endif

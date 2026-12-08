@@ -1268,6 +1268,13 @@ Silverdash's XEX went from 29.27 to 29.00 MB. The kit's tile bench (`ui.tilebenc
 alternated) made a tile in 4.75-4.81 ms against 4.81-5.16 before. Hub drawn 4.37-4.38 s either way, and the
 functional tests (15) passed.
 
+## Logs of runs that stop early (2026-12-08)
+
+An xsdk title rewrites `default.log` in place: it doesn't truncate it. A run that crashed early, before writing as
+much as the last one, left the end of the earlier run's output under its own first lines, results and `exit:
+status` included. XboxNGen's `Run-Xenia.ps1` now deletes the stage's `default.log` before it starts xenia; before
+that change, a run's results are only as good as its log's first lines.
+
 ## The GOT's address in two instructions (2026-12-08)
 
 A method that uses the GOT loaded its address in its prologue with `bcl` / `mflr` / `lis` / `ori` / `add`, a
@@ -1290,7 +1297,11 @@ wrapper (`XSDK_EMUL_NO_WRAPPER` in `mini-runtime.c`):
 - the divisions get their checks in IR first (`mono_decompose_opcode`): divide by zero, and `MinValue / -1` for
   the signed ones, like the 64-bit targets. The helper's own checks are then never reached.
 
-The regressions all pass, including `exceptions`, which tests both cases. The games row scrolled at 15-16.5 ms a
+The checks first went in after the division: the instruction being decomposed is already in the bblock, so a
+long division by zero reached the helper, which then built the exception without a wrapper around it and stopped
+the process (`mono_exception_from_token`'s assertion). A stale log hid that at first (see "Logs of runs that stop
+early" below). The division is now emitted again after its checks, as the 64-bit targets do, and the regressions
+all pass, including `exceptions`, which tests both cases. The games row scrolled at 15-16.5 ms a
 frame either way: the saving is too small to see there.
 
 ## Threads' stacks: 512 KB (2026-12-08)
