@@ -1451,3 +1451,20 @@ pool holds that address, and `JIT_AVOID_84=1` pads the `.bss` so that the pool s
 The ADK has since moved FFmpeg out of the host into a title DLL that the runtime loads by ordinal (`adkmedia.dll`,
 its `native/media`), so its host no longer has FFmpeg linked in. Its plain host's pool, 0x83350000-0x84350000, still
 holds the address, but JIT code reaches it only after 12.8 MB of the pool: VideoApp's run used 3.6 MB.
+
+## Skia's upload staging (2026-12-08)
+
+Ganesh stages each texture upload in a buffer that its memory allocator (skia-xenon's `XenosMemoryAllocator`, VMA
+being off) put in vulkan4xenon's write-combined memory. vulkan4xenon draws an upload from there on the GPU only for
+an 8888 image, from a 4 KB aligned offset with rows of a multiple of 64 texels; every other upload its CPU copies at
+replay, reading write-combined memory at about 21 MB/s. The Xbox 360 ADK's VideoApp, drawing its video as three
+Gray8 planes, spent 24 ms a present in those copies on the devkit, all of it from write-combined memory.
+
+skia-xenon e3b2d14 stages the uploads vulkan4xenon copies on the CPU in its cached memory, and the ones it draws in
+write-combined memory, 4 KB aligned (skia-xenon's `xsdk/README.md`, "Uploads", has the rules). On the devkit, one host
+with `env:SKIA_XENOS_STAGING=wc` for the old staging, Skia built with the GCC before the no-lha one:
+- VideoApp's planes: Skia's flush 42.8 and 41.6 ms a frame -> 4.2 and 3.5 ms, 18 of 18 checks each run.
+- Its clip as a BGRA bitmap (854 texels a row, never drawn): 59 ms -> 3.6 ms. A 1280x720 BGRA clip, drawn: 5.1 ms ->
+  3.8 ms; staged in cached memory it took 8.5 ms, so 8888 uploads the GPU draws stay where they are.
+- AvaloniaBench: no scene slower; grid 44.4 -> 49.5 fps, tiles 53.3 -> 55.6, pages 53.6 -> 54.4, hub 55.9 -> 56.6. The
+  static scene's last frame is the same to the byte.
