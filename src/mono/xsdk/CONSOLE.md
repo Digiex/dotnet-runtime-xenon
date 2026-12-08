@@ -1215,6 +1215,20 @@ symbol keeps the runtime's 4 MB. Silverdash with 2 MB: 4.77-4.81 s to the hub ag
 of it used at the hub. An AOT title whose JIT outgrows 2 MB gets Mono's warning that the pool "has no room", and
 sets `JIT_POOL` (the Xbox 360 ADK's `Build-XboxApp.ps1 -JitPool`).
 
+## Wrappers in profile-only images (2026-12-08, left out)
+
+Silverdash's JIT map shows what its AOT images still leave to the JIT at the start: about 120 wrappers (a
+runtime-invoke wrapper per signature and image, `object:runtime_invoke_void` twenty times over; icall, alloc,
+stelemref, castclass and delegate-invoke wrappers) and some generic instances (`ConcurrentDictionary`'s, of
+System.Collections.Concurrent, which isn't compiled). `profile_only` drops every wrapper the profile doesn't list,
+and a profile lists only methods with tokens, so none get in; hybrid mode doesn't add the full-AOT wrappers at all.
+Compiling them all into hybrid images (`add_full_aot_wrappers` and the profile filter both letting them through) took
+the XEX from 41.7 to 53.5 MB (CoreLib's assembly text from 43.5 to 74.8 MB), and the launch to the hub from 4.8 s to
+5.8-6.0 s. Compiling eight more assemblies (Concurrent, Sockets, Security, Cryptography, ...) instead took the JIT's
+use from 1152 to 448 KB and the XEX to 44.0 MB, and the hub came 0.03 s later. The JIT's share of the start is
+cheaper than loading the code for it, so both are left out. A cheaper way would be a profile that lists the wrappers
+a run used.
+
 ## Profiling with call stacks (2026-12-07)
 
 `xbdm_profile.py sample ... --stacks` walks each sample's stack by its back chain, through the kernel's frames into
