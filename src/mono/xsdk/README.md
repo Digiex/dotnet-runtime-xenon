@@ -25,7 +25,10 @@ Everything after that commit (System.Native, the host, AOT, the JIT's later chan
 - **[Digiex/skia-xenon](https://github.com/Digiex/skia-xenon):** Skia for the console, for SkiaSharp and Avalonia.
   `skia-xenon.commit` names the commit this runtime was tested with.
 - **[xsdk](https://github.com/xenosworks/xsdk)** and **[vulkan4xenon](https://github.com/xenosworks/vulkan4xenon):**
-  the toolchain, the kernel's calls, the GPU and its Vulkan driver.
+  the toolchain, the kernel's calls, the GPU and its Vulkan driver. Build from the `adk` branches of
+  [jessenic/xsdk](https://github.com/jessenic/xsdk/tree/adk) and
+  [jessenic/vulkan4xenon](https://github.com/jessenic/vulkan4xenon/tree/adk): each is upstream's `main` with its open
+  pull requests merged, which the runtime needs until they land there (BUILDING.md).
 - **The Xbox 360 ADK:** builds and packages apps, with the native platform (the screen, the GPU and the controller)
   and the Avalonia platform and controls apps run on.
 

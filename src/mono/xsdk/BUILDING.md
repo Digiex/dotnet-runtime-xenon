@@ -6,13 +6,17 @@ console. CONSOLE.md has what the console runs found.
 ## What's needed
 
 - **WSL Ubuntu-24.04** (or Linux), with xsdk checked out and built (`make`) at `~/xsdk` and its GCC at `~/xsdk-gcc`
-  (xsdk's `tools/toolchain/build.sh`).
+  (xsdk's `tools/toolchain/build.sh`). Use the `adk` branch of
+  [jessenic/xsdk](https://github.com/jessenic/xsdk/tree/adk), xenosworks/xsdk's `main` with its open pull requests
+  merged (`git clone -b adk https://github.com/jessenic/xsdk.git ~/xsdk`).
 - **Git:** use one git on the checkout, Windows git, with `core.fsmonitor` and `core.untrackedCache` set. It answers
   `git status` in about 0.1 s, against about 33 s for WSL's git over `/mnt/c`. Each git rewrites the index with its
   own view of the files, so after using the other one the next `status` is slow again.
 - **The repository's own SDK** (`.dotnet\`, from `build.cmd` or `dotnet.cmd`) on Windows, for the managed side.
 - **For Avalonia:** SkiaSharp's native halves (Digiex/skia-xenon's `xsdk/build_skia.sh`, below) and vulkan4xenon,
-  built with its `make` at `~/build/vulkan4xenon`.
+  built with its `make` at `~/build/vulkan4xenon`. Use the `adk` branch of
+  [jessenic/vulkan4xenon](https://github.com/jessenic/vulkan4xenon/tree/adk), xenosworks/vulkan4xenon's `main` with
+  its open pull requests merged (`git clone -b adk https://github.com/jessenic/vulkan4xenon.git ~/build/vulkan4xenon`).
 - **For crypto:** OpenSSL (`build_openssl.sh`).
 
 ## The native side, in WSL
