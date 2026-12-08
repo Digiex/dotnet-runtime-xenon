@@ -4249,6 +4249,18 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			// FIXME: Fix max instruction length
 			/* XXX: This is hairy; we're casting a pointer from a union to an enum... */
 			mono_add_patch_info (cfg, offset, (MonoJumpInfoType)(intptr_t)ins->inst_right->inst_i1, ins->inst_right->inst_p0);
+#ifndef TARGET_POWERPC64
+			if (ins->dreg != ppc_r0 && ins->inst_basereg != ppc_r0) {
+				/*
+				 * Two instructions, not three: arch_emit_got_access () patches the slot's offset in as
+				 * addis dreg, base, off@ha; lwz dreg, off@l(dreg). It tells this form from the one below by
+				 * the addis's base, which isn't r0.
+				 */
+				ppc_addis (code, ins->dreg, ins->inst_basereg, 0);
+				ppc_lwz (code, ins->dreg, 0, ins->dreg);
+				break;
+			}
+#endif
 			/* arch_emit_got_access () patches this */
 			ppc_load32 (code, ppc_r0, 0);
 			ppc_ldptr_indexed (code, ins->dreg, ins->inst_basereg, ppc_r0);

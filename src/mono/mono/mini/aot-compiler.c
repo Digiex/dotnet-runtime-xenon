@@ -2009,7 +2009,23 @@ arch_emit_got_access (MonoAotCompile *acfg, const char *got_symbol, guint8 *code
 #elif defined(TARGET_POWERPC)
 	{
 		guint8 buf [32];
+		guint32 first = *(guint32*)code;
 
+#ifndef TARGET_POWERPC64
+		/* OP_GOT_ENTRY's addis dreg, base, 0; lwz dreg, 0(dreg) (base isn't r0): the offset goes into both. */
+		if ((first >> 26) == 15 && ((first >> 16) & 0x1f) != 0) {
+			guint32 second = *(guint32*)(code + 4);
+			int offset = got_slot * sizeof (target_mgreg_t);
+
+			g_assert ((second >> 26) == 32);
+			code = buf;
+			ppc_emit32 (code, (first & 0xffff0000) | ppc_ha (offset));
+			ppc_emit32 (code, (second & 0xffff0000) | (offset & 0xffff));
+			emit_bytes (acfg, buf, code - buf);
+			*code_size = code - buf;
+			return;
+		}
+#endif
 		emit_bytes (acfg, code, mono_arch_get_patch_offset (code));
 		code = buf;
 		ppc_load32 (code, ppc_r0, got_slot * sizeof (target_mgreg_t));

@@ -1254,6 +1254,20 @@ it), and an AOT image made for another build of an assembly isn't used, so its c
 the package's assemblies with the XEX. The JIT pool's use (`host: JIT pool ... used`) shows it: 1152 KB with
 Silverdash's matching images, 1792 KB without.
 
+## GOT loads in two instructions (2026-12-08)
+
+AOT code reaches its constants (classes, vtables, strings, static fields' addresses, the safepoint flag) through the
+GOT, whose address each method keeps in a register. A load from it was three instructions, `lis r0,0` /
+`ori r0,r0,<offset>` / `lwzx rD,r30,r0`, because the slot's offset is only known when the AOT compiler writes the
+code out. Silverdash's image had about 69,000 of them. `OP_GOT_ENTRY` is now `addis rD,base,0` /
+`lwz rD,0(rD)`, and `arch_emit_got_access` puts the offset's `@ha` and `@l` into them. It tells this form from
+the others (every other patched sequence starts with `lis`, an `addis` from r0) by the `addis`'s base. The
+destination is a register the allocator gave, never r0, which `lwz` can't use as a base.
+
+Silverdash's XEX went from 29.27 to 29.00 MB. The kit's tile bench (`ui.tilebench 150` on games, four runs
+alternated) made a tile in 4.75-4.81 ms against 4.81-5.16 before. Hub drawn 4.37-4.38 s either way, and the
+functional tests (15) passed.
+
 ## 64-bit arithmetic helpers called without a wrapper (2026-12-08)
 
 On 32-bit PowerPC, Mono emulates 64-bit multiply, divide and remainder, and conversions between `long` and
