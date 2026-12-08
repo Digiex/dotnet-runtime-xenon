@@ -177,7 +177,12 @@ def sample(args):
         if args.refresh and time.time() - listed >= 1:
             # Threads made since: a title's start makes its threads as it goes.
             listed = time.time()
-            named.update(threads(x))
+            try:
+                named.update(threads(x))
+            except IOError as e:
+                # The title ended (or XBDM went with it): keep what was sampled.
+                print('stopped early: %s' % e)
+                break
             targets = pick(named)
         if not targets:
             time.sleep(0.05)
@@ -199,7 +204,9 @@ def sample(args):
                     x.command('resume thread=%s' % tid)
             except IOError as e:
                 if 'XBDM closed' in str(e):
-                    raise
+                    print('stopped early: %s' % e)
+                    end = 0
+                    break
                 continue  # the thread ended
             samples.append([named[tid], iar, lr] + ([returns] if args.stacks or args.refresh else []) + ([round(at, 2)] if args.refresh else []))
     per = collections.Counter(s[0] for s in samples)
