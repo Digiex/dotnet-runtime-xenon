@@ -19,9 +19,6 @@
 # JIT_POOL sets the size of host.c's .jit pool (below), and EH_FRAME=keep keeps every library's unwind tables (below).
 # V4X=1 links vulkan4xenon (its make's build/libvulkan4xenon.a, over V4X_DIR) and compiles EXTRA and NATIVE with its
 # headers.
-# FFMPEG=1 links FFmpeg's libraries (Digiex/FFmpeg-xenon's xsdk/build_ffmpeg.sh's, over FFMPEG_OUT) and compiles NATIVE
-# with their headers, for a native library that plays media (the Xbox 360 ADK's). It says so if they weren't built from
-# the FFmpeg-xenon commit in ffmpeg-xenon.commit, the one this runtime was tested with.
 # JIT_AVOID_84=1 moves the JIT pool past 0x84000000, where Xenia can't run JIT code (below).
 set -euo pipefail
 
@@ -74,20 +71,6 @@ if [ -n "${V4X:-}" ]; then
 	v4x_libraries=("$v4x/build/libvulkan4xenon.a")
 fi
 
-ffmpeg_out=${FFMPEG_OUT:-$HOME/build/ffmpeg-xsdk}
-ffmpeg_includes=()
-ffmpeg_libraries=()
-if [ -n "${FFMPEG:-}" ]; then
-	tested=$(cat "$root/src/mono/xsdk/ffmpeg-xenon.commit")
-	built=$(cat "$ffmpeg_out/ffmpeg-xenon.commit" 2> /dev/null | tr '\n' ' ' || true)
-	if [ "${built% }" != "$tested" ]; then
-		echo "link_check: $ffmpeg_out was built from FFmpeg-xenon ${built:-(unknown)}; this runtime was tested with $tested" >&2
-	fi
-	ffmpeg_includes=(-I"$ffmpeg_out/include")
-	ffmpeg_libraries=("$ffmpeg_out/lib/libavformat.a" "$ffmpeg_out/lib/libavcodec.a" "$ffmpeg_out/lib/libswscale.a"
-		"$ffmpeg_out/lib/libswresample.a" "$ffmpeg_out/lib/libavutil.a")
-fi
-
 # JIT_POOL: the bytes of the title's .jit pool host.c lays out, in place of the runtime's 4 MB (HOST_JIT_POOL). 16 MB
 # by default, 2 MB when AOT_ASM links AOT images: their code is in the image, and the pool costs launch time and memory
 # whether it is used or not.
@@ -106,7 +89,7 @@ done
 for file in ${NATIVE:-}; do
 	name=$(basename "${file%.*}")
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
-		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" "${ffmpeg_includes[@]}" -c "$file" -o "$out/native_$name.o"
+		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" -c "$file" -o "$out/native_$name.o"
 	extra_objects+=("$out/native_$name.o")
 done
 {
@@ -156,7 +139,7 @@ fi
 link() {
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
 		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
-		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${ffmpeg_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 		-Wl,--end-group 2> "$out/link_check.log"
 }
 # The JIT pool's first and last address, from the link.

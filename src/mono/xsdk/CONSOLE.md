@@ -1464,7 +1464,8 @@ pool holds that address, and `JIT_AVOID_84=1` pads the `.bss` so that the pool s
 
 The ADK has since moved FFmpeg out of the host into a title DLL that the runtime loads by ordinal (`adkmedia.dll`,
 its `native/media`), so its host no longer has FFmpeg linked in. Its plain host's pool, 0x83350000-0x84350000, still
-holds the address, but JIT code reaches it only after 12.8 MB of the pool: VideoApp's run used 3.6 MB.
+holds the address, but JIT code reaches it only after 12.8 MB of the pool: VideoApp's run used 3.6 MB. `link_check.sh`'s
+`FFMPEG=1` has since been removed: the DLL pins its own FFmpeg-xenon commit (the ADK's `native/media/ffmpeg-xenon.commit`).
 
 ## Skia's upload staging (2026-12-08)
 
