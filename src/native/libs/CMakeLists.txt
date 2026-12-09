@@ -117,9 +117,8 @@ else ()
     add_subdirectory(System.Globalization.Native)
 endif ()
 
-if (NOT CLR_CMAKE_TARGET_XSDK)
-    add_subdirectory(System.IO.Compression.Native)
-endif ()
+# On the console too (xsdk): zlib-ng and Brotli, static, in plain C (build.sh's WITH_OPTIM=OFF).
+add_subdirectory(System.IO.Compression.Native)
 
 if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
     include(configure.cmake)

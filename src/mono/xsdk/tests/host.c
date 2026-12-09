@@ -53,6 +53,15 @@ __asm__(".section .jit.host,\"awx\",@nobits\n"
 	".skip " HOST_STRING(HOST_JIT_POOL) "\n"
 	".previous\n");
 
+// System.IO.Compression.Native, zlib-ng and Brotli, linked in (build.sh, link_check.sh): its ResolveDllImport table,
+// for Deflate, GZip, Zip and Brotli.
+const void *CompressionResolveDllImport(const char *name);
+
+static void *compression_lookup(const char *name)
+{
+	return (void *)CompressionResolveDllImport(name);
+}
+
 #ifdef HOST_CRYPTO
 // The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table.
 const void *CryptoResolveDllImport(const char *name);
@@ -764,6 +773,7 @@ int main(void)
 	MonoDomain *domain;
 	int status;
 
+	mono_xsdk_pinvoke_register_library("libSystem.IO.Compression.Native", compression_lookup);
 #ifdef HOST_CRYPTO
 	mono_xsdk_pinvoke_register_library("libSystem.Security.Cryptography.Native.OpenSsl", crypto_lookup);
 #endif

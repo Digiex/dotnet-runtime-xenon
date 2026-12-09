@@ -50,9 +50,12 @@ components=(mono-component-marshal-ilgen-static mono-component-debugger-stub-sta
 cmake --build "$out" -j"$jobs" --target monosgen-static "${components[@]}" mono-profiler-aot-static
 
 # System.Native, the C half of the class libraries (files, sockets, time, threads), static: the runtime finds its
-# entry points through mono_xsdk_native_lookup (src/native/libs/System.Native/pal_xsdk.c).
+# entry points through mono_xsdk_native_lookup (src/native/libs/System.Native/pal_xsdk.c). And
+# System.IO.Compression.Native, zlib-ng and Brotli for Deflate, GZip, Zip and Brotli, which a host registers
+# (tests/host.c): zlib-ng in plain C (WITH_OPTIM=OFF), with none of its POWER vector code, which Xenon's VMX can't
+# run in full.
 libs_options=()
-libs_targets=(System.Native-Static)
+libs_targets=(System.Native-Static System.IO.Compression.Native-Static)
 if [ -f "$openssl/lib/libcrypto.a" ]; then
 	libs_options=(-DOPENSSL_INCLUDE_DIR="$openssl/include" -DOPENSSL_CRYPTO_LIBRARY="$openssl/lib/libcrypto.a"
 		-DOPENSSL_SSL_LIBRARY="$openssl/lib/libssl.a")
@@ -66,9 +69,11 @@ cmake -S "$root/src/native/libs" -B "$out/libs" -G Ninja \
 	-DCLR_CMAKE_TARGET_ARCH=ppc \
 	-DHAVE_CLOCK_REALTIME_EXITCODE=0 \
 	-DSTATIC_LIBS_ONLY=1 \
+	-DWITH_OPTIM=OFF \
 	"${libs_options[@]}"
 cmake --build "$out/libs" -j"$jobs" --target "${libs_targets[@]}"
 echo "System.Native (xsdk): $(find "$out/libs" -name 'libSystem.Native.a' | head -1)"
+echo "compression (xsdk): $(find "$out/libs" -name 'libSystem.IO.Compression.Native.a' | head -1)"
 if [ ${#libs_options[@]} -gt 0 ]; then
 	echo "crypto (xsdk): $(find "$out/libs" -name 'libSystem.Security.Cryptography.Native.OpenSsl.a' | head -1) over $openssl"
 fi

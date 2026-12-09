@@ -156,11 +156,16 @@ fi
 # the rest are C, and Skia, HarfBuzz and vulkan4xenon throw none and catch none. That's 1.9 MB of Silverdash's image the
 # loader maps and hashes for nothing. xsdk's, libstdc++'s, libgcc's and the C library's stay, for a title's own C++
 # exceptions. EH_FRAME=keep keeps them all.
+# System.IO.Compression.Native, zlib-ng and Brotli (build.sh): only what a title calls is kept (--gc-sections), and
+# host.c registers it.
+compression_libraries=("$out/libs/System.IO.Compression.Native/libSystem.IO.Compression.Native.a"
+	"$out/libs/_deps/fetchzlibng-build/libz.a" "$out/libs/_deps/brotli-build/libbrotlienc.a"
+	"$out/libs/_deps/brotli-build/libbrotlidec.a" "$out/libs/_deps/brotli-build/libbrotlicommon.a")
 ldscript="$xsdk/src/xsdk.ld"
 if [ "${EH_FRAME:-}" != keep ]; then
 	ldscript="$out/xsdk.ld"
 	discard=""
-	for library in libmonosgen-2.0.a 'libmono-component-*.a' libSystem.Native.a 'libSystem.Security.Cryptography.Native*.a' \
+	for library in libmonosgen-2.0.a 'libmono-component-*.a' libSystem.Native.a libSystem.IO.Compression.Native.a libz.a 'libbrotli*.a' 'libSystem.Security.Cryptography.Native*.a' \
 		libcrypto.a libssl.a libskia.a libskottie.a libsksg.a libskresources.a libSkiaSharp.a libHarfBuzzSharp.a \
 		libvulkan4xenon.a libmono-profiler-aot.a; do
 		discard="$discard *$library:*(.eh_frame)"
@@ -170,7 +175,7 @@ fi
 link() {
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
 		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
-		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${native_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${compression_libraries[@]}" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${native_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 		-Wl,--end-group 2> "$out/link_check.log"
 }
 # The JIT pool's first and last address, from the link.

@@ -1520,3 +1520,22 @@ So a virtualizing panel (or not re-arranging rows whose rectangles don't change)
 would move these scenes; Skia's own CPU time there is small (skia-xenon's `xsdk/README.md`, "SkVx on xsdk"). A thread
 waiting in the kernel can show a stale saved Iar in the profile: `_vfprintf_r` samples on the main thread line up with
 its waits for the render thread, not with printing.
+
+## Compression: zlib-ng and Brotli (2026-12-10)
+
+`System.IO.Compression.Native` is built for the console now (`build.sh`, the `System.IO.Compression.Native-Static`
+target): zlib-ng 2.2.5 and Brotli, static, which `link_check.sh` links and `tests/host.c` registers as
+`libSystem.IO.Compression.Native`. Without it `ZipArchive`, `DeflateStream`, `GZipStream` and `BrotliStream` threw
+`ZLibException` ("The underlying compression routine could not be loaded correctly"). zlib-ng is built with
+`WITH_OPTIM=OFF`, in plain C: its configure found AltiVec, which would have compiled its VMX code paths, and Xenon's
+VMX128 doesn't run all of VMX. The libraries hold no vector instructions but GCC's own `vxor`/`stvx` for zeroing, as
+the rest of the runtime built for `-mcpu=cell` does.
+
+On the devkit, with the JIT and with AOT images: a Zip entry, GZip and Brotli round trips of 10,000 bytes (45 and 13
+bytes packed), GZip and Brotli streams made by .NET on a PC unpacked to the same text, and the console's GZip unpacked
+on the PC by Python's `gzip`.
+
+Under AOT the compression assemblies, run through the JIT, took the 2 MB pool of an app that was already at 1920 KB
+past its end, and the console hung instead of the app ending: once a kernel assertion (`ntassert`), once the GPU
+(`VdBlockUntilGUIIdle` timeouts after the title's shutdown), with no `default.log` either time. With
+`System.IO.Compression` and `System.IO.Compression.Brotli` compiled ahead of time it ran through, the pool at 1920 KB.
