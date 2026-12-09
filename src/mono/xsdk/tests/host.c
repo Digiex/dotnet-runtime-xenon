@@ -434,7 +434,9 @@ static void load_ni_dlls(void)
 #define JOB_TAKEN BASE "aot/job.run"
 static int take_job(void)
 {
-	if (rename(JOB_FILE, JOB_TAKEN) != 0)
+	// xsdk logs a rename that fails, as it would every start without a job: stat says so quietly.
+	struct stat job;
+	if (stat(JOB_FILE, &job) != 0 || rename(JOB_FILE, JOB_TAKEN) != 0)
 		return 0;
 	if (xsdk_launch_at_exit("game:\\default.xex", NULL, 0) != 0) {
 		// Without a way back, no job: it would end on the dashboard.
