@@ -373,30 +373,38 @@ extern void **const xsdk_aot_modules[] __attribute__((weak));
 
 static unsigned long long host_ms(void);
 
-// AOT images in a DLL beside the title instead, game:\aot.dll: a title DLL at a base of its own (elf2xex --title-dll)
-// whose ordinal 1 gives the same null-ended list of info symbols that xsdk_aot_modules is. The images then come with
-// the app, not linked into the host, as Silverlight's .ni.dll images do. A host with images linked in never looks.
-static void load_aot_dll(void)
+// AOT images in DLLs beside the title instead, as Silverlight's runtime had a .ni.dll beside each assembly: game:\ni.txt
+// names them, a file a line, each a title DLL at a base of its own (Xbox360ADK's Adk360.Build nidll writes them) whose
+// ordinal 1 is its image's info symbol, what xsdk_aot_modules lists for linked images. A host with images linked in
+// never looks.
+static void load_ni_dlls(void)
 {
+	FILE *list = fopen(BASE "ni.txt", "r");
+	if (!list)
+		return;
 	const unsigned long long started = host_ms();
-	HANDLE module;
-	NTSTATUS status = XexLoadImage("game:\\aot.dll", XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
-	if (!NT_SUCCESS(status)) {
-		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_FILE)
-			printf("host: aot.dll not loaded: 0x%08X\n", (unsigned)status);
-		return;
-	}
-	void *function;
-	status = XexGetProcedureAddress(module, 1, &function);
-	if (!NT_SUCCESS(status)) {
-		printf("host: aot.dll has no ordinal 1: 0x%08X\n", (unsigned)status);
-		return;
-	}
-	void **const *modules = ((void **const *(*)(void))function)();
+	char name[64], path[80];
 	int count = 0;
-	for (; modules[count]; count++)
-		mono_aot_register_module((void **)*modules[count]);
-	printf("host: %d AOT images from aot.dll, loaded in %llu ms\n", count, host_ms() - started);
+	while (fgets(name, sizeof name, list)) {
+		name[strcspn(name, "\r\n")] = 0;
+		if (!name[0])
+			continue;
+		snprintf(path, sizeof path, "game:\\%s", name);
+		HANDLE module;
+		void *info;
+		NTSTATUS status = XexLoadImage(path, XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
+		if (NT_SUCCESS(status))
+			status = XexGetProcedureAddress(module, 1, &info);
+		if (!NT_SUCCESS(status)) {
+			// Its assembly then runs through the JIT.
+			printf("host: %s not loaded: 0x%08X\n", name, (unsigned)status);
+			continue;
+		}
+		mono_aot_register_module((void **)*(void **)info);
+		count++;
+	}
+	fclose(list);
+	printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms\n", count, host_ms() - started);
 }
 
 #ifdef HOST_V4X
@@ -497,7 +505,7 @@ int main(void)
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
 	else if (mono_aot_register_module)
-		load_aot_dll();
+		load_ni_dlls();
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
