@@ -23,6 +23,7 @@
 #include <xsdk/xam.h>
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
+#include "host_font.h"
 #include <xsdk/gpu.h>
 #endif
 
@@ -463,28 +464,82 @@ static int host_ni_load(const char *path)
 // height, big-endian; then each pixel, 0x00RRGGBB, row by row, at most 1280x720), put up as the title starts and kept
 // until the app's first frame (xsdk's splash: vulkan4xenon's vkCreateDevice keeps one that's up, and present's first
 // frame takes it down). An app without one shows vulkan4xenon's logo once it opens the GPU, as before.
-static void show_splash(void)
+//
+// With a message (a compile job's, take_job), the splash is the screen, 1280x720: the app's image centred on black as
+// xsdk centres it, or black alone, and the message in white below the middle, drawn here in X11's 10x20 font at
+// twice its size (host_font.h), as a run that never draws a frame has nothing else on screen.
+#define SPLASH_WIDTH 1280
+#define SPLASH_HEIGHT 720
+#define MESSAGE_SCALE 2
+
+static void draw_message(uint32_t *screen, const char *message)
 {
-	uint32_t size[2];
-	uint32_t *pixels;
+	const int width = (int)strlen(message) * HOST_FONT_WIDTH * MESSAGE_SCALE;
+	const int left = (SPLASH_WIDTH - width) / 2, top = SPLASH_HEIGHT * 3 / 4;
+	// A shadow first, a pixel down and right, so the white reads over a light image too.
+	for (int pass = 0; pass < 2; pass++) {
+		const int offset = pass == 0 ? MESSAGE_SCALE : 0;
+		const uint32_t colour = pass == 0 ? 0x00000000 : 0x00FFFFFF;
+		for (int i = 0; message[i]; i++) {
+			const unsigned char c = (unsigned char)message[i];
+			if (c < HOST_FONT_FIRST || c > HOST_FONT_LAST)
+				continue;
+			const uint16_t *rows = host_font_rows[c - HOST_FONT_FIRST];
+			for (int row = 0; row < HOST_FONT_HEIGHT * MESSAGE_SCALE; row++) {
+				const int y = top + row + offset;
+				for (int column = 0; column < HOST_FONT_WIDTH * MESSAGE_SCALE; column++) {
+					const int x = left + (i * HOST_FONT_WIDTH * MESSAGE_SCALE) + column + offset;
+					if (x >= 0 && x < SPLASH_WIDTH && y >= 0 && y < SPLASH_HEIGHT &&
+						(rows[row / MESSAGE_SCALE] & (0x8000 >> (column / MESSAGE_SCALE))))
+						screen[y * SPLASH_WIDTH + x] = colour;
+				}
+			}
+		}
+	}
+}
+
+static void show_splash(const char *message)
+{
+	uint32_t size[2] = {0, 0};
+	uint32_t *pixels = NULL;
 	FILE *file = fopen(BASE "splash.raw", "rb");
 	NTSTATUS status;
 
-	if (!file)
+	if (!file && !message)
 		return;
-	if (fread(size, sizeof size, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > 1280 || size[1] > 720) {
-		printf("host: splash.raw: not an image\n");
+	if (file) {
+		if (fread(size, sizeof size, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > SPLASH_WIDTH ||
+			size[1] > SPLASH_HEIGHT) {
+			printf("host: splash.raw: not an image\n");
+			size[0] = size[1] = 0;
+		} else {
+			pixels = malloc((size_t)size[0] * size[1] * 4);
+			if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
+				printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
+				free(pixels);
+				pixels = NULL;
+				size[0] = size[1] = 0;
+			}
+		}
 		fclose(file);
-		return;
 	}
-	pixels = malloc((size_t)size[0] * size[1] * 4);
-	if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
-		printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
+	if (message) {
+		uint32_t *screen = calloc((size_t)SPLASH_WIDTH * SPLASH_HEIGHT, 4);
+		if (!screen) {
+			free(pixels);
+			return;
+		}
+		for (uint32_t y = 0; y < size[1]; y++)
+			memcpy(screen + (size_t)((SPLASH_HEIGHT - size[1]) / 2 + y) * SPLASH_WIDTH + (SPLASH_WIDTH - size[0]) / 2,
+				pixels + (size_t)y * size[0], (size_t)size[0] * 4);
+		draw_message(screen, message);
 		free(pixels);
-		fclose(file);
-		return;
+		pixels = screen;
+		size[0] = SPLASH_WIDTH;
+		size[1] = SPLASH_HEIGHT;
 	}
-	fclose(file);
+	if (!pixels)
+		return;
 	// The console's boot animation keeps flipping its own frames until the GPU is taken, so a splash shown before
 	// stays behind it: the GPU opens first. vulkan4xenon's open is then a second one, and the exit closes both.
 	status = xsdk_gpu_open();
@@ -510,6 +565,23 @@ static unsigned long long host_ms(void)
 	return (unsigned long long)time.tv_sec * 1000u + (unsigned long long)time.tv_nsec / 1000000u;
 }
 
+#ifdef HOST_V4X
+// A compile job's message stays up at least this long, however the run ends: a small assembly compiles in a fraction
+// of a second, and the message would only flash.
+#define MESSAGE_MS 2000
+static unsigned long long message_shown;
+
+static void hold_message(void)
+{
+	const unsigned long long shown = host_ms() - message_shown;
+	if (shown < MESSAGE_MS) {
+		const unsigned long long left = MESSAGE_MS - shown;
+		const struct timespec wait = {.tv_sec = (time_t)(left / 1000), .tv_nsec = (long)(left % 1000) * 1000000};
+		nanosleep(&wait, NULL);
+	}
+}
+#endif
+
 // The runtime's (metadata/threads.c), in no installed header.
 void mono_threads_set_default_stacksize(uint32_t stacksize);
 
@@ -522,8 +594,13 @@ void mono_threads_set_default_stacksize(uint32_t stacksize);
 int main(void)
 {
 	const unsigned long long started = host_ms();
+	const int job = take_job();
 #ifdef HOST_V4X
-	show_splash();
+	show_splash(job ? "Compiling. Please wait." : NULL);
+	if (job) {
+		message_shown = host_ms();
+		atexit(hold_message);
+	}
 #endif
 	const char *keys[] = {
 		"TRUSTED_PLATFORM_ASSEMBLIES",
@@ -536,7 +613,6 @@ int main(void)
 	const char *values[] = {trusted_platform_assemblies(), BASE, BASE, "linux-ppc", "true"};
 	char *argv[MAX_ARGUMENTS + 1];
 	int regression;
-	const int job = take_job();
 	int argc = app_arguments(job ? JOB_TAKEN : BASE "app.txt", argv, &regression);
 	if (job)
 		remove(JOB_TAKEN);
