@@ -729,6 +729,20 @@ line `--verbose` (each method the JIT compiles), `env:MONO_LASTAOT=<n>` (only th
 xenia-edge's `--log_level=3 --log_lr_at_instruction=0x<address>,...` (logs lr and r3-r8 each time a guest
 instruction runs, also in JIT code; the address needs its `0x`).
 
+### Images in .ni.dll files, and compiled by the title itself (2026-12-09)
+
+A host linked with no images (link_check.sh with `AOT_ASM=''`) loads them from title DLLs beside it, as
+Silverlight's runtime had a `.ni.dll` beside each assembly: `game:\ni.txt` lists them, `<file> <base> <end>` a line,
+each with its image's info symbol at ordinal 1 (Xbox360ADK's `Adk360.Build nidll` writes them from the compiler's
+assembly text, with no assembler or linker). The same host compiles: a `game:\aot\job.txt`, in `app.txt`'s format,
+runs in place of the app (the file goes first, so a crash doesn't repeat it; output to `aot\job.log` and
+`aot\job.err`), and xsdk's `xsdk_launch_at_exit` starts the title again as the app however the run ends, the
+compiler's own `exit(1)` included. Two `"__Internal"` functions serve the app's half (Xbox360ADK's
+`Adk360.NativeImages`): `xsdk_host_restart`, and `xsdk_host_ni_load`, which loads and registers one `.ni.dll` while
+the runtime runs (`mono_aot_register_module` takes its lock then), before its assembly loads. On a devkit and on a
+retail console a plugin compiled this way (24 methods in about 0.12 s) ran from its image (Xbox360ADK docs/aot.md,
+"Compiling on the console").
+
 
 ## Against Silverlight and XboxNGen (2026-12-06)
 
