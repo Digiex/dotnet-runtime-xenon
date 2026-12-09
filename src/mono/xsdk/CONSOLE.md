@@ -1483,3 +1483,9 @@ key of their own) rather than making them every frame, and vulkan4xenon 4d01550 
 reading the rows back from write-combined memory (311 KB a frame in AvaloniaBench's scrolling list). On the devkit,
 Skia's flush a frame: VideoApp's Gray8 planes 3.3-4.4 ms -> 0.9-1.0 ms, its 854-wide BGRA clip 3.7 -> 0.9 ms, a
 1280x720 BGRA clip 3.1 -> 2.0 ms; AvaloniaBench within a frame or two in every scene, none slower.
+
+skia-xenon 0cddc7a (2026-12-09) makes two of SkVx's scalar paths cheaper on Xenon: loads and stores from a typed
+pointer move whole lanes rather than bytes (`-mstrict-align`), and min, max and pin compare lane by lane rather than
+selecting by bit masks through memory. A profile of AvaloniaBench on the devkit found Skia's own CPU time a small,
+spread-out share of its frames: the render thread is mostly managed code, so there was no Skia hot loop to vectorise.
+Skia's render time a frame dropped 1-2% in the heaviest scenes; frame rates didn't change.
