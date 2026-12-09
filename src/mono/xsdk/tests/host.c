@@ -4,6 +4,7 @@
 // self-contained app are; names.txt maps the ones renamed to fit the drive's 42 characters back to their names.
 // Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
 #include <dirent.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include <mono/metadata/profiler.h>
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
+#include <xsdk/xam.h>
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
 #include <xsdk/gpu.h>
@@ -174,10 +176,10 @@ static char *app_path(const char *name)
 // name: every test_ method under every optimisation set (*regression is set). Any other first line starting "--"
 // goes to Mono's driver the same way: "--aot=full,asmonly,outfile=/game:/out/X.s" then X's path compiles X ahead of
 // time to assembly text, which the PC assembles and links into the title (CONSOLE.md, "Ahead of time").
-static int app_arguments(char **argv, int *regression)
+static int app_arguments(const char *list, char **argv, int *regression)
 {
 	char line[512] = "Hello";
-	FILE *file = fopen(BASE "app.txt", "r");
+	FILE *file = fopen(list, "r");
 	int argc = 0;
 
 	if (file && fgets(line, sizeof line, file))
@@ -373,38 +375,87 @@ extern void **const xsdk_aot_modules[] __attribute__((weak));
 
 static unsigned long long host_ms(void);
 
+// One AOT image in a title DLL at a base of its own (Xbox360ADK's Adk360.Build nidll writes them) whose ordinal 1 is
+// its image's info symbol, what xsdk_aot_modules lists for linked images: loaded and registered, so its assembly's code
+// comes from it once the assembly loads, even with the runtime already running (mono_aot_register_module takes its
+// lock then). 0, or the status that kept it out; its assembly then runs through the JIT.
+static int load_ni_dll(const char *path)
+{
+	if (!mono_aot_register_module)
+		return (int)STATUS_NOT_SUPPORTED;
+	HANDLE module;
+	void *info;
+	NTSTATUS status = XexLoadImage(path, XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
+	if (NT_SUCCESS(status))
+		status = XexGetProcedureAddress(module, 1, &info);
+	if (!NT_SUCCESS(status))
+		return (int)status;
+	mono_aot_register_module((void **)*(void **)info);
+	return 0;
+}
+
 // AOT images in DLLs beside the title instead, as Silverlight's runtime had a .ni.dll beside each assembly: game:\ni.txt
-// names them, a file a line, each a title DLL at a base of its own (Xbox360ADK's Adk360.Build nidll writes them) whose
-// ordinal 1 is its image's info symbol, what xsdk_aot_modules lists for linked images. A host with images linked in
-// never looks.
+// lists them, a line each, "<file> <base> <end>" (only the file is read here). A host with images linked in never looks.
 static void load_ni_dlls(void)
 {
 	FILE *list = fopen(BASE "ni.txt", "r");
 	if (!list)
 		return;
 	const unsigned long long started = host_ms();
-	char name[64], path[80];
+	char line[128], path[80];
 	int count = 0;
-	while (fgets(name, sizeof name, list)) {
-		name[strcspn(name, "\r\n")] = 0;
-		if (!name[0])
+	while (fgets(line, sizeof line, list)) {
+		line[strcspn(line, " \r\n")] = 0;
+		if (!line[0])
 			continue;
-		snprintf(path, sizeof path, "game:\\%s", name);
-		HANDLE module;
-		void *info;
-		NTSTATUS status = XexLoadImage(path, XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
-		if (NT_SUCCESS(status))
-			status = XexGetProcedureAddress(module, 1, &info);
-		if (!NT_SUCCESS(status)) {
-			// Its assembly then runs through the JIT.
-			printf("host: %s not loaded: 0x%08X\n", name, (unsigned)status);
+		snprintf(path, sizeof path, "game:\\%s", line);
+		const int status = load_ni_dll(path);
+		if (status) {
+			printf("host: %s not loaded: 0x%08X\n", line, (unsigned)status);
 			continue;
 		}
-		mono_aot_register_module((void **)*(void **)info);
 		count++;
 	}
 	fclose(list);
 	printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms\n", count, host_ms() - started);
+}
+
+// The app's own .ni.dll images, for an assembly it gets after it was built (a plugin), compiled on the console by the
+// title itself: Xbox360ADK's Adk360.NativeImages writes game:\aot\job.txt, an app.txt for Mono's AOT compiler
+// ("--aot=...,outfile=/game:/aot/<name>.s", then the assembly), and starts the title again. The title then runs the job
+// in place of the app: the file goes first, so a job that crashes isn't run again; what it prints goes to aot\job.log
+// and aot\job.err, not default.log; and however it ends, the compiler's own exit(1) included, the title starts again as
+// the app.
+#define JOB_FILE BASE "aot/job.txt"
+#define JOB_TAKEN BASE "aot/job.run"
+static int take_job(void)
+{
+	if (rename(JOB_FILE, JOB_TAKEN) != 0)
+		return 0;
+	if (xsdk_launch_at_exit("game:\\default.xex", NULL, 0) != 0) {
+		// Without a way back, no job: it would end on the dashboard.
+		printf("host: aot\\job.txt left out: no launch back (errno %d)\n", errno);
+		remove(JOB_TAKEN);
+		return 0;
+	}
+	printf("host: running aot\\job.txt, its output in aot\\job.log\n");
+	fflush(stdout);
+	freopen(BASE "aot/job.log", "w", stdout);
+	freopen(BASE "aot/job.err", "w", stderr);
+	setvbuf(stdout, NULL, _IONBF, 0);
+	return 1;
+}
+
+// "__Internal" functions for the app's half of that (Adk360.NativeImages): start the title again, now, which then runs
+// a job the app wrote; and load one .ni.dll, at a path such as game:\aot\X.ni.dll, before its assembly loads.
+static int host_restart(void)
+{
+	return xsdk_launch("game:\\default.xex", NULL, 0);
+}
+
+static int host_ni_load(const char *path)
+{
+	return load_ni_dll(path);
 }
 
 #ifdef HOST_V4X
@@ -485,7 +536,10 @@ int main(void)
 	const char *values[] = {trusted_platform_assemblies(), BASE, BASE, "linux-ppc", "true"};
 	char *argv[MAX_ARGUMENTS + 1];
 	int regression;
-	int argc = app_arguments(argv, &regression);
+	const int job = take_job();
+	int argc = app_arguments(job ? JOB_TAKEN : BASE "app.txt", argv, &regression);
+	if (job)
+		remove(JOB_TAKEN);
 	MonoAssembly *assembly;
 	MonoDomain *domain;
 	int status;
@@ -504,7 +558,7 @@ int main(void)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
-	else if (mono_aot_register_module)
+	else if (mono_aot_register_module && !job)
 		load_ni_dlls();
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
@@ -519,7 +573,9 @@ int main(void)
 		return 1;
 	}
 	if (mono_xsdk_pinvoke_register("__Internal", "mono_test_check", (void *)test_check) != 0 ||
-		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 || register_natives() != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_restart", (void *)host_restart) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_load", (void *)host_ni_load) != 0 || register_natives() != 0 ||
 		mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
 		return 1;
