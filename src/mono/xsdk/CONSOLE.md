@@ -1475,3 +1475,11 @@ the slice was written past the buffer. Before e3b2d14 every staging buffer was G
 after it to break; a cached one is a `memalign` block, and the slice wrote over the newlib heap: Silverdash's Blades shell crashed in `_free_r`
 (and once in `sgen_hash_table_lookup`) on its first blade turn, an 832577-byte slice at offset 874908 of an
 874905-byte buffer. f5d9afa tests the offset first; in Xenia the shell then turned 12 blades a run, 3 runs.
+
+skia-xenon 91d88ce (2026-12-09) needs vulkan4xenon 4d01550 and xsdk d0c3b2f: it stages R8 uploads, and uploads whose
+rows aren't xsdk's linear pitch, in write-combined memory with padded rows for vulkan4xenon to draw, which an older
+vulkan4xenon would copy on the CPU from there instead, slowly. It also recycles the cached staging buffers (by a scratch
+key of their own) rather than making them every frame, and vulkan4xenon 4d01550 uploads part of each row without
+reading the rows back from write-combined memory (311 KB a frame in AvaloniaBench's scrolling list). On the devkit,
+Skia's flush a frame: VideoApp's Gray8 planes 3.3-4.4 ms -> 0.9-1.0 ms, its 854-wide BGRA clip 3.7 -> 0.9 ms, a
+1280x720 BGRA clip 3.1 -> 2.0 ms; AvaloniaBench within a frame or two in every scene, none slower.
