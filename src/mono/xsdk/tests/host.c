@@ -18,6 +18,7 @@
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/profiler.h>
 #include <xsdk/jit.h>
+#include <xsdk/kernel.h>
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
 #include <xsdk/gpu.h>
@@ -370,6 +371,34 @@ extern void **const xsdk_aot_modules[] __attribute__((weak));
 // A runtime built without AOT (build.sh without AOT=1) has no mono_aot_register_module; it's only called with images.
 #pragma weak mono_aot_register_module
 
+static unsigned long long host_ms(void);
+
+// AOT images in a DLL beside the title instead, game:\aot.dll: a title DLL at a base of its own (elf2xex --title-dll)
+// whose ordinal 1 gives the same null-ended list of info symbols that xsdk_aot_modules is. The images then come with
+// the app, not linked into the host, as Silverlight's .ni.dll images do. A host with images linked in never looks.
+static void load_aot_dll(void)
+{
+	const unsigned long long started = host_ms();
+	HANDLE module;
+	NTSTATUS status = XexLoadImage("game:\\aot.dll", XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
+	if (!NT_SUCCESS(status)) {
+		if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_FILE)
+			printf("host: aot.dll not loaded: 0x%08X\n", (unsigned)status);
+		return;
+	}
+	void *function;
+	status = XexGetProcedureAddress(module, 1, &function);
+	if (!NT_SUCCESS(status)) {
+		printf("host: aot.dll has no ordinal 1: 0x%08X\n", (unsigned)status);
+		return;
+	}
+	void **const *modules = ((void **const *(*)(void))function)();
+	int count = 0;
+	for (; modules[count]; count++)
+		mono_aot_register_module((void **)*modules[count]);
+	printf("host: %d AOT images from aot.dll, loaded in %llu ms\n", count, host_ms() - started);
+}
+
 #ifdef HOST_V4X
 // The app's splash screen, as Silverlight's host shows its SplashScreenImage: game:\splash.raw (8 bytes, the width and
 // height, big-endian; then each pixel, 0x00RRGGBB, row by row, at most 1280x720), put up as the title starts and kept
@@ -467,6 +496,8 @@ int main(void)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
+	else if (mono_aot_register_module)
+		load_aot_dll();
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
