@@ -57,14 +57,22 @@ The scripts' headers describe their options. `link_check.sh` takes these:
 - `CRYPTO=1` links OpenSSL and the crypto shim;
 - `EXTRA='a.c b.c'` adds a check's native half from `tests/`;
 - `NATIVE='<path>/a.c <path>/b.c'` adds a native library's files from anywhere, and `NATIVE_REGISTER='f'` names the
-  functions that register its `__Internal` functions, which `host.c` calls once the runtime has started.
+  functions that register its `__Internal` functions, which `host.c` calls once the runtime has started;
+- `NATIVE_LIBS='<name>:<archive>[,<archive>...][:<regex>[:<keep file>]]'` links prebuilt static libraries (space
+  separated) whose functions the title's assemblies call as `[DllImport("<name>")]`, as `SKIA=1` links Skia: each gets
+  a P/Invoke table of the C functions its archives define (`pinvoke_table.sh`), those whose names match the regex (by
+  default every name starting with a letter, so no C++ mangled names), less what the keep file (one name a line)
+  leaves out, so the link drops the code nothing calls. `host.c` registers each table under its name. A function left
+  out fails with `EntryPointNotFoundException`. Checked on the devkit on 2026-12-09 with a two-function library called
+  from C#, and a third function the keep file left out.
 
 An Avalonia title is `host.c` with `SKIA=1 V4X=1` and the Xbox 360 ADK's native platform (its `native/`: the GPU's
 device and swapchain over vulkan4xenon, frames drawn on the CPU, the controller), as
 `NATIVE='<ADK>/native/xenon_display.c <ADK>/native/xenon_display_shaders.c' NATIVE_REGISTER=adk_native_register`.
 The ADK's `tools\New-RuntimeProfile.ps1` links it so. The runtime itself knows nothing of the screen: a title draws
 through whichever renderer it links (Skia's Ganesh here, a game framework's own Vulkan code just as well), over the
-handles that platform hands out.
+handles that platform hands out. A title with another renderer leaves `SKIA=1` out and links its renderer's archives
+with `NATIVE_LIBS`, or its sources with `NATIVE`.
 
 `host.c` is the one host for managed tests. It starts the runtime over the assemblies beside the XEX, then runs the
 app that `app.txt` names: the first line is the app's name, and each later line is one of Main's arguments.

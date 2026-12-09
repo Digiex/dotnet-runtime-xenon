@@ -52,10 +52,8 @@ __asm__(".section .jit.host,\"awx\",@nobits\n"
 	".previous\n");
 
 #ifdef HOST_CRYPTO
-// The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table, and the runtime's
-// hook for a library's DllImports (mono/utils/mono-xsdk.h).
+// The crypto shim over OpenSSL, linked in (link_check.sh with CRYPTO=1): its ResolveDllImport table.
 const void *CryptoResolveDllImport(const char *name);
-int mono_xsdk_pinvoke_register_library(const char *module, void *(*resolve)(const char *name));
 
 static void *crypto_lookup(const char *name)
 {
@@ -63,9 +61,14 @@ static void *crypto_lookup(const char *name)
 }
 #endif
 
-#if defined(HOST_SKIA) && !defined(HOST_CRYPTO)
+// The runtime's hook for a library's DllImports (mono/utils/mono-xsdk.h).
 int mono_xsdk_pinvoke_register_library(const char *module, void *(*resolve)(const char *name));
-#endif
+// Prebuilt static libraries linked in (link_check.sh's NATIVE_LIBS), each with the name its DllImports use and the
+// lookup over its table; natives.c lists them, and a name of 0 ends the list.
+extern const struct {
+	const char *name;
+	void *(*lookup)(const char *name);
+} xsdk_native_libraries[] __attribute__((weak));
 #ifdef HOST_SKIA
 // SkiaSharp's and HarfBuzzSharp's native halves, linked in (link_check.sh with SKIA=1): the tables pinvoke_table.sh
 // writes from their archives.
@@ -627,6 +630,10 @@ int main(void)
 	mono_xsdk_pinvoke_register_library("libSkiaSharp", skia_lookup);
 	mono_xsdk_pinvoke_register_library("libHarfBuzzSharp", harfbuzz_lookup);
 #endif
+	for (int i = 0; xsdk_native_libraries && xsdk_native_libraries[i].name; i++) {
+		if (mono_xsdk_pinvoke_register_library(xsdk_native_libraries[i].name, xsdk_native_libraries[i].lookup) != 0)
+			fprintf(stderr, "host: can't register %s's P/Invoke table\n", xsdk_native_libraries[i].name);
+	}
 	// app.txt's env:XSDK_STDOUT_UNBUFFERED=1: every line reaches default.log at once, for a title that hangs.
 	if (getenv("XSDK_STDOUT_UNBUFFERED"))
 		setvbuf(stdout, NULL, _IONBF, 0);

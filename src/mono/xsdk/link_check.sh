@@ -9,6 +9,8 @@
 # NATIVE names a native library's files from anywhere, by path, C or assembly, compiled and linked the same way, with
 # their own folders' headers; NATIVE_REGISTER names its functions that register its "__Internal" functions, which
 # host.c calls once the runtime has started (natives.c lists them). The Xbox 360 ADK's platform library is one.
+# NATIVE_LIBS names prebuilt static libraries, with the name their DllImports use and a P/Invoke table each (below):
+# another renderer than Skia, linked the way SKIA=1 links Skia.
 # SKIA=1 links SkiaSharp's and HarfBuzzSharp's native halves (Digiex/skia-xenon's xsdk/build_skia.sh's, over
 # SKIA_OUT), with P/Invoke tables pinvoke_table.sh writes from them, and compiles the title with HOST_SKIA. It says so
 # if they weren't built from the skia-xenon commit in skia-xenon.commit, the one this runtime was tested with.
@@ -92,11 +94,40 @@ for file in ${NATIVE:-}; do
 		-I"$(dirname "$file")" -I"$xsdk/include" "${v4x_includes[@]}" -c "$file" -o "$out/native_$name.o"
 	extra_objects+=("$out/native_$name.o")
 done
+# NATIVE_LIBS: prebuilt static libraries a title's DllImports call by their own name (a renderer's, a game framework's),
+# each '<DllImport name>:<archive>[,<archive>...][:<regex>[:<keep file>]]'. pinvoke_table.sh writes a table of the C
+# functions the archives define whose names match the regex (by default those starting with a letter, so no C++
+# mangled names), less those the keep file leaves out; natives.c lists each name with its lookup, which host.c
+# registers, as it does Skia's.
+native_lib_names=()
+native_lib_lookups=()
+native_libraries=()
+index=0
+for spec in ${NATIVE_LIBS:-}; do
+	IFS=: read -r name archives pattern keep <<< "$spec"
+	if [ -z "$name" ] || [ -z "$archives" ]; then
+		echo "link_check: NATIVE_LIBS entry '$spec' isn't '<name>:<archive>[,<archive>...][:<regex>[:<keep file>]]'" >&2
+		exit 1
+	fi
+	IFS=, read -r -a files <<< "$archives"
+	lookup="native_lib_${index}_lookup"
+	KEEP=$keep bash "$root/src/mono/xsdk/pinvoke_table.sh" "$lookup" "${pattern:-[A-Za-z]}" "${files[@]}" > "$out/native_lib_$index.c"
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/native_lib_$index.c" -o "$out/native_lib_$index.o"
+	extra_objects+=("$out/native_lib_$index.o")
+	native_libraries+=("${files[@]}")
+	native_lib_names+=("$name")
+	native_lib_lookups+=("$lookup")
+	index=$((index + 1))
+done
 {
 	for function in ${NATIVE_REGISTER:-}; do echo "int $function(void);"; done
 	echo "int (*const xsdk_native_registers[])(void) = {"
 	for function in ${NATIVE_REGISTER:-}; do echo "	$function,"; done
 	echo "	0};"
+	for lookup in "${native_lib_lookups[@]}"; do echo "void *$lookup(const char *name);"; done
+	echo "const struct { const char *name; void *(*lookup)(const char *name); } xsdk_native_libraries[] = {"
+	for ((i = 0; i < ${#native_lib_names[@]}; i++)); do echo "	{ \"${native_lib_names[i]}\", ${native_lib_lookups[i]} },"; done
+	echo "	{ 0, 0 }};"
 } > "$out/natives.c"
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -c "$out/natives.c" -o "$out/natives.o"
 extra_objects+=("$out/natives.o")
@@ -131,7 +162,7 @@ if [ "${EH_FRAME:-}" != keep ]; then
 	discard=""
 	for library in libmonosgen-2.0.a 'libmono-component-*.a' libSystem.Native.a 'libSystem.Security.Cryptography.Native*.a' \
 		libcrypto.a libssl.a libskia.a libskottie.a libsksg.a libskresources.a libSkiaSharp.a libHarfBuzzSharp.a \
-		libvulkan4xenon.a libmono-profiler-aot.a libavformat.a libavcodec.a libswscale.a libswresample.a libavutil.a; do
+		libvulkan4xenon.a libmono-profiler-aot.a; do
 		discard="$discard *$library:*(.eh_frame)"
 	done
 	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$xsdk/src/xsdk.ld" > "$ldscript"
@@ -139,7 +170,7 @@ fi
 link() {
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
 		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
-		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
+		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${native_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 		-Wl,--end-group 2> "$out/link_check.log"
 }
 # The JIT pool's first and last address, from the link.
