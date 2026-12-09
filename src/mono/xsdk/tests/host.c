@@ -5,6 +5,7 @@
 // Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,13 +19,14 @@
 #include <mono/metadata/assembly.h>
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/profiler.h>
+#include <xsdk/gpu.h>
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
+#include <xsdk/present.h>
 #include <xsdk/xam.h>
+#include "host_font.h"
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
-#include "host_font.h"
-#include <xsdk/gpu.h>
 #endif
 
 // How much of the .jit pool the JIT has taken (mono/utils/mono-xsdk.h), printed at the end of a run.
@@ -464,85 +466,46 @@ static int host_ni_load(const char *path)
 	return load_ni_dll(path);
 }
 
-#ifdef HOST_V4X
-// The app's splash screen, as Silverlight's host shows its SplashScreenImage: game:\splash.raw (8 bytes, the width and
-// height, big-endian; then each pixel, 0x00RRGGBB, row by row, at most 1280x720), put up as the title starts and kept
-// until the app's first frame (xsdk's splash: vulkan4xenon's vkCreateDevice keeps one that's up, and present's first
-// frame takes it down). An app without one shows vulkan4xenon's logo once it opens the GPU, as before.
-//
-// With a message (a compile job's, take_job), the splash is the screen, 1280x720: the app's image centred on black as
-// xsdk centres it, or black alone, and the message in white below the middle, drawn here in X11's 10x20 font at
-// twice its size (host_font.h), as a run that never draws a frame has nothing else on screen.
-#define SPLASH_WIDTH 1280
-#define SPLASH_HEIGHT 720
-#define MESSAGE_SCALE 2
+// The app's splash.raw beside the title (8 bytes, the width and height, big-endian; then each pixel, 0x00RRGGBB, row
+// by row, at most 1280x720), or NULL; size gets its width and height.
+#define SCREEN_WIDTH 1280
+#define SCREEN_HEIGHT 720
 
-static void draw_message(uint32_t *screen, const char *message)
+static uint32_t *read_splash(uint32_t size[2])
 {
-	const int width = (int)strlen(message) * HOST_FONT_WIDTH * MESSAGE_SCALE;
-	const int left = (SPLASH_WIDTH - width) / 2, top = SPLASH_HEIGHT * 3 / 4;
-	// A shadow first, a pixel down and right, so the white reads over a light image too.
-	for (int pass = 0; pass < 2; pass++) {
-		const int offset = pass == 0 ? MESSAGE_SCALE : 0;
-		const uint32_t colour = pass == 0 ? 0x00000000 : 0x00FFFFFF;
-		for (int i = 0; message[i]; i++) {
-			const unsigned char c = (unsigned char)message[i];
-			if (c < HOST_FONT_FIRST || c > HOST_FONT_LAST)
-				continue;
-			const uint16_t *rows = host_font_rows[c - HOST_FONT_FIRST];
-			for (int row = 0; row < HOST_FONT_HEIGHT * MESSAGE_SCALE; row++) {
-				const int y = top + row + offset;
-				for (int column = 0; column < HOST_FONT_WIDTH * MESSAGE_SCALE; column++) {
-					const int x = left + (i * HOST_FONT_WIDTH * MESSAGE_SCALE) + column + offset;
-					if (x >= 0 && x < SPLASH_WIDTH && y >= 0 && y < SPLASH_HEIGHT &&
-						(rows[row / MESSAGE_SCALE] & (0x8000 >> (column / MESSAGE_SCALE))))
-						screen[y * SPLASH_WIDTH + x] = colour;
-				}
-			}
-		}
-	}
-}
-
-static void show_splash(const char *message)
-{
-	uint32_t size[2] = {0, 0};
 	uint32_t *pixels = NULL;
 	FILE *file = fopen(BASE "splash.raw", "rb");
+
+	size[0] = size[1] = 0;
+	if (!file)
+		return NULL;
+	if (fread(size, sizeof(uint32_t) * 2, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > SCREEN_WIDTH ||
+		size[1] > SCREEN_HEIGHT) {
+		printf("host: splash.raw: not an image\n");
+		size[0] = size[1] = 0;
+	} else {
+		pixels = malloc((size_t)size[0] * size[1] * 4);
+		if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
+			printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
+			free(pixels);
+			pixels = NULL;
+			size[0] = size[1] = 0;
+		}
+	}
+	fclose(file);
+	return pixels;
+}
+
+#ifdef HOST_V4X
+// The app's splash screen, as Silverlight's host shows its SplashScreenImage: splash.raw, put up as the title starts
+// and kept until the app's first frame (xsdk's splash: vulkan4xenon's vkCreateDevice keeps one that's up, and
+// present's first frame takes it down). An app without one shows vulkan4xenon's logo once it opens the GPU, as before.
+static void show_splash(void)
+{
+	uint32_t size[2];
+	uint32_t *pixels = read_splash(size);
 	NTSTATUS status;
 
-	if (!file && !message)
-		return;
-	if (file) {
-		if (fread(size, sizeof size, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > SPLASH_WIDTH ||
-			size[1] > SPLASH_HEIGHT) {
-			printf("host: splash.raw: not an image\n");
-			size[0] = size[1] = 0;
-		} else {
-			pixels = malloc((size_t)size[0] * size[1] * 4);
-			if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
-				printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
-				free(pixels);
-				pixels = NULL;
-				size[0] = size[1] = 0;
-			}
-		}
-		fclose(file);
-	}
-	if (message) {
-		uint32_t *screen = calloc((size_t)SPLASH_WIDTH * SPLASH_HEIGHT, 4);
-		if (!screen) {
-			free(pixels);
-			return;
-		}
-		for (uint32_t y = 0; y < size[1]; y++)
-			memcpy(screen + (size_t)((SPLASH_HEIGHT - size[1]) / 2 + y) * SPLASH_WIDTH + (SPLASH_WIDTH - size[0]) / 2,
-				pixels + (size_t)y * size[0], (size_t)size[0] * 4);
-		draw_message(screen, message);
-		free(pixels);
-		pixels = screen;
-		size[0] = SPLASH_WIDTH;
-		size[1] = SPLASH_HEIGHT;
-	}
 	if (!pixels)
 		return;
 	// The console's boot animation keeps flipping its own frames until the GPU is taken, so a splash shown before
@@ -561,6 +524,179 @@ static void show_splash(const char *message)
 }
 #endif
 
+// A compile run's screen (Mono's AOT compiler, run from the PC by Xbox360ADK's adk360 aot, or a compile job,
+// take_job), which never draws a frame of its own: the app's splash.raw centred on black, or black alone, and
+// "Compiling, please wait" below the middle on a dark, half-transparent box (so it reads over a light image), its dots
+// counting up to three and back every half second, in X11's 10x20 font at twice its size (host_font.h). Drawn by the
+// CPU into xsdk_present's front buffers on a thread of its own, and presented through the kernel's swap every frame,
+// as xsdk's splash does, so XAM's notifications ("Player1 signed in") show over it and go again. The compiler doesn't
+// use the GPU, and any title build has this (no V4X).
+#define MESSAGE_SCALE 2
+#define COMPILE_MESSAGE "Compiling, please wait"
+#define COMPILE_DOTS 3
+#define DOT_MS 500
+#define FRAME_MS 33
+#define COMPILE_BUFFERS 2
+#define BOX_PADDING 16
+#define MESSAGE_TOP (SCREEN_HEIGHT * 3 / 4)
+// The rows the dots change: the box's.
+#define BAND_TOP (MESSAGE_TOP - BOX_PADDING)
+#define BAND_ROWS (HOST_FONT_HEIGHT * MESSAGE_SCALE + MESSAGE_SCALE + 2 * BOX_PADDING)
+
+// xsdk's (src/tiled.c), in no installed header: where a pixel of the front buffer's tiled layout is.
+uint32_t xsdk_tiled_2d(uint32_t x, uint32_t y, uint32_t pitch_texels, uint32_t bytes_per_texel_log2);
+
+static struct {
+	// The whole screen without the message, until both front buffers have it; then the box's rows alone, and those
+	// rows with the message and each count of dots.
+	uint32_t *screen;
+	uint32_t *band;
+	uint32_t *drawn;
+	volatile int stop;
+	pthread_t thread;
+} compile_screen;
+
+// rows is SCREEN_WIDTH wide, its first row the screen's row top.
+static void draw_message(uint32_t *rows, int top, int count, const char *message)
+{
+	// Centred as the whole message with its dots, so it doesn't move as they count.
+	const int width = (int)(strlen(COMPILE_MESSAGE) + COMPILE_DOTS) * HOST_FONT_WIDTH * MESSAGE_SCALE;
+	const int left = (SCREEN_WIDTH - width) / 2;
+	for (int pass = 0; pass < 2; pass++) {
+		// A shadow first, a pixel down and right, then the white.
+		const int offset = pass == 0 ? MESSAGE_SCALE : 0;
+		const uint32_t colour = pass == 0 ? 0x00000000 : 0x00FFFFFF;
+		for (int i = 0; message[i]; i++) {
+			const unsigned char c = (unsigned char)message[i];
+			if (c < HOST_FONT_FIRST || c > HOST_FONT_LAST)
+				continue;
+			const uint16_t *glyph = host_font_rows[c - HOST_FONT_FIRST];
+			for (int row = 0; row < HOST_FONT_HEIGHT * MESSAGE_SCALE; row++) {
+				const int y = MESSAGE_TOP + row + offset - top;
+				for (int column = 0; column < HOST_FONT_WIDTH * MESSAGE_SCALE; column++) {
+					const int x = left + (i * HOST_FONT_WIDTH * MESSAGE_SCALE) + column + offset;
+					if (x >= 0 && x < SCREEN_WIDTH && y >= 0 && y < count &&
+						(glyph[row / MESSAGE_SCALE] & (0x8000 >> (column / MESSAGE_SCALE))))
+						rows[y * SCREEN_WIDTH + x] = colour;
+				}
+			}
+		}
+	}
+}
+
+// The box: the screen under it at a third of its brightness.
+static void draw_box(uint32_t *screen)
+{
+	const int width = (int)(strlen(COMPILE_MESSAGE) + COMPILE_DOTS) * HOST_FONT_WIDTH * MESSAGE_SCALE + 4 * BOX_PADDING;
+	const int left = (SCREEN_WIDTH - width) / 2;
+	for (int y = BAND_TOP; y < BAND_TOP + BAND_ROWS; y++)
+		for (int x = left; x < left + width; x++) {
+			const uint32_t pixel = screen[y * SCREEN_WIDTH + x];
+			screen[y * SCREEN_WIDTH + x] = ((pixel >> 16 & 0xFF) / 3) << 16 | ((pixel >> 8 & 0xFF) / 3) << 8 | (pixel & 0xFF) / 3;
+		}
+}
+
+// Rows top to top + count into a front buffer: each pixel's bytes B, G, R, A, as resolves write them.
+static void put_rows(volatile uint32_t *buffer, const uint32_t *rows, int top, int count)
+{
+	for (int y = 0; y < count; y++)
+		for (int x = 0; x < SCREEN_WIDTH; x++)
+			buffer[xsdk_tiled_2d((uint32_t)x, (uint32_t)(top + y), SCREEN_WIDTH, 2) >> 2] =
+				__builtin_bswap32(0xFF000000u | rows[y * SCREEN_WIDTH + x]);
+	__asm__ volatile("sync" ::: "memory");
+}
+
+static void *present_compile_screen(void *unused)
+{
+	(void)unused;
+	const struct timespec frame = {.tv_sec = 0, .tv_nsec = FRAME_MS * 1000000L};
+	const unsigned long long started = host_ms();
+	// What each front buffer shows: nothing yet (-2), the screen without the message (-1), or a count of dots.
+	int shown[COMPILE_BUFFERS] = {-2, -2};
+	uint32_t addresses[COMPILE_BUFFERS];
+	for (int i = 0; i < COMPILE_BUFFERS; i++)
+		addresses[i] = xsdk_present_buffer_address((uint32_t)i);
+	while (!compile_screen.stop) {
+		uint32_t address;
+		if (!NT_SUCCESS(xsdk_present_begin(&address, 1000)))
+			continue;
+		const int index = address == addresses[1] ? 1 : 0;
+		volatile uint32_t *const pixels = xsdk_present_pixels(address);
+		const int dots = (int)((host_ms() - started) / DOT_MS % (COMPILE_DOTS + 1));
+		if (shown[index] == -2) {
+			put_rows(pixels, compile_screen.screen, 0, SCREEN_HEIGHT);
+			shown[index] = -1;
+			if (shown[1 - index] != -2) {
+				free(compile_screen.screen);
+				compile_screen.screen = NULL;
+			}
+		}
+		if (shown[index] != dots) {
+			char message[sizeof COMPILE_MESSAGE + COMPILE_DOTS];
+			snprintf(message, sizeof message, "%s%.*s", COMPILE_MESSAGE, dots, "...");
+			memcpy(compile_screen.drawn, compile_screen.band, (size_t)SCREEN_WIDTH * BAND_ROWS * 4);
+			draw_message(compile_screen.drawn, BAND_TOP, BAND_ROWS, message);
+			put_rows(pixels, compile_screen.drawn, BAND_TOP, BAND_ROWS);
+			shown[index] = dots;
+		}
+		xsdk_present_end();
+		nanosleep(&frame, NULL);
+	}
+	return NULL;
+}
+
+// At exit, before xsdk's _exit closes the display under the thread.
+static void stop_compile_screen(void)
+{
+	compile_screen.stop = 1;
+	pthread_join(compile_screen.thread, NULL);
+}
+
+static void show_compile_screen(void)
+{
+	uint32_t size[2], width = 0, height = 0;
+	uint32_t *pixels = read_splash(size);
+	NTSTATUS status;
+
+	compile_screen.screen = calloc((size_t)SCREEN_WIDTH * SCREEN_HEIGHT, 4);
+	compile_screen.band = malloc((size_t)SCREEN_WIDTH * BAND_ROWS * 4);
+	compile_screen.drawn = malloc((size_t)SCREEN_WIDTH * BAND_ROWS * 4);
+	if (!compile_screen.screen || !compile_screen.band || !compile_screen.drawn) {
+		free(pixels);
+		return;
+	}
+	for (uint32_t y = 0; y < size[1]; y++)
+		memcpy(compile_screen.screen + (size_t)((SCREEN_HEIGHT - size[1]) / 2 + y) * SCREEN_WIDTH +
+				(SCREEN_WIDTH - size[0]) / 2,
+			pixels + (size_t)y * size[0], (size_t)size[0] * 4);
+	free(pixels);
+	draw_box(compile_screen.screen);
+	memcpy(compile_screen.band, compile_screen.screen + (size_t)BAND_TOP * SCREEN_WIDTH,
+		(size_t)SCREEN_WIDTH * BAND_ROWS * 4);
+	// The GPU first, as for the splash: the console's boot animation flips its frames until it's taken.
+	status = xsdk_gpu_open();
+	if (NT_SUCCESS(status))
+		status = xsdk_present_open(XSDK_DISPLAY_720P, COMPILE_BUFFERS, 1, &width, &height);
+	if (NT_SUCCESS(status) && (width != SCREEN_WIDTH || height != SCREEN_HEIGHT))
+		status = STATUS_NOT_SUPPORTED;
+	if (NT_SUCCESS(status) && pthread_create(&compile_screen.thread, NULL, present_compile_screen, NULL) == 0)
+		atexit(stop_compile_screen);
+	printf("host: compile screen: 0x%08X\n", (unsigned)status);
+}
+
+// Whether app.txt runs Mono's AOT compiler ("--aot=..." on its first line), as adk360 aot's runs do.
+static int app_compiles(void)
+{
+	char line[8] = "";
+	FILE *file = fopen(BASE "app.txt", "r");
+	if (!file)
+		return 0;
+	if (!fgets(line, sizeof line, file))
+		line[0] = 0;
+	fclose(file);
+	return strncmp(line, "--aot", 5) == 0;
+}
+
 // Milliseconds on the monotonic clock, the one .NET's Environment.TickCount64 reads: the host's startup marks and a
 // title's own can be put on one line (CONSOLE.md, "Startup").
 static unsigned long long host_ms(void)
@@ -570,7 +706,6 @@ static unsigned long long host_ms(void)
 	return (unsigned long long)time.tv_sec * 1000u + (unsigned long long)time.tv_nsec / 1000000u;
 }
 
-#ifdef HOST_V4X
 // A compile job's message stays up at least this long, however the run ends: a small assembly compiles in a fraction
 // of a second, and the message would only flash.
 #define MESSAGE_MS 2000
@@ -585,7 +720,6 @@ static void hold_message(void)
 		nanosleep(&wait, NULL);
 	}
 }
-#endif
 
 // The runtime's (metadata/threads.c), in no installed header.
 void mono_threads_set_default_stacksize(uint32_t stacksize);
@@ -600,12 +734,17 @@ int main(void)
 {
 	const unsigned long long started = host_ms();
 	const int job = take_job();
-#ifdef HOST_V4X
-	show_splash(job ? "Compiling. Please wait." : NULL);
-	if (job) {
-		message_shown = host_ms();
-		atexit(hold_message);
+	if (job || app_compiles()) {
+		show_compile_screen();
+		// A job's message stays up a while (hold_message); a compile from the PC ends when the PC says.
+		if (job) {
+			message_shown = host_ms();
+			atexit(hold_message);
+		}
 	}
+#ifdef HOST_V4X
+	else
+		show_splash();
 #endif
 	const char *keys[] = {
 		"TRUSTED_PLATFORM_ASSEMBLIES",
