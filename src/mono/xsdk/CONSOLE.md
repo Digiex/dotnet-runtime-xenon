@@ -1489,3 +1489,19 @@ pointer move whole lanes rather than bytes (`-mstrict-align`), and min, max and 
 selecting by bit masks through memory. A profile of AvaloniaBench on the devkit found Skia's own CPU time a small,
 spread-out share of its frames: the render thread is mostly managed code, so there was no Skia hot loop to vectorise.
 Skia's render time a frame dropped 1-2% in the heaviest scenes; frame rates didn't change.
+
+## AvaloniaBench's managed time (2026-12-09)
+
+A devkit profile of AvaloniaBench with stacks and the JIT map (`env:XSDK_JIT_MAP`), sampled from scene to scene. In
+the slowest of its drawing scenes the time is Avalonia's managed code, not Skia's:
+- **scroll** (52 fps; jobs 10.6 ms, render 8.3 ms a frame): 63% of the main thread is the arrange pass. The list is a
+  `StackPanel` in a `ScrollViewer`, so every scrolled frame arranges all 300 rows again; `IsVisible`'s property
+  lookups alone are 22%, and TextBlock text layout of the rows coming into view 13%. The render thread is mostly the
+  compositor's tree walk (transforms, clips, the visual tree); its Skia draw calls are a small share.
+- **dots** (43 fps; jobs 18.9 ms, render 14.3 ms): 57% of the main thread is the scene's per-frame callback setting
+  120 TranslateTransforms' X and Y, and about 45% is Avalonia's property system raising and notifying those changes.
+
+So a virtualizing panel (or not re-arranging rows whose rectangles don't change) and fewer property changes a frame
+would move these scenes; Skia's own CPU time there is small (skia-xenon's `xsdk/README.md`, "SkVx on xsdk"). A thread
+waiting in the kernel can show a stale saved Iar in the profile: `_vfprintf_r` samples on the main thread line up with
+its waits for the render thread, not with printing.
