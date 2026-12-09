@@ -1468,3 +1468,10 @@ with `env:SKIA_XENOS_STAGING=wc` for the old staging, Skia built with the GCC be
   3.8 ms; staged in cached memory it took 8.5 ms, so 8888 uploads the GPU draws stay where they are.
 - AvaloniaBench: no scene slower; grid 44.4 -> 49.5 fps, tiles 53.3 -> 55.6, pages 53.6 -> 54.4, hub 55.9 -> 56.6. The
   static scene's last frame is the same to the byte.
+
+skia-xenon f5d9afa fixes a heap overrun e3b2d14 exposed. Ganesh's staging buffer manager rounds a slice's offset up to
+its alignment and tests the fit with `size - offset`, which wraps when the rounded offset is past the buffer's end, so
+the slice was written past the buffer. Before e3b2d14 every staging buffer was GPU memory, with no heap's headers
+after it to break; a cached one is a `memalign` block, and the slice wrote over the newlib heap: Silverdash's Blades shell crashed in `_free_r`
+(and once in `sgen_hash_table_lookup`) on its first blade turn, an 832577-byte slice at offset 874908 of an
+874905-byte buffer. f5d9afa tests the offset first; in Xenia the shell then turned 12 blades a run, 3 runs.
