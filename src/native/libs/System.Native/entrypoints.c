@@ -30,6 +30,9 @@
 #include "pal_threading.h"
 #include "pal_time.h"
 #include "pal_uid.h"
+#ifdef TARGET_XSDK
+#include "pal_xsdk.h"
+#endif
 
 static const Entry s_sysNative[] =
 {
@@ -286,6 +289,9 @@ static const Entry s_sysNative[] =
     DllImportEntry(SystemNative_GetUInt64OSThreadId)
     DllImportEntry(SystemNative_TryGetUInt32OSThreadId)
     DllImportEntry(SystemNative_Select)
+#ifdef TARGET_XSDK
+    DllImportEntry(SystemNative_XsdkGetTimeZone)
+#endif
 };
 
 EXTERN_C const void* SystemResolveDllImport(const char* name);
