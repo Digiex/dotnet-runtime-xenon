@@ -1568,3 +1568,19 @@ screen didn't change. A queued notification shows once the title has ended, so t
 
 The 8 MB pool launched an app about 0.15 s later than 2 MB on the devkit (`main at` 19.53-19.60 s against
 19.40-19.45 s, three runs each), as the 12 MB more of a JIT host's 16 MB cost 0.3 s.
+
+## The local time zone (2026-12-11)
+
+`TimeZoneInfo.Local`, and so `DateTime.Now`, was always UTC on the console. The Unix code takes the local zone from
+`TZ` or `/etc/localtime`; the console has no tzdata, and the `TZ` xsdk sets at start-up for newlib is a POSIX rule
+(`<FLST>-2:00<FLDT>-3:00,M3.5.0/3:00:00,M10.5.0/4:00:00` for Helsinki), which the Unix code took for a file under
+`/usr/share/zoneinfo` and, finding none, gave UTC. On `TARGET_POWERPC`, CoreLib now makes the local zone from what
+xsdk's `TZ` is made from, XAM's `GetTimeZoneInformation`, read through `SystemNative_XsdkGetTimeZone` (`pal_xsdk.c`,
+listed in `entrypoints.c`: statically linked, Mono resolves System.Native there, and an unresolved P/Invoke ends an
+AOT app at once), as `TimeZoneInfo.Win32.cs` makes it, with xsdk's offsets (`TimeZoneInfo.Xsdk.cs`).
+
+On the devkit, through Silverdash's `time` debug command: with Helsinki set in its settings, `DateTime.Now` was UTC
+and the zone `UTC` before; after, the zone is `FLST`/`FLDT`, +2:00 in January and +3:00 in July, and `DateTime.Now`
+is the local time Silverdash works out from the console's settings itself. With daylight saving turned off in
+settings, `GetTimeZoneInformation` answers without it at once (July +2:00), so after `TimeZoneInfo.ClearCachedData()`
+the runtime follows a change without a restart; newlib's `TZ` is read only at start-up.
