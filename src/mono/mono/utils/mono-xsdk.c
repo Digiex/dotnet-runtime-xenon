@@ -377,6 +377,15 @@ mono_xsdk_short_file_name (const char *name)
 	return g_strdup_printf ("%.*s~%08x%s", (int)kept, name, hash, extension ? extension : "");
 }
 
+/*
+ * What a title may define to own its pool (src/mono/xsdk/tests/host.c): where the pool is, for a pool that runs past
+ * the .jit sections the linker laid out (pages added to the image after the link), and what happens when it's full,
+ * before the JIT is told there's no room, which it can't recover from. Weak: a title that defines neither has the
+ * linked pool, and the warning below.
+ */
+extern void mono_xsdk_title_jit_pool (void **base, size_t *bytes) __attribute__ ((weak));
+extern void mono_xsdk_title_jit_pool_full (size_t pool_bytes, size_t used, size_t wanted) __attribute__ ((weak));
+
 void *
 mono_xsdk_jit_alloc (size_t size)
 {
@@ -390,7 +399,10 @@ mono_xsdk_jit_alloc (size_t size)
 	if (!jit_pool) {
 		void *base;
 
-		xsdk_jit_pool (&base, &jit_pool_bytes);
+		if (mono_xsdk_title_jit_pool)
+			mono_xsdk_title_jit_pool (&base, &jit_pool_bytes);
+		else
+			xsdk_jit_pool (&base, &jit_pool_bytes);
 		jit_pool = (unsigned char *)base;
 		(void)*(volatile const int *)&mono_xsdk_jit_pool_owner;
 	}
@@ -399,6 +411,8 @@ mono_xsdk_jit_alloc (size_t size)
 		jit_used += aligned;
 	}
 	pthread_mutex_unlock (&jit_lock);
+	if (!result && mono_xsdk_title_jit_pool_full)
+		mono_xsdk_title_jit_pool_full (jit_pool_bytes, mono_xsdk_jit_used (), size);
 	if (!result)
 		g_warning ("xsdk: the title's .jit pool of %u bytes has no room for %u more; add a .jit section to it (docs/README-xsdk.md)",
 			(unsigned)jit_pool_bytes, (unsigned)size);

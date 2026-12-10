@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <mono/jit/jit.h>
 #include <mono/jit/mono-private-unstable.h>
@@ -23,6 +24,7 @@
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
 #include <xsdk/present.h>
+#include <xsdk/thread.h>
 #include <xsdk/xam.h>
 #include "host_font.h"
 #ifdef HOST_V4X
@@ -52,6 +54,68 @@ __asm__(".section .jit.host,\"awx\",@nobits\n"
 	".balign 0x10000\n"
 	".skip " HOST_STRING(HOST_JIT_POOL) "\n"
 	".previous\n");
+
+// The pool runs to the image's end, which can be past the link's: .jit is the image's last section (xsdk.ld), and a
+// pool's size can be set after the link by adding pages of code there, as the Xbox 360 ADK's adk360 does for
+// Adk360AotJitPool, with the image's size in its PE headers. So the pool ends where the image does: its base, where
+// the loader maps the PE headers, plus their SizeOfImage. The linked pool if the headers don't read as expected.
+#define HOST_IMAGE_BASE 0x82000000u
+#define HOST_IMAGE_LIMIT 0x90000000u
+
+static uint32_t read_le32(const volatile uint8_t *at)
+{
+	return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+}
+
+void mono_xsdk_title_jit_pool(void **base, size_t *bytes)
+{
+	xsdk_jit_pool(base, bytes);
+	const volatile uint8_t *image = (const volatile uint8_t *)HOST_IMAGE_BASE;
+	if (image[0] != 'M' || image[1] != 'Z')
+		return;
+	const uint32_t nt = read_le32(image + 0x3C);
+	if (nt > 0x400 || image[nt] != 'P' || image[nt + 1] != 'E' || image[nt + 2] || image[nt + 3])
+		return;
+	const uint32_t end = HOST_IMAGE_BASE + read_le32(image + nt + 0x50);
+	const uint32_t linked_end = (uint32_t)(uintptr_t)*base + (uint32_t)*bytes;
+	if (end > linked_end && end <= HOST_IMAGE_LIMIT)
+		*bytes = end - (uint32_t)(uintptr_t)*base;
+}
+
+// A full pool, before the JIT is told there's no room, which it can't come back from (an assertion in mini.c, and
+// abort). The app ends here instead, saying how to give it room: the log says it in full, and XAM's notification, which
+// the app's frames still show while this thread waits, says to look there. Ends through _exit, as abort would, with
+// no atexit handlers: this thread is in the JIT and holds the runtime's locks. Another thread whose pool runs out
+// meanwhile waits for the end.
+#define HOST_EXIT_JIT_POOL_FULL 3
+#define HOST_NOTIFY_TYPE 14
+#define HOST_NOTIFY_ANY_USER 0xFF
+#define HOST_NOTIFY_HIGH_PRIORITY 2
+#define HOST_NOTIFY_SHOWN_MS 6000
+
+void mono_xsdk_title_jit_pool_full(size_t pool_bytes, size_t used, size_t wanted)
+{
+	static int ending;
+	if (__atomic_exchange_n(&ending, 1, __ATOMIC_ACQ_REL)) {
+		for (;;)
+			(void)xsdk_thread_sleep(1000);
+	}
+	printf("host: the JIT's pool is full: %u KB of %u KB used, %u bytes more wanted, so the app ends here.\n",
+		(unsigned)(used >> 10), (unsigned)(pool_bytes >> 10), (unsigned)wanted);
+	printf("host: give it room: build with a larger pool (-p:Adk360AotJitPool=0x1000000 for 16 MB), or compile more of "
+		"its assemblies ahead of time (aot-assemblies.txt beside the project), the ones whose code runs through the "
+		"JIT (Xbox 360 ADK, docs/aot.md).\n");
+	fflush(stdout);
+	static const char text[] = "Out of JIT memory: the app has ended. Its default.log says how to fix it.";
+	uint16_t wide[sizeof text];
+	for (size_t i = 0; i < sizeof text; i++)
+		wide[i] = (uint16_t)text[i];
+	XNotifyQueueUI(HOST_NOTIFY_TYPE, HOST_NOTIFY_ANY_USER, HOST_NOTIFY_HIGH_PRIORITY, wide, NULL);
+	(void)xsdk_thread_sleep(HOST_NOTIFY_SHOWN_MS);
+	printf("exit: the JIT's pool is full\n");
+	fflush(stdout);
+	_exit(HOST_EXIT_JIT_POOL_FULL);
+}
 
 // System.IO.Compression.Native, zlib-ng and Brotli, linked in (build.sh, link_check.sh): its ResolveDllImport table,
 // for Deflate, GZip, Zip and Brotli.
@@ -858,7 +922,7 @@ int main(void)
 		fclose(jit_map);
 	void *pool;
 	size_t pool_bytes;
-	xsdk_jit_pool(&pool, &pool_bytes);
+	mono_xsdk_title_jit_pool(&pool, &pool_bytes);
 	printf("host: JIT pool %u KB used of %u KB\n", (unsigned)(mono_xsdk_jit_used() >> 10), (unsigned)(pool_bytes >> 10));
 	fflush(stdout);
 	return status;
