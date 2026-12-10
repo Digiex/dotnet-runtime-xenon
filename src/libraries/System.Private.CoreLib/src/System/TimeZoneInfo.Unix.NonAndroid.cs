@@ -28,6 +28,15 @@ namespace System
         {
             if (Invariant) return Utc;
 
+#if TARGET_POWERPC
+            // The Xbox 360 (TimeZoneInfo.Xsdk.cs): the console's own zone, its TZ being no file.
+            TimeZoneInfo? console = GetXsdkLocalTimeZone();
+            if (console != null)
+            {
+                return console;
+            }
+#endif
+
             // Without Registry support, create the TimeZoneInfo from a TZ file
             return GetLocalTimeZoneFromTzFile();
         }

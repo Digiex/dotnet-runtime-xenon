@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <xsdk/kernel.h>
 
 int SystemNative_XsdkPosixPath(char* path, size_t size)
 {
@@ -26,4 +27,35 @@ int SystemNative_XsdkPosixPath(char* path, size_t size)
             *c = '/';
     }
     return 0;
+}
+
+int32_t SystemNative_XsdkGetTimeZone(int32_t* biases, uint16_t* dates, uint16_t* names)
+{
+    TIME_ZONE_INFORMATION zone;
+    memset(&zone, 0, sizeof(zone));
+    uint32_t id = GetTimeZoneInformation(&zone);
+    if (id == TIME_ZONE_ID_INVALID)
+    {
+        return -1;
+    }
+    biases[0] = zone.bias;
+    biases[1] = zone.standard_bias;
+    biases[2] = zone.daylight_bias;
+    const SYSTEMTIME* const parts[2] = { &zone.standard_date, &zone.daylight_date };
+    for (int i = 0; i < 2; i++)
+    {
+        const SYSTEMTIME* date = parts[i];
+        uint16_t* out = dates + i * 8;
+        out[0] = date->year;
+        out[1] = date->month;
+        out[2] = date->day_of_week;
+        out[3] = date->day;
+        out[4] = date->hour;
+        out[5] = date->minute;
+        out[6] = date->second;
+        out[7] = date->milliseconds;
+    }
+    memcpy(names, zone.standard_name, sizeof(zone.standard_name));
+    memcpy(names + TIME_ZONE_NAME_CHARS, zone.daylight_name, sizeof(zone.daylight_name));
+    return (int32_t)id;
 }
