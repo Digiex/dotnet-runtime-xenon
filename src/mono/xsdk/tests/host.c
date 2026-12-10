@@ -84,16 +84,14 @@ void mono_xsdk_title_jit_pool(void **base, size_t *bytes)
 
 // A full pool, before the JIT is told there's no room, which it can't come back from (an assertion in mini.c, and
 // abort). The app ends here instead, saying how to give it room: the log says it in full, and XAM's notification says
-// to look there. XAM draws a notification into the title's frames as they're swapped, so it shows only if the app
-// draws new frames while this thread waits: an Avalonia app whose screen doesn't change swaps none, and on the devkit
-// it wasn't seen. Ends through _exit, as abort would, with
-// no atexit handlers: this thread is in the JIT and holds the runtime's locks. Another thread whose pool runs out
-// meanwhile waits for the end.
+// to look there. The notification is queued and the app ends at once: XAM shows it once the title has ended (it draws
+// notifications into the frames a title swaps, which an app whose screen doesn't change doesn't). Ends through _exit,
+// as abort would, with no atexit handlers: this thread is in the JIT and holds the runtime's locks. Another thread
+// whose pool runs out meanwhile waits for the end.
 #define HOST_EXIT_JIT_POOL_FULL 3
 #define HOST_NOTIFY_TYPE 14
 #define HOST_NOTIFY_ANY_USER 0xFF
 #define HOST_NOTIFY_HIGH_PRIORITY 2
-#define HOST_NOTIFY_SHOWN_MS 6000
 
 void mono_xsdk_title_jit_pool_full(size_t pool_bytes, size_t used, size_t wanted)
 {
@@ -113,7 +111,6 @@ void mono_xsdk_title_jit_pool_full(size_t pool_bytes, size_t used, size_t wanted
 	for (size_t i = 0; i < sizeof text; i++)
 		wide[i] = (uint16_t)text[i];
 	XNotifyQueueUI(HOST_NOTIFY_TYPE, HOST_NOTIFY_ANY_USER, HOST_NOTIFY_HIGH_PRIORITY, wide, NULL);
-	(void)xsdk_thread_sleep(HOST_NOTIFY_SHOWN_MS);
 	printf("exit: the JIT's pool is full\n");
 	fflush(stdout);
 	_exit(HOST_EXIT_JIT_POOL_FULL);

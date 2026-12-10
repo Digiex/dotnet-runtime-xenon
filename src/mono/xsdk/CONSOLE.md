@@ -1554,17 +1554,17 @@ past its end, and the console hung instead of the app ending: once a kernel asse
   for byte. On the devkit and in xenia, JIT code ran from the added pages: 8192 KB of the pool used.
 - **`mono_xsdk_title_jit_pool_full(pool_bytes, used, wanted)`**, called before the JIT is told there's no room, which
   it can't recover from (an assertion in `mini.c`, then abort). `host.c`'s logs the sizes and the two ways to give
-  the app room, queues XAM's notification (type 14) to read `default.log`, waits 6 s with the app's frames still
-  shown, and ends through `_exit` with status 3; another thread whose pool runs out meanwhile waits.
+  the app room, queues XAM's notification (type 14) to read `default.log`, and ends through `_exit` with status 3
+  at once: XAM shows the notification after the title's end. Another thread whose pool runs out meanwhile waits.
 
 Before this, an AOT app whose pool filled after its first frame hung the console: the abort's `_exit` closed the GPU
 from the aborting thread while the render thread was writing to the ring (xsdk's docs/HARDWARE.md, "An exit on another
 thread while the GPU's thread draws", fixed in xsdk `adk` 32a782e). On the devkit an app that compiled expressions in a
 loop until the pool ran out ended with status 3 on its UI thread and on a worker thread, with a 2 MB pool (about
-1,000 lambdas) and an 8 MB one (123,500), with a display too (no GPU timeouts, the shell back each time). The
-notification wasn't seen: xbcapture's captures through the 6 s showed the app's last frame alone. XAM draws a
-notification into frames as the title swaps them, and the test app's screen didn't change, so Avalonia swapped none;
-an app that animates may show it.
+1,000 lambdas) and an 8 MB one (123,500), with a display too (no GPU timeouts, the shell back each time). The handler
+waited 6 s for the notification at first, but it didn't show in the app's frames: xbcapture's captures through the
+6 s showed the app's last frame alone, as XAM draws a notification into frames the title swaps and the test app's
+screen didn't change. A queued notification shows once the title has ended, so the handler no longer waits.
 
 The 8 MB pool launched an app about 0.15 s later than 2 MB on the devkit (`main at` 19.53-19.60 s against
 19.40-19.45 s, three runs each), as the 12 MB more of a JIT host's 16 MB cost 0.3 s.
