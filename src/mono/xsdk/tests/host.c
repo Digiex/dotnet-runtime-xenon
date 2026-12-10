@@ -83,8 +83,10 @@ void mono_xsdk_title_jit_pool(void **base, size_t *bytes)
 }
 
 // A full pool, before the JIT is told there's no room, which it can't come back from (an assertion in mini.c, and
-// abort). The app ends here instead, saying how to give it room: the log says it in full, and XAM's notification, which
-// the app's frames still show while this thread waits, says to look there. Ends through _exit, as abort would, with
+// abort). The app ends here instead, saying how to give it room: the log says it in full, and XAM's notification says
+// to look there. XAM draws a notification into the title's frames as they're swapped, so it shows only if the app
+// draws new frames while this thread waits: an Avalonia app whose screen doesn't change swaps none, and on the devkit
+// it wasn't seen. Ends through _exit, as abort would, with
 // no atexit handlers: this thread is in the JIT and holds the runtime's locks. Another thread whose pool runs out
 // meanwhile waits for the end.
 #define HOST_EXIT_JIT_POOL_FULL 3

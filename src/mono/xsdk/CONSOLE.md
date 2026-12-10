@@ -1561,8 +1561,10 @@ Before this, an AOT app whose pool filled after its first frame hung the console
 from the aborting thread while the render thread was writing to the ring (xsdk's docs/HARDWARE.md, "An exit on another
 thread while the GPU's thread draws", fixed in xsdk `adk` 32a782e). On the devkit an app that compiled expressions in a
 loop until the pool ran out ended with status 3 on its UI thread and on a worker thread, with a 2 MB pool (about
-1,000 lambdas) and an 8 MB one (123,500). XBDM's screenshots don't show an app's frames, so the notification itself
-wasn't seen there.
+1,000 lambdas) and an 8 MB one (123,500), with a display too (no GPU timeouts, the shell back each time). The
+notification wasn't seen: xbcapture's captures through the 6 s showed the app's last frame alone. XAM draws a
+notification into frames as the title swaps them, and the test app's screen didn't change, so Avalonia swapped none;
+an app that animates may show it.
 
 The 8 MB pool launched an app about 0.15 s later than 2 MB on the devkit (`main at` 19.53-19.60 s against
 19.40-19.45 s, three runs each), as the 12 MB more of a JIT host's 16 MB cost 0.3 s.
