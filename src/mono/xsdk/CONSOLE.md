@@ -1539,3 +1539,30 @@ Under AOT the compression assemblies, run through the JIT, took the 2 MB pool of
 past its end, and the console hung instead of the app ending: once a kernel assertion (`ntassert`), once the GPU
 (`VdBlockUntilGUIIdle` timeouts after the title's shutdown), with no `default.log` either time. With
 `System.IO.Compression` and `System.IO.Compression.Brotli` compiled ahead of time it ran through, the pool at 1920 KB.
+
+## A full JIT pool, and a pool sized after the link (2026-12-10)
+
+`mono_xsdk_jit_alloc` (mono-xsdk.c) takes two weak hooks a title may define:
+
+- **`mono_xsdk_title_jit_pool(void **base, size_t *bytes)`**, where its pool is, in place of xsdk's `.jit` sections.
+  `tests/host.c` takes its pool to run to the image's end, the image base plus the PE headers' `SizeOfImage`, since
+  `.jit` is the image's last section (xsdk.ld). So pages added to the XEX's image after the link make the pool larger,
+  with no link: the Xbox 360 ADK's `adk360 aot` does so for each app (8 MB by default, its `Adk360AotJitPool`), adding
+  the pages' descriptors, the image size in the security info and the PE headers, the last section's size, and the
+  digests. Its patch of a 2 MB host to 8 MB differs from a host linked with 8 MB only in the one word of code that
+  loads `xsdk_jit_end` (and the digests over that page and before it), and adding nothing gives the file back byte
+  for byte. On the devkit and in xenia, JIT code ran from the added pages: 8192 KB of the pool used.
+- **`mono_xsdk_title_jit_pool_full(pool_bytes, used, wanted)`**, called before the JIT is told there's no room, which
+  it can't recover from (an assertion in `mini.c`, then abort). `host.c`'s logs the sizes and the two ways to give
+  the app room, queues XAM's notification (type 14) to read `default.log`, waits 6 s with the app's frames still
+  shown, and ends through `_exit` with status 3; another thread whose pool runs out meanwhile waits.
+
+Before this, an AOT app whose pool filled after its first frame hung the console: the abort's `_exit` closed the GPU
+from the aborting thread while the render thread was writing to the ring (xsdk's docs/HARDWARE.md, "An exit on another
+thread while the GPU's thread draws", fixed in xsdk `adk` 32a782e). On the devkit an app that compiled expressions in a
+loop until the pool ran out ended with status 3 on its UI thread and on a worker thread, with a 2 MB pool (about
+1,000 lambdas) and an 8 MB one (123,500). XBDM's screenshots don't show an app's frames, so the notification itself
+wasn't seen there.
+
+The 8 MB pool launched an app about 0.15 s later than 2 MB on the devkit (`main at` 19.53-19.60 s against
+19.40-19.45 s, three runs each), as the 12 MB more of a JIT host's 16 MB cost 0.3 s.
