@@ -1610,7 +1610,10 @@ HTTP from a server 15 ms away (`Sockets.cs` with the URL as its argument; the PC
 A 1 KB file took the same 0.03-0.04 s with every buffer, blocking or async.
 
 So for a far host the window is what limits a download, and an app that streams should ask for 255 KB on its
-connections, as Silverdash's relay now does through `SocketsHttpHandler.ConnectCallback`. No memory was seen taken up
+connections, as Silverdash's relay now does through `SocketsHttpHandler.ConnectCallback`. Not on loopback, though:
+with FFmpeg's `recv_buffer_size` at 255 KB on the player's connection to Silverdash's relay on 127.0.0.1, the player
+never opened an HLS stream and the relay's sends to it timed out (10060); with the host's 63 KB it opened in 3.5 s
+(the ADK's `native/media/adk_media.c` leaves loopback URLs alone). No memory was seen taken up
 front for the larger buffers: the title's committed memory (XBDM `walkmem`) at Silverdash's home was 162 MB with
 63 KB buffers and 168 MB with 16 KB, within the GC's own swing.
 
