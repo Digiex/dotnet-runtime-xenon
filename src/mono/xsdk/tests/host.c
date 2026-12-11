@@ -23,6 +23,7 @@
 #include <xsdk/gpu.h>
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
+#include <xsdk/net.h>
 #include <xsdk/present.h>
 #include <xsdk/thread.h>
 #include <xsdk/xam.h>
@@ -30,6 +31,29 @@
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
 #endif
+
+// The title's sockets (xsdk/net.h). XAM's own are 32 stream sockets and 8 datagram, for everything the title does:
+// HttpClient's pooled connections, a listener and each connection it takes, a player's, a debug channel's. A socket
+// closed is held a while yet, so an app that serves or relays HTTP ran out (WSAENOBUFS, "No buffer space available"
+// from Socket's constructor). XAM takes up to 232 of each (xsdk:docs/HARDWARE.md, milestone 56).
+//
+// The receive buffer, XAM's 16 KB by default, is the TCP window: a download can't go faster than it per round trip,
+// so from a host 25 ms away 16 KB held HttpClient to 0.75 MB/s. 63 KB is the most XNetStartup takes; a socket can ask
+// for up to 255 KB more with SO_RCVBUF. The send buffer stays XAM's.
+#ifndef HOST_STREAM_SOCKETS
+#define HOST_STREAM_SOCKETS 128
+#endif
+#ifndef HOST_DATAGRAM_SOCKETS
+#define HOST_DATAGRAM_SOCKETS 32
+#endif
+#ifndef HOST_RECEIVE_KB
+#define HOST_RECEIVE_KB 63
+#endif
+const XsdkNetworkLimits xsdk_network_limits = {
+	.stream_sockets = HOST_STREAM_SOCKETS,
+	.datagram_sockets = HOST_DATAGRAM_SOCKETS,
+	.receive_kb = HOST_RECEIVE_KB,
+};
 
 // How much of the .jit pool the JIT has taken (mono/utils/mono-xsdk.h), printed at the end of a run.
 size_t mono_xsdk_jit_used(void);

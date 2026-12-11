@@ -87,12 +87,25 @@ namespace System.Reflection.Metadata
                         throw new BadImageFormatException(SR.PEImageDoesNotHaveMetadata, assemblyFile);
                     }
 
-                    mappedFile = MemoryMappedFile.CreateFromFile(
-                        fileStream, null, fileStream.Length, MemoryMappedFileAccess.Read, HandleInheritability.None, true);
-                    accessor = mappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                    try
+                    {
+                        mappedFile = MemoryMappedFile.CreateFromFile(
+                            fileStream, null, fileStream.Length, MemoryMappedFileAccess.Read, HandleInheritability.None, true);
+                        accessor = mappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
 
-                    SafeMemoryMappedViewHandle? safeBuffer = accessor.SafeMemoryMappedViewHandle;
-                    peReader = new PEReader((byte*)safeBuffer.DangerousGetHandle(), (int)safeBuffer.ByteLength);
+                        SafeMemoryMappedViewHandle? safeBuffer = accessor.SafeMemoryMappedViewHandle;
+                        peReader = new PEReader((byte*)safeBuffer.DangerousGetHandle(), (int)safeBuffer.ByteLength);
+                    }
+                    catch (IOException)
+                    {
+                        // The file can't be mapped (xsdk's mmap refuses every file with ENOTSUP): read its headers
+                        // and metadata instead. A file that can't be read either still throws.
+                        accessor?.Dispose();
+                        accessor = null;
+                        mappedFile?.Dispose();
+                        mappedFile = null;
+                        peReader = new PEReader(fileStream, PEStreamOptions.LeaveOpen | PEStreamOptions.PrefetchMetadata);
+                    }
                     MetadataReader mdReader = peReader.GetMetadataReader(MetadataReaderOptions.None);
                     AssemblyName assemblyName = mdReader.GetAssemblyDefinition().GetAssemblyName();
                     return assemblyName;

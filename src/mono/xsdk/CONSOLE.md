@@ -1584,3 +1584,49 @@ and the zone `UTC` before; after, the zone is `FLST`/`FLDT`, +2:00 in January an
 is the local time Silverdash works out from the console's settings itself. With daylight saving turned off in
 settings, `GetTimeZoneInformation` answers without it at once (July +2:00), so after `TimeZoneInfo.ClearCachedData()`
 the runtime follows a change without a restart; newlib's `TZ` is read only at start-up.
+
+## Sockets: how many, and their buffers (2026-12-11)
+
+**How many.** XAM gives a title 32 stream sockets and 8 datagram sockets unless `XNetStartup` asks for more (xsdk's
+docs/HARDWARE.md, milestone 56). That's for everything at once: HttpClient's pooled connections, a listener and each
+connection it takes, a player's, a debug channel's. A closed socket stays held for a while. Silverdash, relaying an
+HLS stream to its player through a local server, ran out in a few seconds: `Socket`'s constructor threw
+`SocketException (105): No buffer space available` (WSAENOBUFS), for every new socket in the app, minutes later too.
+The host now asks for 128 stream and 32 datagram sockets (`tests/host.c`, `xsdk_network_limits`; `-DHOST_STREAM_SOCKETS`
+and `-DHOST_DATAGRAM_SOCKETS` change them). XAM takes up to 232 of each. On the devkit, `tests/Sockets.cs`'s "more
+sockets than XAM's 32" opened 100 stream and 24 datagram sockets at once.
+
+**Their buffers.** The receive buffer is the TCP window, and a download can't go faster than one window per round
+trip. XAM's default is 16 KB; `XNetStartup` takes up to 63 KB, and `SO_RCVBUF` on one socket up to 255 KB (261,120
+bytes). The host now asks for 63 KB (`-DHOST_RECEIVE_KB`); send buffers stay XAM's. On the devkit, 10 MB over plain
+HTTP from a server 15 ms away (`Sockets.cs` with the URL as its argument; the PC got the file at 35 MB/s):
+
+| Receive buffer | Bare socket, blocking 64 KB reads | The same, `ReceiveAsync` | HttpClient (`ReadAsStringAsync`) |
+|---|---|---|---|
+| 16 KB, XAM's | 1.15-1.18 MB/s | | |
+| 63 KB, the host's | 4.23-4.34 MB/s | 3.03 MB/s | 2.8-2.9 MB/s |
+| 255 KB, `SO_RCVBUF` | 10.3-10.4 MB/s, the 100 Mbit/s link | 10.25 MB/s | |
+
+A 1 KB file took the same 0.03-0.04 s with every buffer, blocking or async.
+
+So for a far host the window is what limits a download, and an app that streams should ask for 255 KB on its
+connections, as Silverdash's relay now does through `SocketsHttpHandler.ConnectCallback`. No memory was seen taken up
+front for the larger buffers: the title's committed memory (XBDM `walkmem`) at Silverdash's home was 162 MB with
+63 KB buffers and 168 MB with 16 KB, within the GC's own swing.
+
+**Loopback and listening.** XAM won't bind 127.0.0.1 (`EADDRNOTAVAIL`), but a listener on 0.0.0.0 takes connections
+to 127.0.0.1, so `Sockets.cs` now listens on 0.0.0.0 and connects to 127.0.0.1; before, every check but name lookup
+failed on the console, having passed only in Xenia. Still failing there: `Dns.GetHostAddresses("localhost")`
+(SocketException 11003, no such host). XAM also keeps a shorter accept queue than the 64 asked for: 40 connections at
+once failed, some with an errno System.Native doesn't name (0xFFFDFFFE), and 20 took 17 s, as if connects past the
+queue were tried again. The check now makes 20.
+
+## An assembly's name from its file (2026-12-11)
+
+`AssemblyName.GetAssemblyName(path)` threw `IOException: Not supported` on the console for every file. In .NET 10 it
+calls System.Reflection.Metadata's `MetadataReader.GetAssemblyName`, which maps the file with `MemoryMappedFile`, and
+`PEReader` on a `FileStream` maps any block over 16 KB the same way. Both reach `mmap` with a file, and xsdk's `mmap`
+maps anonymous memory only, refusing a file with `ENOTSUP`. Both now fall back to reading when mapping fails with an
+`IOException` (`MetadataReader.netstandard.cs`, `StreamMemoryBlockProvider.cs`); a file that can't be read still
+throws. `tests/Libraries.cs` checks `GetAssemblyName` on System.Linq.dll (over 16 KB), which passes on the devkit, and
+Silverdash's plugins load through it. Other `MemoryMappedFile` users still fail on the console.

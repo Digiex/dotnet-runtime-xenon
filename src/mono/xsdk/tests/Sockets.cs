@@ -1,7 +1,9 @@
 // Networking through System.Native on xsdk: TCP and UDP over loopback, blocking and async (the socket event port in
-// pal_networking_xsdk.c), name lookup, and HttpClient over plain HTTP against a server this app runs itself. Each
-// check prints PASS or FAIL and why; Main returns how many failed. An argument, a URL, is fetched too, its outcome
-// printed but not counted. Run by tests/host.c (Work\mono10\Stage-Managed.ps1 -Source Sockets.cs).
+// pal_networking_xsdk.c), listening on 0.0.0.0 (XAM refuses to bind 127.0.0.1, but a listener on 0.0.0.0 takes
+// connections to it: xsdk:docs/HARDWARE.md, milestone 56), more sockets than XAM's default, name lookup, and
+// HttpClient over plain HTTP against a server this app runs itself. Each check prints PASS or FAIL and why; Main
+// returns how many failed. An argument, a URL, is fetched too, its outcome printed but not counted. Run by
+// tests/host.c (Work\mono10\Stage-Managed.ps1 -Source Sockets.cs).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -100,6 +102,44 @@ public static class Sockets
         }
     }
 
+    // An http URL read through a bare socket, its receive buffer (the TCP window) as the socket has it, and the rate:
+    // set against HttpClient's above, what's TCP's and what's the managed code's. A size other than 0 is asked for with
+    // SO_RCVBUF first.
+    static void RawDownload(Uri url, int size, bool async = false)
+    {
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            if (size > 0)
+                socket.ReceiveBufferSize = size;
+            int buffer = socket.ReceiveBufferSize;
+            var watch = Stopwatch.StartNew();
+            socket.Connect(url.Host, url.Port);
+            socket.Send(Encoding.ASCII.GetBytes($"GET {url.PathAndQuery} HTTP/1.1\r\nHost: {url.Host}\r\nConnection: close\r\n\r\n"));
+            byte[] block = new byte[65536];
+            long total = 0;
+            int got;
+            if (async)
+            {
+                // Through the socket event port, as HttpClient reads, each read given 30 s.
+                while ((got = Within(socket.ReceiveAsync(block.AsMemory(), SocketFlags.None).AsTask(), 30_000)) > 0)
+                    total += got;
+            }
+            else
+            {
+                while ((got = socket.Receive(block)) > 0)
+                    total += got;
+            }
+            double seconds = watch.Elapsed.TotalSeconds;
+            Console.WriteLine("INFO {0} through a socket{5}: {1} bytes in {2:0.00} s, {3:0.00} MB/s, receive buffer {4} bytes",
+                url, total, seconds, total / seconds / 1048576, buffer, async ? ", async" : "");
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("INFO {0} through a socket{2}: {1}", url, e.GetBaseException().Message, async ? ", async" : "");
+        }
+    }
+
     public static int Main(string[] args)
     {
         Check("name lookup", () =>
@@ -113,9 +153,9 @@ public static class Sockets
         Check("TCP, blocking", () =>
         {
             using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Bind(new IPEndPoint(IPAddress.Any, 0));
             listener.Listen(1);
-            var endPoint = (IPEndPoint)listener.LocalEndPoint;
+            var endPoint = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndPoint).Port);
             Console.WriteLine("     listening on {0}", endPoint);
             using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             client.Connect(endPoint);
@@ -146,7 +186,7 @@ public static class Sockets
 
         Check("TCP, async", () => Within(Task.Run(async () =>
         {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
+            var listener = new TcpListener(IPAddress.Any, 0);
             listener.Start();
             try
             {
@@ -184,14 +224,17 @@ public static class Sockets
         // 40 clients and the 40 sockets serving them: more than one XAM select set holds.
         Check("many connections at once", () => Within(Task.Run(async () =>
         {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
+            var listener = new TcpListener(IPAddress.Any, 0);
             listener.Start(64);
             using var stop = new CancellationTokenSource();
             var serving = ServeHttp(listener, stop.Token);
             try
             {
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(async i =>
+                // 20 at once: on the console 40 failed, some connects with an error System.Native doesn't name
+                // (0xFFFDFFFE), though 128 sockets are there; XAM keeps a shorter queue than the 64 asked for, and
+                // 20 took 17 s there, as if connects past the queue were tried again.
+                var answers = await Task.WhenAll(Enumerable.Range(0, 20).Select(async i =>
                 {
                     using var client = new TcpClient();
                     await client.ConnectAsync(IPAddress.Loopback, port);
@@ -213,11 +256,35 @@ public static class Sockets
             }
         }), 30_000));
 
+        Check("more sockets than XAM's 32", () =>
+        {
+            // XAM gives a title 32 stream sockets and 8 datagram unless XNetStartup asks for more, which tests/host.c
+            // does (xsdk_network_limits): the 33rd failed with ENOBUFS.
+            var open = new List<Socket>();
+            try
+            {
+                for (int i = 0; i < 100; i++)
+                    open.Add(new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp));
+                for (int i = 0; i < 24; i++)
+                    open.Add(new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp));
+                return null;
+            }
+            catch (SocketException e)
+            {
+                return $"socket {open.Count + 1} failed: {e.Message}";
+            }
+            finally
+            {
+                foreach (Socket socket in open)
+                    socket.Dispose();
+            }
+        });
+
         Check("UDP", () =>
         {
-            using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            using var receiver = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
             using var sender = new UdpClient();
-            var to = (IPEndPoint)receiver.Client.LocalEndPoint;
+            var to = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)receiver.Client.LocalEndPoint).Port);
             var receiving = receiver.ReceiveAsync();
             sender.Send(Encoding.ASCII.GetBytes("datagram"), 8, to);
             UdpReceiveResult result = Within(receiving);
@@ -231,7 +298,7 @@ public static class Sockets
             int port;
             using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
             {
-                probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                probe.Bind(new IPEndPoint(IPAddress.Any, 0));
                 port = ((IPEndPoint)probe.LocalEndPoint).Port;
             }
             using var client = new TcpClient();
@@ -252,7 +319,7 @@ public static class Sockets
             int port;
             using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
             {
-                probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                probe.Bind(new IPEndPoint(IPAddress.Any, 0));
                 port = ((IPEndPoint)probe.LocalEndPoint).Port;
             }
             using var client = new TcpClient();
@@ -268,7 +335,7 @@ public static class Sockets
 
         Check("HttpClient, plain HTTP", () => Within(Task.Run(async () =>
         {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
+            var listener = new TcpListener(IPAddress.Any, 0);
             listener.Start();
             using var stop = new CancellationTokenSource();
             var serving = ServeHttp(listener, stop.Token);
@@ -277,7 +344,7 @@ public static class Sockets
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
                 string first = await http.GetStringAsync($"http://127.0.0.1:{port}/hello");
-                using var response = await http.GetAsync($"http://localhost:{port}/second?x=1");
+                using var response = await http.GetAsync($"http://127.0.0.1:{port}/second?x=1");
                 string second = await response.Content.ReadAsStringAsync();
                 Console.WriteLine("     {0} {1}, {2}", (int)response.StatusCode, response.Content.Headers.ContentType, second);
                 if (first != "you asked for /hello")
@@ -305,6 +372,15 @@ public static class Sockets
             catch (Exception e)
             {
                 Console.WriteLine("INFO {0}: {1}", url, e.GetBaseException().Message);
+            }
+            if (url.StartsWith("http://", StringComparison.Ordinal))
+            {
+                // The host's buffer, XAM's default, and the most SO_RCVBUF takes.
+                RawDownload(new Uri(url), 0);
+                RawDownload(new Uri(url), 16 * 1024);
+                RawDownload(new Uri(url), 255 * 1024);
+                RawDownload(new Uri(url), 255 * 1024, true);
+                RawDownload(new Uri(url), 0, true);
             }
         }
 

@@ -236,6 +236,16 @@ public static class Libraries
             return Expect(Environment.UserName, "xbox", "UserName");
         });
 
+        Check("an assembly's name from its file", () =>
+        {
+            // System.Reflection.Metadata maps a file over 16 KB to read it, which xsdk's mmap refuses (ENOTSUP); it
+            // reads the file instead. System.Linq.dll, staged with the app, is well over 16 KB.
+            string path = Path.Combine(AppContext.BaseDirectory, "System.Linq.dll");
+            if (!File.Exists(path) || new FileInfo(path).Length <= 16 * 1024)
+                return "no System.Linq.dll over 16 KB beside the app";
+            return Expect(System.Reflection.AssemblyName.GetAssemblyName(path).Name, "System.Linq", "name");
+        });
+
         Console.WriteLine("Libraries: {0} failed", failed);
         return failed;
     }

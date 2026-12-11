@@ -28,7 +28,8 @@ namespace System.Reflection.Internal
         private readonly object _streamGuard;
 
         private readonly bool _leaveOpen;
-        private readonly bool _useMemoryMap;
+        // Cleared when the file can't be mapped: then blocks are read.
+        private bool _useMemoryMap;
 
         private readonly long _imageStart;
         private readonly int _imageSize;
@@ -104,7 +105,16 @@ namespace System.Reflection.Internal
 
             if (_useMemoryMap && size > MemoryMapThreshold)
             {
-                return CreateMemoryMappedFileBlock(absoluteStart, size);
+                try
+                {
+                    return CreateMemoryMappedFileBlock(absoluteStart, size);
+                }
+                catch (IOException)
+                {
+                    // The file can't be mapped (xsdk's mmap refuses every file with ENOTSUP): read this block and
+                    // the rest. A file that can't be read either still throws, below.
+                    _useMemoryMap = false;
+                }
             }
 
             lock (_streamGuard)
