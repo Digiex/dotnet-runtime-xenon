@@ -1624,6 +1624,38 @@ failed on the console, having passed only in Xenia. Still failing there: `Dns.Ge
 once failed, some with an errno System.Native doesn't name (0xFFFDFFFE), and 20 took 17 s, as if connects past the
 queue were tried again. The check now makes 20.
 
+### Past 255 KB on one socket (2026-12-12)
+
+`SO_RCVBUF` asked for 256 KB, 512 KB, 1 MB or 16 MB reads 261120. XAM keeps the most a socket may ask for as one byte
+of KB per caller, beside the default buffers, so 255 KB is as far as its settings go. It applies it twice: when the
+option is set and again when a connection with window scaling opens. Its socket holds the size in 24 bits and derives
+the window scale from it, so the TCP side would take up to 16 MB. Without window scaling it cuts the buffer to 63 KB,
+as the 16-bit window field needs.
+
+Both places multiply that byte by 1024. Written to multiply by 4096 with the debugger (in RAM, on the devkit's XAM, after
+a reboot and before the title opens a socket: a reboot loads XAM afresh, `magicboot` keeps it), `SO_RCVBUF` read
+1044480 and downloads from a server 170 ms away (4 MB to 16 MB of a file, `Sockets.cs`'s far URLs) went:
+
+| Receive buffer | One socket | Timed out |
+|---|---|---|
+| 255 KB | 1.13-1.41 MB/s | 0 of 8 |
+| 1020 KB | 2.66, 3.43, 4.10, 4.11 MB/s | 2 of 6 (3 of 12 with a server 99 ms away) |
+
+A larger window goes past the cap and about triples a far download, but some connections stalled until the 30 s
+receive timeout, so it isn't something to ship. A server 99 ms away stayed at 0.6-2 MB/s a connection whatever the
+window. A socket with 1020 KB that wasn't read for 8 s still got its 4 MB whole, and XBDM and another socket kept
+working meanwhile.
+
+What does go faster without touching XAM is several connections at once, each with 255 KB, each reading a range of the
+file (`Range:`):
+
+| Server | 1 socket | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 99 ms away | 0.58 MB/s | 1.08 | 1.97 | 3.19 |
+| 170 ms away | 0.93-1.01 MB/s | 0.75-1.66 | 1.40-2.44 | 1.90 |
+
+Eight at once later failed with connection timeouts in two runs out of three.
+
 ## An assembly's name from its file (2026-12-11)
 
 `AssemblyName.GetAssemblyName(path)` threw `IOException: Not supported` on the console for every file. In .NET 10 it

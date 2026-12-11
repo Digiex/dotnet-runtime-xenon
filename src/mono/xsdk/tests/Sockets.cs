@@ -105,6 +105,69 @@ public static class Sockets
     // An http URL read through a bare socket, its receive buffer (the TCP window) as the socket has it, and the rate:
     // set against HttpClient's above, what's TCP's and what's the managed code's. A size other than 0 is asked for with
     // SO_RCVBUF first.
+    // Connects within 15 s, and gives each read and send 20 s, so a silent server fails the check instead of hanging it.
+    static void Connect(Socket socket, Uri url)
+    {
+        socket.ReceiveTimeout = 20_000;
+        socket.SendTimeout = 20_000;
+        Within(socket.ConnectAsync(url.Host, url.Port).ContinueWith(t => { t.GetAwaiter().GetResult(); return true; }), 15_000);
+    }
+
+    // The first 4 MB of a URL, so a big file on a far server does for the timing.
+    const long RangeBytes = 4 * 1048576;
+
+    // Reads bytes [first, last] of url through one socket, returning how many came, headers and all.
+    static long ReadRange(Uri url, int size, long first, long last)
+    {
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        if (size > 0)
+            socket.ReceiveBufferSize = size;
+        Connect(socket, url);
+        socket.Send(Encoding.ASCII.GetBytes($"GET {url.PathAndQuery} HTTP/1.1\r\nHost: {url.Host}\r\nRange: bytes={first}-{last}\r\nConnection: close\r\n\r\n"));
+        byte[] block = new byte[65536];
+        long total = 0;
+        int got;
+        while ((got = socket.Receive(block)) > 0)
+            total += got;
+        return total;
+    }
+
+    // What a socket's receive buffer reads after asking for size.
+    static int BufferFor(int size)
+    {
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.ReceiveBufferSize = size;
+            return socket.ReceiveBufferSize;
+        }
+        catch (SocketException e)
+        {
+            return -e.ErrorCode;
+        }
+    }
+
+    // The first RangeBytes of url in `connections` pieces at once, each through its own socket.
+    static void ParallelDownload(Uri url, int size, int connections)
+    {
+        try
+        {
+            var watch = Stopwatch.StartNew();
+            long piece = RangeBytes / connections;
+            var reads = Enumerable.Range(0, connections)
+                .Select(i => Task.Run(() => ReadRange(url, size, i * piece, (i + 1) * piece - 1))).ToArray();
+            Task.WaitAll(reads);
+            long total = reads.Sum(r => r.Result);
+            double seconds = watch.Elapsed.TotalSeconds;
+            Console.WriteLine("INFO {0} through {5} sockets at once: {1} bytes in {2:0.00} s, {3:0.00} MB/s, receive buffer {4} bytes each",
+                url, total, seconds, total / seconds / 1048576, BufferFor(size), connections);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("INFO {0} through {2} sockets at once: {1}", url, e.GetBaseException().Message, connections);
+        }
+    }
+
     static void RawDownload(Uri url, int size, bool async = false)
     {
         try
@@ -114,8 +177,8 @@ public static class Sockets
                 socket.ReceiveBufferSize = size;
             int buffer = socket.ReceiveBufferSize;
             var watch = Stopwatch.StartNew();
-            socket.Connect(url.Host, url.Port);
-            socket.Send(Encoding.ASCII.GetBytes($"GET {url.PathAndQuery} HTTP/1.1\r\nHost: {url.Host}\r\nConnection: close\r\n\r\n"));
+            Connect(socket, url);
+            socket.Send(Encoding.ASCII.GetBytes($"GET {url.PathAndQuery} HTTP/1.1\r\nHost: {url.Host}\r\nRange: bytes=0-{RangeBytes - 1}\r\nConnection: close\r\n\r\n"));
             byte[] block = new byte[65536];
             long total = 0;
             int got;
@@ -364,7 +427,9 @@ public static class Sockets
             {
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
                 var watch = Stopwatch.StartNew();
-                using var response = Within(http.GetAsync(url), 30_000);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, RangeBytes - 1);
+                using var response = Within(http.SendAsync(request), 30_000);
                 string body = Within(response.Content.ReadAsStringAsync(), 30_000);
                 Console.WriteLine("INFO {0}: {1} {2}, {3} characters in {4} ms", url, (int)response.StatusCode,
                     response.ReasonPhrase, body.Length, watch.ElapsedMilliseconds);
@@ -375,12 +440,18 @@ public static class Sockets
             }
             if (url.StartsWith("http://", StringComparison.Ordinal))
             {
+                foreach (int asked in new[] { 255 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024, 16 * 1048576 })
+                    Console.WriteLine("INFO SO_RCVBUF asked for {0} reads {1}", asked, BufferFor(asked));
                 // The host's buffer, XAM's default, and the most SO_RCVBUF takes.
                 RawDownload(new Uri(url), 0);
                 RawDownload(new Uri(url), 16 * 1024);
                 RawDownload(new Uri(url), 255 * 1024);
                 RawDownload(new Uri(url), 255 * 1024, true);
                 RawDownload(new Uri(url), 0, true);
+                RawDownload(new Uri(url), 1024 * 1024);
+                ParallelDownload(new Uri(url), 255 * 1024, 2);
+                ParallelDownload(new Uri(url), 255 * 1024, 4);
+                ParallelDownload(new Uri(url), 255 * 1024, 8);
             }
         }
 
