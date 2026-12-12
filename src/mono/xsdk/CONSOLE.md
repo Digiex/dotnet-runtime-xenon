@@ -1669,20 +1669,27 @@ Eight at once later failed with connection timeouts in two runs out of three.
 
 Those parallel downloads read as fast as they could. With readers that pause after each read, as one writing to a slow
 disk would, large buffers on several sockets break: XAM's pool for data received and not read fills, segments and
-the acknowledgements meant for them are dropped, and XAM gives up on the connections. Silverdash's `net.download`
-(a 64 MB file from a server on the LAN, 20 ms after each read unless said):
+the acknowledgements meant for them are dropped, and the connections are reset (`Connection reset by peer`; which
+side sent the reset wasn't captured). Silverdash's `net.download` (a 64 MB file from a server on the LAN, 20 ms after
+each read unless said, for up to a minute):
 
 | Downloads | Receive buffer each | Result |
 |---|---|---|
-| 8 | 63 KB, the host's | all finished, each at its reader's pace |
-| 4 | 128 KB, 60 ms pauses | two of four starved: 0.04 MB/s against 1 MB/s |
-| 8 | 128 KB | all reset (`Connection reset by peer`) within 20 s, 1.4 MB read each |
+| 8 | 63 KB, the host's | all kept their readers' pace to the end of the minute; none stalled |
+| 4 | 128 KB | all finished; with 60 ms pauses two of four starved, 0.04 MB/s against 1 MB/s |
+| 8 | 128 KB | all reset within 20 s, 1.4 MB read each |
 | 4 | 255 KB | all reset within 19 s, 0.3 MB read each |
-| 4 | one 128 or 255 KB, three 63 KB | all finished |
+| 4 | one 128 or 255 KB, three 63 KB | none stalled or reset; all kept their readers' pace |
 | 4 | 255 KB, no pauses | all finished, 11.3 MB/s together, the link |
 
 So a larger buffer is for one socket at a time, read steadily; everything else keeps the host's 63 KB. The parallel
 range downloads above are safe only while each reader keeps up.
+
+With 63 KB, how fast one connection reads from the LAN depends on the path: 11.3 MB/s, the link, with XAM's `recv`
+called directly (Silverdash's FTP receive), 6.2 with a blocking `Socket.Receive`, 3.2 through HttpClient. With 255 KB
+all three read 11.3. For HttpClient the event port's 5 ms poll slices (`pal_networking_xsdk.c`) look like the cost: a
+socket watched again after `EAGAIN` waits for the next slice, and at 63 KB a window drains in about 5.6 ms. Why a
+blocking `Socket.Receive` loses half wasn't looked into.
 
 ## An assembly's name from its file (2026-12-11)
 
