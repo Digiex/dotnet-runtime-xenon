@@ -164,5 +164,5 @@ Some limits and tools:
 | `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
 | `Codegen.cs` | kernels of typical managed code, timed with checksums: the backend's code (CONSOLE.md, "The PowerPC backend's code") | — |
-| `DivCheck.cs` | division and remainder by constants (the JIT's multiplications) against division by a value it can't see | — |
+| `DivCheck.cs` | division and remainder by constants (the JIT's multiplications) against division by a value it can't see; devkit only (xenia stops on its long `Main`) | — |
 | `NativeCalls.cs` | what the runtime's native calls cost: P/Invoke, clocks, memory, threads, files, sockets (CONSOLE.md, "Native calls") | — |

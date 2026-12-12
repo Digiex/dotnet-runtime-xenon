@@ -1824,11 +1824,13 @@ below (same session, every checksum the same):
 | VirtualCalls | 17.5 us | 11.7 us |
 | ArrayWalk | 96.3 us | 90.8 us |
 | FpUnwind | 152 us | 162 us |
+| FpIntBank | 268.5 us | 157.2 us |
 
 The other kernels (multiplication by constants, 64-bit arithmetic, list, span and pointer walks, interface calls,
-branches) were within 2% (StringHash 8%). Silverdash's dashboard (AOT, devkit) scrolls its shelves as before (19.7 and
-19.1 ms a frame, from 19.6 and 19.2), its UI thread a little faster (5.06 ms a frame in games, from 5.34): its frames
-wait on the render thread.
+branches) were within 2% (StringHash 8%). Silverdash's dashboard (AOT, devkit, three runs against one before) scrolls
+its shelves as before, 19.5-20.0 and 18.8-19.6 ms a frame (games, apps) from 19.6 and 19.2: its frames wait on the
+render thread. Its UI thread took 4.96-5.11 ms a frame in games (from 5.34) and 4.45-4.63 in apps (from 4.60); its
+text layout bench, 0.53-0.56 ms a layout from 0.53, is within its spread from run to run.
 
 ### Floating-point locals in registers
 
@@ -1848,14 +1850,21 @@ form (`MONO_ARCH_FP_OP_IS_THREE_ADDRESS`, mini-codegen.c). Each is now off for x
 copy of a variable just defined (`v = a [i]; s += v * v`), to leave it to reverse copy propagation, which never folds
 a move into a variable.
 
-Local copy and constant propagation runs again after `mono_spill_global_vars`, when locals given registers are hard
-registers in the IR, and its table of definitions (`defs []`) is indexed by register number alone: f29 and r29 share a
-slot. With FP locals in f14-f31 and float moves propagated, `f29 <- fmove f5` was taken as the definition of r29 for an
-integer use after it, which then read r5. Silverdash's dashboard crashed with it on the devkit: a pointer read from the
-wrong register, then an ARGB colour stored over JIT code (an illegal instruction after a call). The regression tests and
-`Codegen.cs` never put an FP and an integer local in registers with the same number; the pass now skips a hard
-register's definition from the other bank. `DivCheck.cs` compares the quotients and remainders below with division by
-a value the JIT can't see, for 97 divisors and 2036 dividends each.
+Local copy and constant propagation runs again after `mono_spill_global_vars` when a local stayed on the stack (its
+address taken, say) and always in an AOT compile. Locals given registers are hard registers in the IR by then, and the
+pass's table of definitions (`defs []`) is indexed by register number alone: f27 and r27 share a slot. With FP locals
+in f14-f31 and float moves propagated, `f27 <- fmove f20` was taken as the definition of r27 for an integer use after
+it, which then read another register. Silverdash's dashboard crashed with it on the devkit, an ARGB colour stored over
+JIT code (an illegal instruction after a call); turning the float move propagation off avoided it. The pass now skips a
+hard register's definition from the other bank. `Codegen.cs`'s `FpIntBank` has integer and double locals sharing
+numbers, double copies followed by integer uses, and a local whose address is taken: without the check its checksum is
+wrong (54696694.55 for -16822309.45). The regression tests never had that combination.
+
+`DivCheck.cs` compares the quotients and remainders below with division by a value the JIT can't see: 95 signed
+divisors (9 of them negative) and the 86 positive ones unsigned too, 2036 dividends each. It runs on the devkit; xenia
+stops on its long `Main` ("Overflowed stackpoints"). `FpUnwind` throws through JIT frames that save f28-f31 while its
+caller keeps doubles in f27-f31; an exception through AOT-compiled frames that save FPRs is not tested on its own
+(Silverdash's AOT images run with them).
 
 ### Smaller ones
 

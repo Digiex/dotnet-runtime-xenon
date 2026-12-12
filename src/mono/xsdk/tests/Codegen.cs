@@ -295,13 +295,38 @@ public static class Codegen
         return total + p * 1000 + q * 100 + r * 10 + s;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void Bump(ref int x) => x++;
+
+    // Integer and double locals in registers at once, so some share a number (r27 and f27), with double copies between
+    // them and integer uses right after: the copy propagation that runs after the locals get their registers (when one
+    // stays on the stack, as `sink` does here by having its address taken) once took `f27 <- fmove f20` as r27's
+    // definition.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static double FpIntBank()
+    {
+        int sink = 0;
+        Bump(ref sink);
+        int a0 = 1, a1 = 2, a2 = 3, a3 = 5, a4 = 7, a5 = 11, a6 = 13, a7 = 17, acc = 0;
+        double d1 = 1.5, d2 = 2.5, d3 = 3.5, d4 = 4.5, d5 = 5.5, d6 = 6.5, d7 = 7.5, sum = 0;
+        for (int i = 0; i < 2000; i++)
+        {
+            sum += d1 * 0.5 - d2 + d3 * 0.25 - d4 + d5 - d6 * 0.125 + d7;
+            a0 += 1; a1 += a0 & 3; a2 ^= a1; a3 += a2 & 7; a4 -= a3 & 1; a5 += a4 & 15; a6 ^= a5 >> 1; a7 += a6 & 31;
+            double t = sum * 0.001 + i;
+            d1 = t; d2 = t; d3 = t; d4 = t; d5 = t; d6 = t; d7 = t;
+            acc += (a0 ^ a1) + a2 * 3 - a3 + (a4 ^ a5) + a6 * 5 - a7;
+        }
+        return sum + acc + sink;
+    }
+
     static readonly (string Name, Func<double> Run)[] kernels =
     {
         ("Mandelbrot", Mandelbrot), ("DoubleSum", DoubleSum), ("FloatSum", FloatSum), ("RectMath", RectMath),
         ("IntToDouble", IntToDouble), ("ShortSum", ShortSum), ("DivideByConstants", DivideByConstants),
         ("MultiplyByConstants", MultiplyByConstants), ("LongMath", LongMath), ("ArrayWalk", ArrayWalk),
         ("ListWalk", ListWalk), ("SpanWalk", SpanWalk), ("Pointers", Pointers), ("VirtualCalls", VirtualCalls),
-        ("InterfaceCalls", InterfaceCalls), ("Branches", Branches), ("StringHash", StringHash), ("FpUnwind", FpUnwind),
+        ("InterfaceCalls", InterfaceCalls), ("Branches", Branches), ("StringHash", StringHash), ("FpUnwind", FpUnwind), ("FpIntBank", FpIntBank),
     };
 
     public static int Main(string[] args)
