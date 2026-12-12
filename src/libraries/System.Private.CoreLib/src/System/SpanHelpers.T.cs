@@ -144,6 +144,7 @@ namespace System
             // the Xbox 360, 64 KB: 214 us in the loop below, 12 us in memset).
             if (sizeof(T) == 1 && numElements >= 32)
             {
+                // initblk takes a uint; numElements fits on a 32-bit target, where this path runs.
                 Unsafe.InitBlockUnaligned(ref Unsafe.As<T, byte>(ref refData), Unsafe.BitCast<T, byte>(value), (uint)numElements);
                 return;
             }

@@ -1750,7 +1750,8 @@ below (the whole table is in the run's `default.log`):
 
 Silverdash on the devkit (AOT), the same session: the warm shelves' `ui.scroll 40` each way 20.2 against 19.6 ms a
 frame (games) and 19.6 against 19.2 (apps); `ui.textbench` 0.561 against 0.525 ms a layout, 0.722 against 0.667 a
-label. Mono's regression files, `tests/Gc.cs` (xenia and the devkit) and `tests/Sockets.cs` pass as before.
+label. Mono's regression files (xenia), `tests/Abi.cs` and `tests/Gc.cs` (xenia and the devkit) and `tests/Sockets.cs`
+pass as before.
 
 ### The P/Invoke transition
 
@@ -1775,7 +1776,7 @@ devkit. A profile of a loop of them had three parts of about the same size, each
   a time, each word a load-hit-store. They now go straight into the copy, and the frames are copied 64 bits at a time,
   four loads before their stores.
 
-What's left, about 0.55 us, still has the two `lwarx`/`stwcx.` pairs and the copy of a few hundred bytes of stack.
+What's left, about 0.6 us over a call without the transition, still has the two `lwarx`/`stwcx.` pairs and the copy of a few hundred bytes of stack.
 
 ### Memory: Array.Copy, Span.Fill and initblk
 
