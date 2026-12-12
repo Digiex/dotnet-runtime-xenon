@@ -4021,6 +4021,12 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 			MONO_TIME_TRACK (mono_jit_stats.jit_linear_scan, mono_linear_scan (cfg, vars, regs, &cfg->used_int_regs));
 			mono_cfg_dump_ir (cfg, "linear_scan");
 		}
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+		if ((vars = mono_arch_get_allocatable_fp_vars (cfg))) {
+			regs = mono_arch_get_global_fp_regs (cfg);
+			MONO_TIME_TRACK (mono_jit_stats.jit_linear_scan, mono_linear_scan (cfg, vars, regs, &cfg->arch.used_fp_regs));
+		}
+#endif
 	}
 
 	//mono_print_code (cfg, "");

@@ -2025,7 +2025,11 @@ mono_local_regalloc (MonoCompile *cfg, MonoBasicBlock *bb)
 		}
 
 		/* Handle dreg==sreg1 */
+#ifdef MONO_ARCH_FP_OP_IS_THREE_ADDRESS
+		if (((dreg_is_fp (spec) && sreg1_is_fp (spec) && !MONO_ARCH_FP_OP_IS_THREE_ADDRESS (ins->opcode)) || spec [MONO_INST_CLOB] == '1') && ins->dreg != sregs [0]) {
+#else
 		if (((dreg_is_fp (spec) && sreg1_is_fp (spec)) || spec [MONO_INST_CLOB] == '1') && ins->dreg != sregs [0]) {
+#endif
 			MonoInst *sreg2_copy = NULL;
 			MonoInst *copy;
 			bank = reg_bank (spec_src1);

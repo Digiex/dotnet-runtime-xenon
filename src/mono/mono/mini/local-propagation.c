@@ -196,6 +196,28 @@ mono_strength_reduction_division (MonoCompile *cfg, MonoInst *ins)
 			} else {
 				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_LSHR_UN_IMM, ins->dreg, tmp_regl, 32 + mag.shift);
 			}
+#elif defined(MONO_ARCH_XSDK)
+			/*
+			 * The high word in one mulhwu: through OP_BIGMUL_UN, the 64-bit product's halves went through the
+			 * stack (a load-hit-store on Xenon) and an unused mullw ran beside it. With the addition, the
+			 * 33-bit sum is (((x - hi) >> 1) + hi) >> (shift - 1) (Hacker's Delight 10-8).
+			 */
+			{
+				int magic_reg = alloc_ireg (cfg), hi_reg = alloc_ireg (cfg);
+				(void)tmp_regl;
+				MONO_EMIT_NEW_ICONST (cfg, magic_reg, mag.magic_number);
+				MONO_EMIT_NEW_BIALU (cfg, OP_PPC_MULHWU, hi_reg, ins->sreg1, magic_reg);
+				if (mag.addition) {
+					int t = alloc_ireg (cfg);
+					MONO_EMIT_NEW_BIALU (cfg, OP_ISUB, t, ins->sreg1, hi_reg);
+					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_UN_IMM, t, t, 1);
+					MONO_EMIT_NEW_BIALU (cfg, OP_IADD, t, t, hi_reg);
+					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_UN_IMM, ins->dreg, t, mag.shift - 1);
+				} else {
+					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_UN_IMM, ins->dreg, hi_reg, mag.shift);
+				}
+				(void)tmp_regi;
+			}
 #else
 			tmp_regi = alloc_ireg (cfg);
 			MONO_EMIT_NEW_ICONST (cfg, tmp_regi, mag.magic_number);
@@ -278,18 +300,26 @@ mono_strength_reduction_division (MonoCompile *cfg, MonoInst *ins)
 #else
 			tmp_regi = alloc_ireg (cfg);
 			MONO_EMIT_NEW_ICONST (cfg, tmp_regi, mag.magic_number);
+#ifdef MONO_ARCH_XSDK
+			/* The high word in one mulhw, as for unsigned division above. */
+			int hi_reg = alloc_ireg (cfg);
+			(void)tmp_regl;
+			MONO_EMIT_NEW_BIALU (cfg, OP_PPC_MULHW, hi_reg, ins->sreg1, tmp_regi);
+#else
 			MONO_EMIT_NEW_BIALU (cfg, OP_BIGMUL, tmp_regl, ins->sreg1, tmp_regi);
+			int hi_reg = MONO_LVREG_MS (tmp_regl);
+#endif
 			if ((ins->inst_imm > 0 && mag.magic_number < 0) || (ins->inst_imm < 0 && mag.magic_number > 0)) {
 				if (ins->inst_imm > 0 && mag.magic_number < 0) {
 					/* Opposite sign, cannot overflow */
-					MONO_EMIT_NEW_BIALU (cfg, OP_IADD, tmp_regi, MONO_LVREG_MS (tmp_regl), ins->sreg1);
+					MONO_EMIT_NEW_BIALU (cfg, OP_IADD, tmp_regi, hi_reg, ins->sreg1);
 				} else if (ins->inst_imm < 0 && mag.magic_number > 0) {
 					/* Same sign, cannot overflow */
-					MONO_EMIT_NEW_BIALU (cfg, OP_ISUB, tmp_regi, MONO_LVREG_MS (tmp_regl), ins->sreg1);
+					MONO_EMIT_NEW_BIALU (cfg, OP_ISUB, tmp_regi, hi_reg, ins->sreg1);
 				}
 				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_IMM, tmp_regi, tmp_regi, mag.shift);
 			} else {
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_IMM, tmp_regi, MONO_LVREG_MS (tmp_regl), mag.shift);
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_IMM, tmp_regi, hi_reg, mag.shift);
 			}
 			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISHR_UN_IMM, ins->dreg, tmp_regi, SIZEOF_REGISTER * 8 - 1);
 			MONO_EMIT_NEW_BIALU (cfg, OP_IADD, ins->dreg, ins->dreg, tmp_regi);
@@ -383,6 +413,16 @@ mono_strength_reduction_ins (MonoCompile *cfg, MonoInst *ins, const char **spec)
 			ins->opcode = OP_ICONST;
 			MONO_INST_NULLIFY_SREGS (ins);
 			ins->inst_c0 = 0;
+#ifdef MONO_ARCH_XSDK
+		} else if (ins->opcode == OP_IREM_IMM && power == -1 && ins->inst_imm != 0 && ins->inst_imm != -1 &&
+			   !cfg->backend->disable_div_with_mul && !COMPILE_LLVM (cfg)) {
+			/* divw is about 40 cycles on Xenon; the quotient by multiplication (OP_IDIV_IMM, reduced as it's scanned) and a mullw */
+			int q = alloc_ireg (cfg), p = alloc_ireg (cfg);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IDIV_IMM, q, ins->sreg1, ins->inst_imm);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IMUL_IMM, p, q, ins->inst_imm);
+			MONO_EMIT_NEW_BIALU (cfg, OP_ISUB, ins->dreg, ins->sreg1, p);
+			allocated_vregs = TRUE;
+#endif
 		} else if ((ins->inst_imm > 0) && (ins->inst_imm < (1LL << 32)) &&
 			   (power != -1)) {
 			gboolean is_long = ins->opcode == OP_LREM_IMM;
@@ -599,6 +639,15 @@ mono_local_cprop (MonoCompile *cfg)
 
 				def = defs [sreg];
 
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+				/*
+				 * Once mono_spill_global_vars has run, locals in f14-f31 are hard registers in the IR, and an FP
+				 * and an integer register share a number in defs []: `f29 <- fmove f5` is not r29's definition.
+				 */
+				if (sreg < MONO_MAX_IREGS && ((regtype == 'f') != (INS_INFO (def->opcode) [MONO_INST_DEST] == 'f')))
+					continue;
+#endif
+
 				/* Copy propagation */
 				/*
 				 * The first check makes sure the source of the copy did not change since
@@ -622,8 +671,24 @@ mono_local_cprop (MonoCompile *cfg)
 					!vreg_is_volatile (cfg, def->sreg1) &&
 					/* This avoids propagating local vregs across calls */
 					((get_vreg_to_inst (cfg, def->sreg1) || !defs [def->sreg1] || (def_index [def->sreg1] >= last_call_index) || (def->opcode == OP_VMOVE))) &&
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+					/*
+					 * Reverse copy propagation never folds a move into a variable's own definition, so a copy of
+					 * a variable just defined (`v = a [i]; s += v * v`) is propagated too.
+					 */
+					!(defs [def->sreg1] && mono_inst_next (defs [def->sreg1], filter) == def && !get_vreg_to_inst (cfg, def->sreg1)) &&
+#else
 					!(defs [def->sreg1] && mono_inst_next (defs [def->sreg1], filter) == def) &&
+#endif
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+					/*
+					 * PowerPC (xsdk): a float move is a plain copy, and with locals in f14-f31 every use of one
+					 * went through an fmr, which on Xenon costs a floating-point op's latency in the chain.
+					 */
+					TRUE) {
+#else
 					(def->opcode != OP_FMOVE)) {
+#endif
 					int vreg = def->sreg1;
 
 					if (cfg->verbose_level > 2) printf ("CCOPY/2: R%d -> R%d\n", sreg, vreg);
@@ -917,7 +982,12 @@ mono_local_deadce (MonoCompile *cfg)
 
 			g_assert (ins->opcode > MONO_CEE_LAST);
 
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+			/* Float moves too: `sum += v` into a local in f14-f31 is then one fadd, not fmr, fadd, fmr. */
+			if ((MONO_IS_NON_FP_MOVE (ins) || ins->opcode == OP_FMOVE || ins->opcode == OP_RMOVE) && prev_f) {
+#else
 			if (MONO_IS_NON_FP_MOVE (ins) && prev_f) {
+#endif
 				MonoInst *def;
 				const char *spec2;
 

@@ -88,7 +88,27 @@ typedef struct MonoCompileArch {
 	MonoInst *vret_addr_loc;
 	guint8 *thunks;
 	int thunks_size;
+	/* f14-f31 that hold double and float locals (MONO_ARCH_HAVE_GLOBAL_FP_REGS) */
+	gsize used_fp_regs;
 } MonoCompileArch;
+
+#ifdef MONO_ARCH_XSDK
+/*
+ * Double and float locals live in f14-f31 across basic blocks, as integer ones do in r14-r31, instead of being
+ * stored at each definition and loaded at each use: on Xenon each such load, soon after its store, stalls
+ * (load-hit-store). src/mono/xsdk/CONSOLE.md, "Floating-point locals in registers".
+ */
+#define MONO_ARCH_HAVE_GLOBAL_FP_REGS 1
+/* The unwinder's register numbers for f14-f31 (33-50, between the GPRs and ppc_lr; unwind.c maps them to DWARF's) */
+#define MONO_PPC_UNWIND_FREG(f) (19 + (f))
+/*
+ * Floating-point ops that are one three-operand instruction: the local allocator needn't give them dest == sreg1
+ * (x86's form), which with sources in f14-f31 cost an fmr each (mini-codegen.c).
+ */
+#define MONO_ARCH_FP_OP_IS_THREE_ADDRESS(op) ((op) == OP_FADD || (op) == OP_FSUB || (op) == OP_FMUL || (op) == OP_FDIV || \
+	(op) == OP_RADD || (op) == OP_RSUB || (op) == OP_RMUL || (op) == OP_RDIV || (op) == OP_FNEG || (op) == OP_RNEG || \
+	(op) == OP_FCONV_TO_R4 || (op) == OP_RCONV_TO_R4 || (op) == OP_RCONV_TO_R8 || (op) == OP_ABS || (op) == OP_SQRT)
+#endif
 
 /*
  * ILP32 uses a version of the ppc64 abi with sizeof(void*)==sizeof(long)==4.

@@ -590,6 +590,26 @@ mono_arch_unwind_frame (MonoJitTlsData *jit_tls,
 			for (i = MONO_PPC_FIRST_SAVED_GREG; i < MONO_MAX_IREGS; ++i)
 				regs [i] = ctx->regs [i];
 
+#ifdef MONO_PPC_UNWIND_FREG
+			/* Where the frame saved f14-f31 (mini-ppc.h): the unwinder's register values are 32 bits wide. */
+			host_mgreg_t *locations [MONO_PPC_UNWIND_FREG (ppc_f31) + 1];
+
+			memset (locations, 0, sizeof (locations));
+			gboolean success = mono_unwind_frame (unwind_info, unwind_info_len, (guint8*)ji->code_start,
+							   (guint8*)ji->code_start + ji->code_size,
+							   (guint8*)ip, NULL, regs, ppc_lr + 1,
+							   locations, G_N_ELEMENTS (locations), &cfa);
+
+			if (!success)
+				return FALSE;
+
+			if (save_locations)
+				memcpy (save_locations, locations, MONO_MAX_IREGS * sizeof (host_mgreg_t*));
+			for (i = ppc_f14; i <= ppc_f31; ++i) {
+				if (locations [MONO_PPC_UNWIND_FREG (i)])
+					new_ctx->fregs [i] = *(gdouble*)locations [MONO_PPC_UNWIND_FREG (i)];
+			}
+#else
 			gboolean success = mono_unwind_frame (unwind_info, unwind_info_len, (guint8*)ji->code_start,
 							   (guint8*)ji->code_start + ji->code_size,
 							   (guint8*)ip, NULL, regs, ppc_lr + 1,
@@ -597,6 +617,7 @@ mono_arch_unwind_frame (MonoJitTlsData *jit_tls,
 
 			if (!success)
 				return FALSE;
+#endif
 
 			/* we subtract 4, so that the IP points into the call instruction */
 			MONO_CONTEXT_SET_IP (new_ctx, regs [ppc_lr] - 4);

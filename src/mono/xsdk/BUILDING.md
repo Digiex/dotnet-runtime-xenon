@@ -163,4 +163,6 @@ Some limits and tools:
 | `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
 | `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
+| `Codegen.cs` | kernels of typical managed code, timed with checksums: the backend's code (CONSOLE.md, "The PowerPC backend's code") | — |
+| `DivCheck.cs` | division and remainder by constants (the JIT's multiplications) against division by a value it can't see | — |
 | `NativeCalls.cs` | what the runtime's native calls cost: P/Invoke, clocks, memory, threads, files, sockets (CONSOLE.md, "Native calls") | — |

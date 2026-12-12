@@ -634,6 +634,10 @@ mono_arch_init (void)
 
 	if (mono_hwcap_ppc_is_isa_64)
 		cpu_hw_caps |= PPC_ISA_64;
+#ifdef MONO_ARCH_XSDK
+	/* Xenon is a 64-bit PowerPC: fcfid, and the 64-bit loads and stores (int to double without a constant) */
+	cpu_hw_caps |= PPC_ISA_64;
+#endif
 
 	if (mono_hwcap_ppc_has_move_fpr_gpr)
 		cpu_hw_caps |= PPC_MOVE_FPR_GPR;
@@ -756,6 +760,83 @@ mono_arch_get_allocatable_int_vars (MonoCompile *cfg)
 	return vars;
 }
 #endif /* ifndef DISABLE_JIT */
+
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+/*
+ * Double locals, and float ones when floats are kept single (MONO_OPT_FLOAT32), for f14-f31. Arguments stay in
+ * memory (the prolog stores them as before), and so do methods with an LMF, whose epilog doesn't restore f14-f31.
+ */
+GList *
+mono_arch_get_allocatable_fp_vars (MonoCompile *cfg)
+{
+	GList *vars = NULL;
+	int i;
+
+	if (cfg->method->save_lmf || COMPILE_LLVM (cfg))
+		return NULL;
+
+	for (i = 0; i < cfg->num_varinfo; i++) {
+		MonoInst *ins = cfg->varinfo [i];
+		MonoMethodVar *vmv = MONO_VARINFO (cfg, i);
+		MonoType *t = ins->inst_vtype;
+
+		if (vmv->range.first_use.abs_pos >= vmv->range.last_use.abs_pos)
+			continue;
+		if (ins->flags & (MONO_INST_VOLATILE|MONO_INST_INDIRECT) || ins->opcode != OP_LOCAL)
+			continue;
+		if (m_type_is_byref (t))
+			continue;
+		t = mini_get_underlying_type (t);
+		if (t->type == MONO_TYPE_R8 || (t->type == MONO_TYPE_R4 && cfg->r4fp)) {
+			g_assert (vmv->reg == -1);
+			vars = mono_varlist_insert_sorted (cfg, vars, vmv, FALSE);
+		}
+	}
+
+	return vars;
+}
+
+GList *
+mono_arch_get_global_fp_regs (MonoCompile *cfg)
+{
+	GList *regs = NULL;
+	int i;
+
+	for (i = ppc_f14; i <= ppc_f31; ++i)
+		regs = g_list_prepend (regs, GUINT_TO_POINTER (i));
+	return regs;
+}
+
+/* Bytes of the frame that hold f14-f31 the method uses: below the GPRs' save area. */
+static int
+saved_fp_size (MonoCompile *cfg)
+{
+	int i, size = 0;
+
+	for (i = ppc_f14; i <= ppc_f31; ++i)
+		if (cfg->arch.used_fp_regs & ((regmask_t)1 << i))
+			size += sizeof (gdouble);
+	return size;
+}
+
+/* Loads f14-f31 the method uses from the save area starting at offset from base_reg. */
+static guint8*
+restore_fp_registers (MonoCompile *cfg, guint8 *code, int offset, int base_reg)
+{
+	int i;
+
+	for (i = ppc_f14; i <= ppc_f31; ++i) {
+		if (cfg->arch.used_fp_regs & ((regmask_t)1 << i)) {
+			ppc_lfd (code, i, offset, base_reg);
+			offset += sizeof (gdouble);
+		}
+	}
+	return code;
+}
+#else
+#define saved_fp_size(cfg) 0
+#define restore_fp_registers(cfg,code,offset,base_reg) (code)
+#endif
 
 GList *
 mono_arch_get_global_int_regs (MonoCompile *cfg)
@@ -2474,6 +2555,27 @@ mono_arch_peephole_pass_2 (MonoCompile *cfg, MonoBasicBlock *bb)
 
 	MONO_BB_FOR_EACH_INS_SAFE (bb, n, ins) {
 		switch (normalize_opcode (ins->opcode)) {
+#ifdef MONO_ARCH_XSDK
+		case OP_COND_EXC_EQ:
+			/*
+			 * compare_imm R, 0; cond_exc_eq NullReferenceException, twice in a row (inlined members each check
+			 * the same reference): the second pair can't throw.
+			 */
+			if (last_ins && last_ins->opcode == OP_COMPARE_IMM && last_ins->inst_imm == 0 && ins->inst_p1 &&
+			    !strcmp ((const char*)ins->inst_p1, "NullReferenceException")) {
+				MonoInst *prev_exc = last_ins->prev;
+				MonoInst *prev_cmp = prev_exc ? prev_exc->prev : NULL;
+				if (prev_cmp && prev_exc->opcode == OP_COND_EXC_EQ && prev_exc->inst_p1 &&
+				    !strcmp ((const char*)prev_exc->inst_p1, "NullReferenceException") &&
+				    prev_cmp->opcode == OP_COMPARE_IMM && prev_cmp->inst_imm == 0 && prev_cmp->sreg1 == last_ins->sreg1) {
+					MONO_DELETE_INS (bb, last_ins);
+					MONO_DELETE_INS (bb, ins);
+					last_ins = prev_exc;
+					continue;
+				}
+			}
+			break;
+#endif
 		case OP_MUL_IMM:
 			/* remove unnecessary multiplication with 1 */
 			if (ins->inst_imm == 1) {
@@ -3679,6 +3781,12 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			ppc_mulhwu (code, ppc_r3, ins->sreg1, ins->sreg2);
 			ppc_mr (code, ppc_r4, ppc_r0);
 			break;
+		case OP_PPC_MULHW:
+			ppc_mulhw (code, ins->dreg, ins->sreg1, ins->sreg2);
+			break;
+		case OP_PPC_MULHWU:
+			ppc_mulhwu (code, ins->dreg, ins->sreg1, ins->sreg2);
+			break;
 		case OP_MEMORY_BARRIER:
 			ppc_sync (code);
 			break;
@@ -3829,6 +3937,19 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			}
 			break;
 		case OP_LOADI2_MEMBASE:
+#ifdef MONO_ARCH_XSDK
+			/* lha is microcoded on Xenon, about 20 cycles; lhz and extsh are two simple ones. */
+			if (ppc_is_imm16 (ins->inst_offset)) {
+				ppc_lhz (code, ins->dreg, ins->inst_offset, ins->inst_basereg);
+			} else if (ppc_is_imm32 (ins->inst_offset) && (ins->dreg > 0)) {
+				ppc_addis (code, ins->dreg, ins->inst_basereg, ppc_ha(ins->inst_offset));
+				ppc_lhz (code, ins->dreg, ins->inst_offset, ins->dreg);
+			} else {
+				ppc_load (code, ppc_r0, ins->inst_offset);
+				ppc_lhzx (code, ins->dreg, ins->inst_basereg, ppc_r0);
+			}
+			ppc_extsh (code, ins->dreg, ins->dreg);
+#else
 			if (ppc_is_imm16 (ins->inst_offset)) {
 				ppc_lha (code, ins->dreg, ins->inst_offset, ins->inst_basereg);
 			} else {
@@ -3840,6 +3961,7 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 					ppc_lhax (code, ins->dreg, ins->inst_basereg, ppc_r0);
 				}
 			}
+#endif
 			break;
 #ifdef MONO_ARCH_ILP32
 		case OP_LOADI8_MEMBASE:
@@ -3866,7 +3988,12 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 			ppc_lhzx (code, ins->dreg, ins->inst_basereg, ins->sreg2);
 			break;
 		case OP_LOADI2_MEMINDEX:
+#ifdef MONO_ARCH_XSDK
+			ppc_lhzx (code, ins->dreg, ins->inst_basereg, ins->sreg2);
+			ppc_extsh (code, ins->dreg, ins->dreg);
+#else
 			ppc_lhax (code, ins->dreg, ins->inst_basereg, ins->sreg2);
+#endif
 			break;
 		case OP_LOADU1_MEMINDEX:
 			ppc_lbzx (code, ins->dreg, ins->inst_basereg, ins->sreg2);
@@ -4428,6 +4555,7 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 						mono_ppc_restore_reg (code, i, -pos, ppc_r12);
 					}
 				}
+				code = restore_fp_registers (cfg, code, -pos - saved_fp_size (cfg), ppc_r12);
                         } else {
                                 /* FIXME restore from MonoLMF: though this can't happen yet */
                         }
@@ -5217,9 +5345,15 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 		case OP_ICONV_TO_R4:
 		case OP_ICONV_TO_R8: {
 			if (cpu_hw_caps & PPC_ISA_64) {
+#ifdef MONO_ARCH_XSDK
+				/* One doubleword store for the load to wait on, not two words. */
+				ppc_extsw (code, ppc_r0, ins->sreg1);
+				ppc_std (code, ppc_r0, -8, ppc_r1);
+#else
 				ppc_srawi(code, ppc_r0, ins->sreg1, 31);
 				ppc_stw (code, ppc_r0, -8, ppc_r1);
 				ppc_stw (code, ins->sreg1, -4, ppc_r1);
+#endif
 				ppc_lfd (code, ins->dreg, -8, ppc_r1);
 				ppc_fcfid (code, ins->dreg, ins->dreg);
 				if (ins->opcode == OP_ICONV_TO_R4)
@@ -5464,6 +5598,16 @@ save_registers (MonoCompile *cfg, guint8* code, int pos, int base_reg, gboolean 
 {
 	int i;
 	if (!save_lmf) {
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+		/* f14-f31 first, so the GPRs keep their place at the top of the frame */
+		for (i = ppc_f14; i <= ppc_f31; i++) {
+			if (cfg->arch.used_fp_regs & ((regmask_t)1 << i)) {
+				ppc_stfd (code, i, pos, base_reg);
+				mono_emit_unwind_op_offset (cfg, code, MONO_PPC_UNWIND_FREG (i), pos - cfa_offset);
+				pos += sizeof (gdouble);
+			}
+		}
+#endif
 		for (i = MONO_PPC_FIRST_SAVED_GREG; i <= 31; i++) {
 			if (used_int_regs & (1 << i)) {
 				mono_ppc_save_reg (code, i, pos, base_reg);
@@ -5542,6 +5686,7 @@ mono_arch_emit_prolog (MonoCompile *cfg)
 				pos += MONO_PPC_SAVED_REG_SIZE;
 			}
 		}
+		pos += saved_fp_size (cfg);
 	} else {
 		pos += sizeof (MonoLMF);
 		lmf_offset = pos;
@@ -6174,6 +6319,7 @@ mono_arch_emit_epilog (MonoCompile *cfg)
 			}
 			if (cfg->frame_reg != ppc_sp)
 				ppc_mr (code, ppc_r12, cfg->frame_reg);
+			code = restore_fp_registers (cfg, code, offset - saved_fp_size (cfg), cfg->frame_reg);
 			/* note r31 (possibly the frame register) is restored last */
 			for (i = MONO_PPC_FIRST_SAVED_GREG; i <= 31; i++) {
 				if (cfg->used_int_regs & (1 << i)) {
@@ -6187,7 +6333,7 @@ mono_arch_emit_epilog (MonoCompile *cfg)
 				ppc_addi (code, ppc_sp, ppc_sp, cfg->stack_usage);
 		} else {
 			ppc_load32 (code, ppc_r12, cfg->stack_usage);
-			if (cfg->used_int_regs) {
+			if (cfg->used_int_regs || saved_fp_size (cfg)) {
 				ppc_add (code, ppc_r12, cfg->frame_reg, ppc_r12);
 				for (i = 31; i >= MONO_PPC_FIRST_SAVED_GREG; --i) {
 					if (cfg->used_int_regs & (1 << i)) {
@@ -6195,6 +6341,7 @@ mono_arch_emit_epilog (MonoCompile *cfg)
 						mono_ppc_restore_reg (code, i, -pos, ppc_r12);
 					}
 				}
+				code = restore_fp_registers (cfg, code, -pos - saved_fp_size (cfg), ppc_r12);
 				ppc_mr (code, ppc_sp, ppc_r12);
 			} else {
 				ppc_add (code, ppc_sp, cfg->frame_reg, ppc_r12);

@@ -1802,3 +1802,79 @@ enumeration comes there: a profile of `Directory.GetFiles` had `String.memset` i
   thread pool round trip 16-19 us. Runs with two or more threads varied by up to half between runs of the same build.
 - **Loopback sockets.** XAM's loopback costs about 25 us a send or a receive. An async round trip over loopback, 0.3
   to 0.6 ms, varied the most between runs.
+
+## The PowerPC backend's code (2026-12-12)
+
+`tests/Codegen.cs` times kernels of typical managed code: double and float loops, struct math as Avalonia's layout
+does it, 16-bit loads, division by constants, 64-bit arithmetic, array, list and span walks, virtual and interface
+calls, and a throw through frames that keep doubles in registers. Each prints a checksum, which must not change
+between builds. With `dump` as its first argument it runs each kernel once, for `env:XSDK_JIT_DUMP=Codegen:` (the
+JIT's code, CONSOLE.md "The JIT's machine code"). The devkit, JIT host, the runtime before and after the changes
+below (same session, every checksum the same):
+
+| kernel | before | after |
+|---|---|---|
+| Mandelbrot | 6975 us | 4515 us |
+| DoubleSum | 186.8 us | 46.1 us |
+| FloatSum | 225.1 us | 44.5 us |
+| RectMath | 1399 us | 827 us |
+| IntToDouble | 206.3 us | 122.9 us |
+| ShortSum | 115.6 us | 93.6 us |
+| DivideByConstants | 552.6 us | 145.1 us |
+| VirtualCalls | 17.5 us | 11.7 us |
+| ArrayWalk | 96.3 us | 90.8 us |
+| FpUnwind | 152 us | 162 us |
+
+The other kernels (multiplication by constants, 64-bit arithmetic, list, span and pointer walks, interface calls,
+branches) were within 2% (StringHash 8%). Silverdash's dashboard (AOT, devkit) scrolls its shelves as before (19.7 and
+19.1 ms a frame, from 19.6 and 19.2), its UI thread a little faster (5.06 ms a frame in games, from 5.34): its frames
+wait on the render thread.
+
+### Floating-point locals in registers
+
+Mono's global register allocator took integer variables only (`mono_arch_get_global_int_regs`). Every double or
+float local was stored at each definition and loaded at each use, and on Xenon a load soon after its store stalls
+(load-hit-store): Mandelbrot's loop stored `zr` and `zi` each iteration and loaded each twice. On xsdk, locals of type
+`double`, and `float` when floats stay single (`MONO_OPT_FLOAT32`, the default), now take f14-f31 through the same
+linear scan (`mono_arch_get_allocatable_fp_vars`, `MONO_ARCH_HAVE_GLOBAL_FP_REGS`). Arguments and methods with an LMF
+keep the old way. The prolog saves the registers used below the GPRs' save area, the epilog and tail calls restore
+them, and the unwind info records them (the unwinder's numbers 33-50, `MONO_PPC_UNWIND_FREG`), so an exception
+thrown through a frame restores the f14-f31 it saved: `FpUnwind` checks that.
+
+Three things then put an `fmr` in front of most uses, and an `fmr` has a floating-point op's latency on Xenon, in
+the chain: local copy propagation skipped float moves (an x87 and amd64 concern), reverse copy propagation (`sum +=
+v` into one `fadd`) skipped them too, and the local allocator gave every float op dest == sreg1, x86's two-operand
+form (`MONO_ARCH_FP_OP_IS_THREE_ADDRESS`, mini-codegen.c). Each is now off for xsdk. Copy propagation also skipped a
+copy of a variable just defined (`v = a [i]; s += v * v`), to leave it to reverse copy propagation, which never folds
+a move into a variable.
+
+Local copy and constant propagation runs again after `mono_spill_global_vars`, when locals given registers are hard
+registers in the IR, and its table of definitions (`defs []`) is indexed by register number alone: f29 and r29 share a
+slot. With FP locals in f14-f31 and float moves propagated, `f29 <- fmove f5` was taken as the definition of r29 for an
+integer use after it, which then read r5. Silverdash's dashboard crashed with it on the devkit: a pointer read from the
+wrong register, then an ARGB colour stored over JIT code (an illegal instruction after a call). The regression tests and
+`Codegen.cs` never put an FP and an integer local in registers with the same number; the pass now skips a hard
+register's definition from the other bank. `DivCheck.cs` compares the quotients and remainders below with division by
+a value the JIT can't see, for 97 divisors and 2036 dividends each.
+
+### Smaller ones
+
+- **Division by a constant** went through `OP_BIGMUL`, whose 64-bit product's halves were stored and loaded back
+  (a load-hit-store), with a `mullw` for the unused low word, and `x % c` stayed a `divw` (about 40 cycles) with
+  overflow checks. The quotient is now `mulhw`/`mulhwu` and shifts (`OP_PPC_MULHW`), and `x % c` is `x - (x / c) *
+  c` on it.
+- **`lha`** is microcoded on Xenon (about 20 cycles); 16-bit signed loads are `lhz` and `extsh`.
+- **`int` to `double`** built the double from two word stores and a constant, then `fsub`; Xenon has `fcfid`
+  (`PPC_ISA_64` set on xsdk), and the integer goes out in one doubleword store.
+- **A null check repeated** right after the same one (inlined members each checking one reference) is dropped by
+  the peephole pass.
+
+### What's left
+
+- **Loop-invariant floating-point constants** are loaded from memory at each use (`lis`, `ori`, `lfd`); Mono's JIT
+  has no loop-invariant code motion.
+- **Structs** of doubles (Avalonia's `Rect`, `Point`, `Size`) stay in memory: only LLVM splits them into scalars.
+  RectMath's remaining time is mostly their copies.
+- **A safepoint poll** on each loop's back edge loads a global flag (five instructions).
+- **64-bit arithmetic** is done in register pairs as on any 32-bit PowerPC, though Xenon's registers are 64 bits
+  wide.

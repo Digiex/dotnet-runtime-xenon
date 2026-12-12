@@ -107,7 +107,7 @@ storer8_membase_reg: dest:b src1:f len:12
 load_membase: dest:i src1:b len:12
 loadi1_membase: dest:i src1:b len:16
 loadu1_membase: dest:i src1:b len:12
-loadi2_membase: dest:i src1:b len:12
+loadi2_membase: dest:i src1:b len:16
 loadu2_membase: dest:i src1:b len:12
 loadi4_membase: dest:i src1:b len:12
 loadu4_membase: dest:i src1:b len:12
@@ -116,7 +116,7 @@ loadr8_membase: dest:f src1:b len:12
 load_memindex: dest:i src1:b src2:i len:4
 loadi1_memindex: dest:i src1:b src2:i len:8
 loadu1_memindex: dest:i src1:b src2:i len:4
-loadi2_memindex: dest:i src1:b src2:i len:4
+loadi2_memindex: dest:i src1:b src2:i len:8
 loadu2_memindex: dest:i src1:b src2:i len:4
 loadi4_memindex: dest:i src1:b src2:i len:4
 loadu4_memindex: dest:i src1:b src2:i len:4
@@ -254,6 +254,8 @@ br_reg: src1:i len:8
 ppc_subfic: dest:i src1:i len:4
 ppc_subfze: dest:i src1:i len:4
 bigmul: len:12 dest:l src1:i src2:i
+ppc_mulhw: dest:i src1:i src2:i len:4
+ppc_mulhwu: dest:i src1:i src2:i len:4
 bigmul_un: len:12 dest:l src1:i src2:i
 
 # Linear IR opcodes

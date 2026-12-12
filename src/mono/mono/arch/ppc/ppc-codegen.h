@@ -996,6 +996,7 @@ my and Ximian's copyright to this code. ;)
 #define ppc_srdi(c,A,S,n) ppc_rldicl(c,A,S,64-(n),n)
 #define ppc_clrldi(c,A,S,n) ppc_rldicl(c,A,S,0,n)
 #define ppc_sldi(c,A,S,n) ppc_rldicr(c,A,S,n,63-(n))
+#define ppc_extsw(c,A,S) ppc_emit32(c, (31 << 26) | ((S) << 21) | ((A) << 16) | (986 << 1))
 #endif
 #endif
 

@@ -2463,6 +2463,10 @@ guint8 *mono_arch_create_llvm_native_thunk (guint8* addr);
 gpointer  mono_arch_get_get_tls_tramp (void);
 GList    *mono_arch_get_allocatable_int_vars    (MonoCompile *cfg);
 GList    *mono_arch_get_global_int_regs         (MonoCompile *cfg);
+#ifdef MONO_ARCH_HAVE_GLOBAL_FP_REGS
+GList    *mono_arch_get_allocatable_fp_vars     (MonoCompile *cfg);
+GList    *mono_arch_get_global_fp_regs          (MonoCompile *cfg);
+#endif
 guint32   mono_arch_regalloc_cost               (MonoCompile *cfg, MonoMethodVar *vmv);
 void      mono_arch_patch_code_new              (MonoCompile *cfg, guint8 *code, MonoJumpInfo *ji, gpointer target);
 void      mono_arch_flush_icache                (guint8 *code, gint size);

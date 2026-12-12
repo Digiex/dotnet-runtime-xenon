@@ -149,6 +149,11 @@ init_hw_reg_map (void)
 {
 #ifdef TARGET_POWERPC
 	map_hw_reg_to_dwarf_reg [ppc_lr] = DWARF_PC_REG;
+#ifdef MONO_PPC_UNWIND_FREG
+	/* f14-f31 (mini-ppc.h): DWARF numbers f0-f31 32-63 */
+	for (int f = ppc_f14; f <= ppc_f31; ++f)
+		map_hw_reg_to_dwarf_reg [MONO_PPC_UNWIND_FREG (f)] = 32 + f;
+#endif
 #endif
 	mono_memory_barrier ();
 	hw_reg_to_dwarf_reg_inited = TRUE;
