@@ -1609,11 +1609,18 @@ HTTP from a server 15 ms away (`Sockets.cs` with the URL as its argument; the PC
 
 A 1 KB file took the same 0.03-0.04 s with every buffer, blocking or async.
 
-So for a far host the window is what limits a download, and an app that streams should ask for 255 KB on its
-connections, as Silverdash's relay now does through `SocketsHttpHandler.ConnectCallback`. Not on loopback, though:
-with FFmpeg's `recv_buffer_size` at 255 KB on the player's connection to Silverdash's relay on 127.0.0.1, the player
-never opened an HLS stream and the relay's sends to it timed out (10060); with the host's 63 KB it opened in 3.5 s
-(the ADK's `native/media/adk_media.c` leaves loopback URLs alone). No memory was seen taken up
+So for a far host the window is what limits a download: an app that reads a big file from a far host should ask
+for 255 KB on that socket. Not on a connection whose data the app passes on to another socket, though. Silverdash's
+relay, which fetches HLS segments and sends them on to the player over loopback, stalled with 255 KB on its
+connections: a segment went through for a second, then the relay's send to the player failed after 21 s (10060, XAM
+giving up on data never acknowledged; nothing set a send timeout) and the picture froze. The player was waiting for
+data the whole time, its socket empty (`FIONREAD` 0). Mux's test stream froze each of three times with 255 KB and
+played each of three times with the title's 63 KB. Seemingly the upstream data the relay hadn't read yet filled XAM's
+network memory, so the loopback segments to the player were dropped, retransmits too, while the relay, stuck in its
+send, never read upstream to free it. A loopback transfer alone never stalled: 32 MB, blocking or polled, with 63 or
+255 KB, readers fast or pausing, at 4-20 MB/s. With 255 KB on the player's own side of the loopback connection instead,
+the player never opened the stream, likely the same stall (the ADK's `native/media/adk_media.c` leaves loopback URLs
+at the title's buffer). No memory was seen taken up
 front for the larger buffers: the title's committed memory (XBDM `walkmem`) at Silverdash's home was 162 MB with
 63 KB buffers and 168 MB with 16 KB, within the GC's own swing.
 
