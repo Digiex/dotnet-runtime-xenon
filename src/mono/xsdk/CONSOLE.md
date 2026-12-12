@@ -1707,7 +1707,9 @@ reports on stderr once. Silverdash's `net.download` and `net.get`, a 64 MB file 
 A blocking `Socket` (connected with `Connect`, never used asynchronously) never reaches the event port: its
 `Receive` is XAM's `recv` on a blocking handle, so the wake can't have changed it. The one 6.19 run (on the build
 before, right after the file was written on the PC) wasn't reproduced. Blocking .NET sockets read as fast as XAM's
-`recv` called directly, one or two at a time (reads of 64 KB into a managed array; sends and UDP weren't compared).
+`recv` called directly, one or two at a time (reads of 64 KB into a managed array). Silverdash now uses only .NET's
+sockets: its media server sent a 64 MB drive file to the PC over a blocking `Socket` at 11.04 MB/s, the link, and
+its FTP receive reads 11.3 one upload, 5.65 and 5.66 two.
 One HttpClient download varies from run to run, 6.7 to 10.9 MB/s in three; why wasn't looked into.
 
 `tests/Sockets.cs` with the wake: all nine checks pass in Xenia; on the devkit all but name lookup (`localhost`,
