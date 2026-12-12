@@ -1726,3 +1726,78 @@ maps anonymous memory only, refusing a file with `ENOTSUP`. Both now fall back t
 `IOException` (`MetadataReader.netstandard.cs`, `StreamMemoryBlockProvider.cs`); a file that can't be read still
 throws. `tests/Libraries.cs` checks `GetAssemblyName` on System.Linq.dll (over 16 KB), which passes on the devkit, and
 Silverdash's plugins load through it. Other `MemoryMappedFile` users still fail on the console.
+
+## Native calls (2026-12-12)
+
+`tests/NativeCalls.cs` times what the runtime's calls into native code cost: P/Invoke itself, the clocks,
+randomness, memory, threads' waits and wakes, files and directories, and sockets over loopback. Each line is one
+call's time, averaged over about 200 ms. With the arguments `pinvoke <seconds>` or `files <seconds>` it only loops
+P/Invokes or directory listings, for `xbdm_profile.py` to sample. The devkit, JIT host, before and after the changes
+below (the whole table is in the run's `default.log`):
+
+| | before | after |
+|---|---|---|
+| a P/Invoke (`SystemNative_GetPid`) | 1439 ns | 747 ns |
+| the same, `[SuppressGCTransition]` | 192 ns | 153 ns |
+| `NativeMemory.Alloc` and `Free`, 64 B | 3588 ns | 2106 ns |
+| `Guid.NewGuid` | 2129 ns | 1413 ns |
+| `Environment.CurrentManagedThreadId` | 181 ns | 109 ns |
+| `Socket.Poll(0)` | 7417 ns | 6318 ns |
+| `RandomAccess.Read`, 1 byte | 16.0 us | 14.1 us |
+| `Directory.GetFiles`, 100 files | 1.75 ms | 1.57 ms |
+| `Array.Copy`, 64 KB of bytes | 46.2 us | 13.7 us |
+| `Span<byte>.Fill`, 64 KB | 214.5 us | 12.1 us |
+
+Silverdash on the devkit (AOT), the same session: the warm shelves' `ui.scroll 40` each way 20.2 against 19.6 ms a
+frame (games) and 19.6 against 19.2 (apps); `ui.textbench` 0.561 against 0.525 ms a layout, 0.722 against 0.667 a
+label. Mono's regression files, `tests/Gc.cs` (xenia and the devkit) and `tests/Sockets.cs` pass as before.
+
+### The P/Invoke transition
+
+Every P/Invoke without `[SuppressGCTransition]` enters a GC-safe region and leaves it, 1.25 us of the 1.44 on the
+devkit. A profile of a loop of them had three parts of about the same size, each now cut:
+- **The thread state's atomics.** Each transition loaded the state with `mono_atomic_load_i32`, a fetch-and-add of 0
+  behind a `hwsync`, then changed it with GCC's `__sync` CAS, another `hwsync`. The load is now an acquire load and
+  the CAS acquire-release (`lwsync`, `lwarx`/`stwcx.`, `isync`; `mono-threads-state-machine.c`). All the state's
+  writers change it by CAS, so coherence orders them. Do-blocking and done-blocking first try a CAS from the usual
+  state, without the load: that load waited on the L2 each time, the line having left the L1 after the CAS of the
+  transition before.
+- **Thread-local storage.** Mono reads its TLS keys (the thread's info, its LMF, its domain) through
+  `pthread_getspecific`, and errno through newlib's `__getreent`. xsdk's called the kernel's `KeTlsGetValue` through
+  its import. The kernel (2.0.17559) reads the PCR's first word, at r13, and the word `key + 1` below it. xsdk now does
+  the same inline (`pthread_getspecific`, and `__getreent` without a frame in its usual case), and so does Mono's
+  `mono_native_tls_get_value` on xsdk (`mono-tls.h`): the small functions that read a key need no call, and so no
+  frame. On Xenon, a return address saved and loaded again a few instructions later is a load from a store still on
+  its way to the cache, which stalls (a load-hit-store). Xenia keeps a thread's slots the same way. The errno saved and
+  restored around the exit is looked up once (`MONO_DEFINE_LAST_ERROR_RESTORE_POINT`, `mono-threads.h`).
+- **The stack copy.** The entry copies the stack from the wrapper's frame down, with r14-r31, for the GC to scan
+  (`copy_stack_data_internal`). The registers went onto the stack with `std` and were read back by `memcpy` a word at
+  a time, each word a load-hit-store. They now go straight into the copy, and the frames are copied 64 bits at a time,
+  four loads before their stores.
+
+What's left, about 0.55 us, still has the two `lwarx`/`stwcx.` pairs and the copy of a few hundred bytes of stack.
+
+### Memory: Array.Copy, Span.Fill and initblk
+
+`Array.Copy` between arrays without references copied with `mono_gc_memmove_atomic`, a volatile loop of 4-byte words
+that keeps references whole; on xsdk it now uses `memmove`, as `Buffer.Memmove` already did (`icall.c`).
+`Span<byte>.Fill` stored a byte at a time: its vectorized path needs `Vector.IsHardwareAccelerated`, which Mono on
+PowerPC doesn't have. Without vectors, a byte fill of 32 or more now goes through `Unsafe.InitBlockUnaligned`
+(`SpanHelpers.T.cs`). Mono compiles an `initblk` of unknown or large size into a call to `String.memset`, a managed
+loop of word stores, about 42 cycles a store on the console. From 32 bytes it now calls the C library's `memset`
+through a new icall, `Buffer.MemsetInternal` (`String.Mono.cs`). The zeroed `stackalloc` in .NET's directory
+enumeration comes there: a profile of `Directory.GetFiles` had `String.memset` in 14% of its samples.
+
+### What the native side doesn't decide
+
+- **Files.** `File.Exists` is 43 us, `new FileInfo(path).Length` 47 us, almost all `NtQueryFullAttributesFile` in the
+  kernel. A directory listing spends about half its time in the kernel too. Asking for 4 KB of entries a query
+  instead of room for one full-length name changed nothing, so it isn't the number of queries.
+- **Writes.** 4 KB `FileStream` writes to a new file run at 21 MB/s, about 185 us a write, against 70 MB/s for 1 MB
+  writes; P/Invoke is a microsecond of that.
+- **Searching.** `Span<byte>.IndexOf` over 64 KB is 270 us, `string.IndexOf(char)` 17 ns a character: CoreLib's
+  search without `Vector128` acceleration, which Mono's PowerPC backend doesn't provide.
+- **Threads.** A wake from another thread costs 5.3 us with `SemaphoreSlim` and 30 us with `AutoResetEvent`, a
+  thread pool round trip 16-19 us. Runs with two or more threads varied by up to half between runs of the same build.
+- **Loopback sockets.** XAM's loopback costs about 25 us a send or a receive. An async round trip over loopback, 0.3
+  to 0.6 ms, varied the most between runs.

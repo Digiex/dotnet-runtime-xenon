@@ -60,7 +60,20 @@ build_thread_state (int thread_state, int suspend_count, gboolean no_safepoints)
 static int
 thread_state_cas (MonoThreadStateMachine *state, MonoThreadStateMachine new_value, int old_raw)
 {
+#ifdef HOST_XSDK
+	/*
+	 * Acquire and release, lwsync before and isync after, not GCC's __sync full barrier (hwsync): every P/Invoke makes
+	 * two of these, and a hwsync on Xenon is hundreds of cycles (src/mono/xsdk/CONSOLE.md, "The P/Invoke transition").
+	 * Every decision here is made on this one word, which all its writers change by CAS, so coherence orders them;
+	 * release keeps what the thread saved before (its stack and context) ahead of the state another thread reads,
+	 * and acquire keeps what it does after a transition behind it.
+	 */
+	int expected = old_raw;
+	__atomic_compare_exchange_n (&state->raw, &expected, new_value.raw, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	return expected;
+#else
 	return mono_atomic_cas_i32 (&state->raw, new_value.raw, old_raw);
+#endif
 }
 
 static const char*
@@ -91,7 +104,13 @@ unwrap_thread_state (MonoThreadInfo* info,
 		     int *blk)
 {
 	g_static_assert (sizeof (MonoThreadStateMachine) == sizeof (int32_t));
+#ifdef HOST_XSDK
+	// An acquire load (lwz, then isync), not mono_atomic_load_i32's fetch-and-add of 0 with a hwsync: the CAS after
+	// it checks the value anyway (thread_state_cas).
+	const MonoThreadStateMachine state = {__atomic_load_n (&info->thread_state.raw, __ATOMIC_ACQUIRE)};
+#else
 	const MonoThreadStateMachine state = {mono_atomic_load_i32 (&info->thread_state.raw)};
+#endif
 	// Read once from info and then read from local to get consistent values.
 	*raw = state.raw;
 	*cur = state.state;
@@ -726,6 +745,21 @@ mono_threads_transition_do_blocking (MonoThreadInfo* info, const char *func)
 	int raw_state, cur_state, suspend_count;
 	gboolean no_safepoints;
 
+#ifdef HOST_XSDK
+	/*
+	 * The usual case first: a CAS from STATE_RUNNING with nothing pending, without loading the word before it. That load
+	 * waited on the L2 every time, the line gone from the L1 after the CAS of the transition before
+	 * (src/mono/xsdk/CONSOLE.md, "The P/Invoke transition"); a CAS that finds anything else goes the way below.
+	 */
+	{
+		const int expected = build_thread_state (STATE_RUNNING, 0, FALSE).raw;
+		if (thread_state_cas (&info->thread_state, build_thread_state (STATE_BLOCKING, 0, FALSE), expected) == expected) {
+			trace_state_change_with_func ("DO_BLOCKING", info, expected, STATE_BLOCKING, FALSE, 0, func);
+			return DoBlockingContinue;
+		}
+	}
+#endif
+
 retry_state_change:
 	UNWRAP_THREAD_STATE (raw_state, cur_state, suspend_count, no_safepoints, info);
 	switch (cur_state) {
@@ -773,6 +807,21 @@ mono_threads_transition_done_blocking (MonoThreadInfo* info, const char *func)
 {
 	int raw_state, cur_state, suspend_count;
 	gboolean no_safepoints;
+
+#ifdef HOST_XSDK
+	/*
+	 * The usual case first: a CAS from STATE_BLOCKING with nothing pending, without loading the word before it. That load
+	 * waited on the L2 every time, the line gone from the L1 after the CAS of the transition before
+	 * (src/mono/xsdk/CONSOLE.md, "The P/Invoke transition"); a CAS that finds anything else goes the way below.
+	 */
+	{
+		const int expected = build_thread_state (STATE_BLOCKING, 0, FALSE).raw;
+		if (thread_state_cas (&info->thread_state, build_thread_state (STATE_RUNNING, 0, FALSE), expected) == expected) {
+			trace_state_change_sigsafe ("DONE_BLOCKING", info, expected, STATE_RUNNING, FALSE, 0, func);
+			return DoneBlockingOk;
+		}
+	}
+#endif
 
 retry_state_change:
 	UNWRAP_THREAD_STATE (raw_state, cur_state, suspend_count, no_safepoints, info);

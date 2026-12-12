@@ -179,33 +179,75 @@ return_stack_ptr (gpointer *i)
 	return i;
 }
 
+#ifdef HOST_XSDK
+/*
+ * On xsdk: r14-r31, the callee-saved general registers, where the caller may keep a reference, go straight into the
+ * copy, ahead of the stack's words; __builtin_unwind_init also stored f14-f31 and v14-v31, which hold none, and made
+ * the frame copied 700 bytes bigger (4% of Avalonia's text layout on the console). Stored on the stack and copied from
+ * there, as before, each of the registers' words was a load from a store still on its way to the cache, which Xenon
+ * stalls for (load-hit-store); the stack's words are copied 64 bits at a time, so a load meets one store, not two.
+ * This runs on every P/Invoke (src/mono/xsdk/CONSOLE.md, "The P/Invoke transition"). The GC scans the copy as a
+ * block, conservatively, so the order of its words doesn't matter.
+ */
+#define XSDK_GREGS_BYTES (18 * 8)
+
 static void
 copy_stack_data_internal (MonoThreadInfo *info, MonoStackData *stackdata_begin, gconstpointer wrapper_data1, gconstpointer wrapper_data2)
 {
 	MonoThreadUnwindState *state;
 	int stackdata_size;
 	gpointer dummy;
-#ifdef HOST_XSDK
-	/*
-	 * Only r14-r31, the callee-saved general registers, where the caller may keep a reference: __builtin_unwind_init
-	 * also stores f14-f31 and v14-v31, which hold none, and they made the frame copied below 700 bytes bigger. This ran
-	 * on every P/Invoke, 4% of Avalonia's text layout on the console (src/mono/xsdk/CONSOLE.md).
-	 */
-	guint64 saved_gregs [18];
+	// Whole doublewords, from below the lowest word to past the highest: a word more at either end is this
+	// function's own frame or the caller's, there to read, and only more for the GC to look at.
+	const char *low = (const char *)((gsize)return_stack_ptr (&dummy) & ~(gsize)7);
+	const char *high = (const char *)(((gsize)mono_stackdata_get_stackpointer (stackdata_begin) + 7) & ~(gsize)7);
+
+	state = &info->thread_saved_state [SELF_SUSPEND_STATE_INDEX];
+
+	stackdata_size = GPTRDIFF_TO_INT (high - low);
+
+	if (((gsize) stackdata_begin & (SIZEOF_VOID_P - 1)) != 0)
+		g_error ("%s stackdata_begin (%p) must be %d-byte aligned", mono_stackdata_get_function_name (stackdata_begin), stackdata_begin, SIZEOF_VOID_P);
+
+	if (stackdata_size <= 0)
+		g_error ("%s stackdata_size = %d, but must be > 0, stackdata_begin = %p, stackdata_end = %p", mono_stackdata_get_function_name (stackdata_begin), stackdata_size, stackdata_begin, low);
+
+	g_byte_array_set_size (info->stackdata, XSDK_GREGS_BYTES + stackdata_size);
+	// malloc's memory, 8-byte aligned.
+	guint64 *out = (guint64 *)info->stackdata->data;
 	__asm__ volatile (
 		"std 14, 0(%0)\n\tstd 15, 8(%0)\n\tstd 16, 16(%0)\n\tstd 17, 24(%0)\n\t"
 		"std 18, 32(%0)\n\tstd 19, 40(%0)\n\tstd 20, 48(%0)\n\tstd 21, 56(%0)\n\t"
 		"std 22, 64(%0)\n\tstd 23, 72(%0)\n\tstd 24, 80(%0)\n\tstd 25, 88(%0)\n\t"
 		"std 26, 96(%0)\n\tstd 27, 104(%0)\n\tstd 28, 112(%0)\n\tstd 29, 120(%0)\n\t"
 		"std 30, 128(%0)\n\tstd 31, 136(%0)"
-		: : "b" (saved_gregs) : "memory");
-	void* stackdata_end = return_stack_ptr (&dummy);
-	// The copy starts at the lower of the two, so that it holds the registers.
-	if ((char*)saved_gregs < (char*)stackdata_end)
-		stackdata_end = saved_gregs;
+		: : "b" (out) : "memory");
+	// Four loads, then their stores, so that the loads overlap rather than each store waiting on its own.
+	const volatile guint64 *in = (const volatile guint64 *)low;
+	guint64 *to = out + XSDK_GREGS_BYTES / 8;
+	const int words = stackdata_size / 8;
+	int i = 0;
+	for (; i + 4 <= words; i += 4) {
+		const guint64 a = in [i], b = in [i + 1], c = in [i + 2], d = in [i + 3];
+		to [i] = a;
+		to [i + 1] = b;
+		to [i + 2] = c;
+		to [i + 3] = d;
+	}
+	for (; i < words; i++)
+		to [i] = in [i];
+
+	state->gc_stackdata = out;
+	state->gc_stackdata_size = XSDK_GREGS_BYTES + stackdata_size;
+}
 #else
+static void
+copy_stack_data_internal (MonoThreadInfo *info, MonoStackData *stackdata_begin, gconstpointer wrapper_data1, gconstpointer wrapper_data2)
+{
+	MonoThreadUnwindState *state;
+	int stackdata_size;
+	gpointer dummy;
 	void* stackdata_end = return_stack_ptr (&dummy);
-#endif
 
 	SAVE_REGS_ON_STACK;
 
@@ -227,6 +269,7 @@ copy_stack_data_internal (MonoThreadInfo *info, MonoStackData *stackdata_begin, 
 
 	state->gc_stackdata_size = stackdata_size;
 }
+#endif
 
 #ifdef _MSC_VER
 typedef void (*CopyStackDataFunc)(MonoThreadInfo *, MonoStackData *, gconstpointer, gconstpointer);

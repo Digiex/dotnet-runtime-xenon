@@ -41,6 +41,14 @@ namespace System
 
         private static unsafe void memset(byte* dest, int val, int len)
         {
+            // The runtime calls this for initblk, which Span<byte>.Fill and the zeroing of large structs come to. The
+            // C library's memset, through an icall, is far faster on longer fills: on the Xbox 360, 64 KB took 214 us
+            // through the loops below and 12 us in memset (src/mono/xsdk/CONSOLE.md, "Native calls").
+            if (len >= 32)
+            {
+                Buffer.MemsetInternal(dest, val, (nuint)len);
+                return;
+            }
             if (len < 8)
             {
                 while (len != 0)

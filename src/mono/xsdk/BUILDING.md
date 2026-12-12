@@ -163,3 +163,4 @@ Some limits and tools:
 | `SkiaScene.cs` | Skia drawing, frames written to `out` | — |
 | `GcPromote.cs` | allocation patterns, each run for a few seconds; with the GC log, what each nursery collection promotes (CONSOLE.md) | — |
 | `AvaloniaScene.cs` | Avalonia headless, frames written to `out`; also the PC reference | — |
+| `NativeCalls.cs` | what the runtime's native calls cost: P/Invoke, clocks, memory, threads, files, sockets (CONSOLE.md, "Native calls") | — |

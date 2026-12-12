@@ -101,7 +101,24 @@ mono_native_tls_get_value (unsigned index)
 #include <pthread.h>
 
 #define MonoNativeTlsKey pthread_key_t
+#ifdef HOST_XSDK
+/*
+ * xsdk's pthread_getspecific, inline: the kernel's thread slots, the word key + 1 below the one the PCR's first word
+ * (at r13) points to. A function that reads a slot this way needs no call, and so no frame: on Xenon, the return
+ * address a small function saves and loads again a few instructions later is a load from a store still on its way to
+ * the cache, which stalls (src/mono/xsdk/CONSOLE.md, "The P/Invoke transition"). The two loads are the kernel's
+ * KeTlsGetValue's; once the first is done, the pointer is the thread's own, wherever it runs next.
+ */
+static inline void*
+mono_native_tls_get_value (pthread_key_t key)
+{
+	void * const *slots;
+	__asm__ ("lwz %0, 0(13)" : "=r" (slots));
+	return slots [-(int)key - 1];
+}
+#else
 #define mono_native_tls_get_value pthread_getspecific
+#endif
 
 MONO_INLINE int
 mono_native_tls_alloc (MonoNativeTlsKey *key, void *destructor)

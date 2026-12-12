@@ -13,6 +13,10 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern unsafe void MemmoveInternal(byte* dest, byte* src, nuint len);
 
+        // The C library's memset, for String.memset's longer fills.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern unsafe void MemsetInternal(byte* dest, int value, nuint len);
+
         [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern void BulkMoveWithWriteBarrier(ref byte dmem, ref byte smem, nuint len, IntPtr type_handle);
 

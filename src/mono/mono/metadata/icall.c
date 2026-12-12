@@ -892,7 +892,14 @@ ves_icall_System_Array_FastCopy (MonoObjectHandleOnStack source_handle, int sour
 		} else {
 			gpointer const dest_addr =
 				mono_array_addr_with_size_fast (dest, element_size, dest_idx);
+#ifdef HOST_XSDK
+			/* No references, so no word that must move whole: memmove, as ves_icall_System_Runtime_RuntimeImports_Memmove
+			 * does. Array.Copy of 64 KB took 44 us through mono_gc_memmove_atomic's volatile word loop, Buffer.BlockCopy
+			 * 13 us (src/mono/xsdk/CONSOLE.md, "Native calls"). */
+			memmove (dest_addr, source_addr, element_size * length);
+#else
 			mono_gc_memmove_atomic (dest_addr, source_addr, element_size * length);
+#endif
 		}
 
 		MONO_EXIT_NO_SAFEPOINTS;
@@ -976,6 +983,12 @@ void
 ves_icall_System_Runtime_RuntimeImports_ZeroMemory (guint8 *p, size_t byte_length)
 {
 	memset (p, 0, byte_length);
+}
+
+void
+ves_icall_System_Buffer_Memset (guint8 *p, gint32 value, size_t byte_length)
+{
+	memset (p, value, byte_length);
 }
 
 gpointer

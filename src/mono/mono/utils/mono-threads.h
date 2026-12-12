@@ -893,6 +893,18 @@ mono_win32_abort_blocking_io_call (THREAD_INFO_TYPE *info);
 		if (GetLastError () != _last_error_restore_point) \
 			mono_SetLastError (_last_error_restore_point);
 
+#elif defined(HOST_XSDK)
+
+/* errno is newlib's, each use a call to __errno and __getreent; its address is the thread's for good, so it's looked
+ * up once (every P/Invoke's GC-safe exit does this: src/mono/xsdk/CONSOLE.md, "The P/Invoke transition"). */
+#define MONO_DEFINE_LAST_ERROR_RESTORE_POINT     \
+	int *const _last_errno_address = &errno; \
+	const int _last_errno_restore_point = *_last_errno_address;
+
+#define MONO_RESTORE_LAST_ERROR_FROM_RESTORE_POINT       \
+	if (*_last_errno_address != _last_errno_restore_point) \
+		*_last_errno_address = _last_errno_restore_point;
+
 #elif defined(USE_WASM_BACKEND) || defined (USE_POSIX_BACKEND)
 
 #define MONO_DEFINE_LAST_ERROR_RESTORE_POINT     \
