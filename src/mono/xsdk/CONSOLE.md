@@ -1705,9 +1705,15 @@ reports on stderr once. Silverdash's `net.download` and `net.get`, a 64 MB file 
 | The same over XAM's `recv` called directly | 11.3 one (the FTP receive) | 11.23 one; 5.67 and 5.67 two |
 
 A blocking `Socket` (connected with `Connect`, never used asynchronously) never reaches the event port: its
-`Receive` is XAM's `recv` on a blocking handle, so the wake can't have changed it, and the one 6.19 run, made right
-after the file was written on the PC, was likely an outlier. Blocking .NET sockets read as fast as XAM's `recv`
-called directly, one or two at a time. One HttpClient download still varies from run to run, about 7 to 11 MB/s.
+`Receive` is XAM's `recv` on a blocking handle, so the wake can't have changed it. The one 6.19 run (on the build
+before, right after the file was written on the PC) wasn't reproduced. Blocking .NET sockets read as fast as XAM's
+`recv` called directly, one or two at a time (reads of 64 KB into a managed array; sends and UDP weren't compared).
+One HttpClient download varies from run to run, 6.7 to 10.9 MB/s in three; why wasn't looked into.
+
+`tests/Sockets.cs` with the wake: all nine checks pass in Xenia; on the devkit all but name lookup (`localhost`,
+failing as before), with "many connections at once" taking 17 s as before (XAM's accept queue, above). Neither run
+printed the fallback line, so the wake socket heard itself in both. Slices still apply where a poll can't include it:
+past one set's sockets (`PollGroupSockets`) and after a refused set.
 
 ## An assembly's name from its file (2026-12-11)
 

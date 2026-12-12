@@ -15,7 +15,8 @@
 // slices HttpClient read 3.2 MB/s from the LAN (CONSOLE.md, "The event port's wake"). Each port has
 // a datagram socket of its own on 0.0.0.0 that every poll includes; watching a socket again sends it a byte on
 // 127.0.0.1 while the port's thread polls, so the poll ends at once and the next takes the socket in. Slices remain for
-// a port whose wake socket couldn't be made or didn't hear itself.
+// a port whose wake socket couldn't be made, didn't hear itself or failed, and where PollSlice waits out a slice
+// without polling (more sockets than one set holds, or a refused set).
 
 #define PAL_NETWORKING_XSDK_IMPLEMENTATION
 #include "pal_config.h"
