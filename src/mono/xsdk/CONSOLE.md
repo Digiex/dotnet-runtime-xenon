@@ -1615,9 +1615,11 @@ relay, which fetches HLS segments and sends them on to the player over loopback,
 connections: a segment went through for a second, then the relay's send to the player failed after 21 s (10060, XAM
 giving up on data never acknowledged; nothing set a send timeout) and the picture froze. The player was waiting for
 data the whole time, its socket empty (`FIONREAD` 0). Mux's test stream froze each of three times with 255 KB and
-played each of three times with the title's 63 KB. Seemingly the upstream data the relay hadn't read yet filled XAM's
-network memory, so the loopback segments to the player were dropped, retransmits too, while the relay, stuck in its
-send, never read upstream to free it. A loopback transfer alone never stalled: 32 MB, blocking or polled, with 63 or
+played each of three times with the title's 63 KB. XAM keeps every segment a title hasn't read yet in one pool of
+about 270 KB for all the title's sockets, loopback ones too, and drops what finds no room (xsdk's docs/HARDWARE.md,
+"XAM's network memory", has xsdk's probe of it): the upstream data the relay hadn't read filled it, so the loopback
+segments to the player were dropped, retransmits too, while the relay, stuck in its send, never read upstream to free
+it. A loopback transfer alone never stalled: 32 MB, blocking or polled, with 63 or
 255 KB, readers fast or pausing, at 4-20 MB/s. With 255 KB on the player's own side of the loopback connection instead,
 the player never opened the stream, likely the same stall (the ADK's `native/media/adk_media.c` leaves loopback URLs
 at the title's buffer). No memory was seen taken up
