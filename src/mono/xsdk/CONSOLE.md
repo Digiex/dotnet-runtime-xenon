@@ -1665,6 +1665,25 @@ file (`Range:`):
 
 Eight at once later failed with connection timeouts in two runs out of three.
 
+### Several sockets whose readers fall behind (2026-12-12)
+
+Those parallel downloads read as fast as they could. With readers that pause after each read, as one writing to a slow
+disk would, large buffers on several sockets break: XAM's pool for data received and not read fills, segments and
+the acknowledgements meant for them are dropped, and XAM gives up on the connections. Silverdash's `net.download`
+(a 64 MB file from a server on the LAN, 20 ms after each read unless said):
+
+| Downloads | Receive buffer each | Result |
+|---|---|---|
+| 8 | 63 KB, the host's | all finished, each at its reader's pace |
+| 4 | 128 KB, 60 ms pauses | two of four starved: 0.04 MB/s against 1 MB/s |
+| 8 | 128 KB | all reset (`Connection reset by peer`) within 20 s, 1.4 MB read each |
+| 4 | 255 KB | all reset within 19 s, 0.3 MB read each |
+| 4 | one 128 or 255 KB, three 63 KB | all finished |
+| 4 | 255 KB, no pauses | all finished, 11.3 MB/s together, the link |
+
+So a larger buffer is for one socket at a time, read steadily; everything else keeps the host's 63 KB. The parallel
+range downloads above are safe only while each reader keeps up.
+
 ## An assembly's name from its file (2026-12-11)
 
 `AssemblyName.GetAssemblyName(path)` threw `IOException: Not supported` on the console for every file. In .NET 10 it
