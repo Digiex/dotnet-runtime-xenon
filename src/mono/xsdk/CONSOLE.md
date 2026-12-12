@@ -12,7 +12,7 @@ Xbox 360 ADK's `native/`. The runs are told with the paths of the time.
 
 The devkit is an RGLoader development kit on kernel 17559, reached through XBDM on port 730. Titles built by xsdk's
 `elf2xex` are re-packed as devkit XEXes first (`xextool -r a -m d`). The stage folder (`default.xex`, `app.txt` and the
-assemblies) goes to `HDD:\XSDK\<name>\` through XBDM's `sendfile` and starts with `magicboot`. FATX names stop at 42
+assemblies) goes to `HDD:\DEVKIT\<name>\` (the dashboard's XEX/EXE Only list; `HDD:\Apps` is for retail runs) through XBDM's `sendfile` and starts with `magicboot`. FATX names stop at 42
 characters, so `System.Runtime.Serialization.Formatters.dll` (43) can't be copied; AvaloniaXenon runs without it.
 
 ### Unaligned floats stop the title

@@ -141,7 +141,7 @@ python devkit_stage.py <console> <devkit stage> <remote name> <local out folder>
 
 It does the following:
 1. reboots the console, unless it's at the XDK dashboard already (XBDM's `xbeinfo running` names `xshell.xex`);
-2. sends every file to `HDD:\XSDK\<remote name>\`;
+2. sends every file to `HDD:\DEVKIT\<remote name>\`, so the title is also in the dashboard's XEX/EXE Only list (`HDD:\Apps` is kept for retail runs);
 3. reboots again and starts `default.xex` with `magicboot` at once;
 4. waits for `default.log` to show the exit;
 5. fetches the log and the `out` folder.
