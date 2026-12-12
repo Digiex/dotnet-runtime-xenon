@@ -8,8 +8,15 @@
 // edge-triggered reports: an event when a socket becomes ready, not for as long as it stays ready. xsdk has poll,
 // which reports readiness for as long as it lasts, so a socket's events are reported once and then left out of the
 // wait until a send, receive, accept or connect on it would block (EAGAIN, EINPROGRESS): the moment managed code
-// starts waiting for the next one, as it would for an edge. A wait polls in short slices, so a socket watched again
-// joins a wait already under way within a slice.
+// starts waiting for the next one, as it would for an edge.
+//
+// Waking. XAM's select waits on sockets only, so a socket watched again while the port's thread is in a poll would wait
+// for the poll to end, and at the title's 63 KB receive buffer a connection drains its window in about 6 ms: with 5 ms
+// slices HttpClient read 3.2 MB/s from the LAN (CONSOLE.md, "The event port's wake"). Each port has
+// a datagram socket of its own on 0.0.0.0 that every poll includes; watching a socket again sends it a byte on
+// 127.0.0.1 while the port's thread polls, so the poll ends at once and the next takes the socket in. Slices remain for
+// a port whose wake socket couldn't be made or didn't hear itself.
+
 #define PAL_NETWORKING_XSDK_IMPLEMENTATION
 #include "pal_config.h"
 #include "pal_errno.h"
@@ -18,12 +25,14 @@
 #include "pal_xsdk.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum
 {
@@ -50,6 +59,12 @@ typedef struct
     Watch* watches;
     int count;
     int capacity;
+    // The wake socket, -1 without one, and its address on 127.0.0.1.
+    int wake;
+    struct sockaddr_in wakeTo;
+    // Under s_lock: the port's thread is building or waiting in a poll; a wake was sent and not yet read.
+    bool polling;
+    bool wakeSent;
 } Port;
 
 static Port s_ports[MaxPorts];
@@ -75,6 +90,64 @@ static void RemoveWatch(Port* port, Watch* watch)
     *watch = port->watches[--port->count];
 }
 
+// Under s_lock: ends the port's poll, if its thread is in one, so the next takes in what was just watched.
+static void WakePort(Port* port)
+{
+    if (port->wake < 0 || !port->polling || port->wakeSent)
+        return;
+    char byte = 0;
+    if (sendto(port->wake, &byte, 1, 0, (const struct sockaddr*)&port->wakeTo, sizeof(port->wakeTo)) == 1)
+        port->wakeSent = true;
+}
+
+// Reads what woke the port, without waiting.
+static void DrainWake(int wake)
+{
+    char bytes[16];
+    while (recv(wake, bytes, sizeof(bytes), 0) > 0)
+    {
+    }
+}
+
+// A datagram socket on 0.0.0.0 that hears itself on 127.0.0.1, or -1.
+static int MakeWake(struct sockaddr_in* to)
+{
+    int wake = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (wake < 0)
+        return -1;
+    struct sockaddr_in any;
+    memset(&any, 0, sizeof(any));
+    any.sin_family = AF_INET;
+    socklen_t length = sizeof(any);
+    if (bind(wake, (struct sockaddr*)&any, sizeof(any)) != 0 ||
+        getsockname(wake, (struct sockaddr*)&any, &length) != 0 ||
+        fcntl(wake, F_SETFL, O_NONBLOCK) != 0)
+    {
+        close(wake);
+        return -1;
+    }
+    memset(to, 0, sizeof(*to));
+    to->sin_family = AF_INET;
+    to->sin_port = any.sin_port;
+    to->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    char byte = 0;
+    struct pollfd heard = { .fd = wake, .events = POLLIN };
+    if (sendto(wake, &byte, 1, 0, (const struct sockaddr*)to, sizeof(*to)) != 1 || poll(&heard, 1, 500) != 1 ||
+        !(heard.revents & POLLIN))
+    {
+        static bool logged;
+        if (!logged)
+        {
+            logged = true;
+            fprintf(stderr, "System.Native (xsdk): the event port's wake socket didn't hear itself; polling in slices\n");
+        }
+        close(wake);
+        return -1;
+    }
+    DrainWake(wake);
+    return wake;
+}
+
 // Watches a socket again for the events given, in whichever port has it.
 static void WatchAgain(int fd, int32_t events)
 {
@@ -83,7 +156,14 @@ static void WatchAgain(int fd, int32_t events)
     {
         Watch* watch = s_ports[i].open ? FindWatch(&s_ports[i], fd) : NULL;
         if (watch != NULL)
-            watch->armed |= events & watch->interest;
+        {
+            int32_t armed = watch->armed | (events & watch->interest);
+            if (armed != watch->armed)
+            {
+                watch->armed = armed;
+                WakePort(&s_ports[i]);
+            }
+        }
     }
     pthread_mutex_unlock(&s_lock);
 }
@@ -100,6 +180,9 @@ static void WatchAgainIfBlocked(int fd, bool failed, int32_t events)
 
 int32_t SystemNative_XsdkCreateSocketEventPort(int32_t* port)
 {
+    // Made outside the lock: it waits to hear itself.
+    struct sockaddr_in wakeTo;
+    int wake = MakeWake(&wakeTo);
     pthread_mutex_lock(&s_lock);
     for (int i = 0; i < MaxPorts; i++)
     {
@@ -107,12 +190,16 @@ int32_t SystemNative_XsdkCreateSocketEventPort(int32_t* port)
         {
             memset(&s_ports[i], 0, sizeof(s_ports[i]));
             s_ports[i].open = true;
+            s_ports[i].wake = wake;
+            s_ports[i].wakeTo = wakeTo;
             *port = i;
             pthread_mutex_unlock(&s_lock);
             return Error_SUCCESS;
         }
     }
     pthread_mutex_unlock(&s_lock);
+    if (wake >= 0)
+        close(wake);
     return Error_EMFILE;
 }
 
@@ -120,12 +207,16 @@ int32_t SystemNative_XsdkCloseSocketEventPort(int32_t port)
 {
     pthread_mutex_lock(&s_lock);
     Port* open = OpenPort(port);
+    int wake = -1;
     if (open != NULL)
     {
+        wake = open->wake;
         free(open->watches);
         memset(open, 0, sizeof(*open));
     }
     pthread_mutex_unlock(&s_lock);
+    if (wake >= 0)
+        close(wake);
     return open != NULL ? Error_SUCCESS : Error_EBADF;
 }
 
@@ -167,6 +258,7 @@ int32_t SystemNative_XsdkChangeSocketEventRegistration(int32_t port, int32_t soc
         watch->data = data;
         watch->interest = interest;
         watch->armed = interest;
+        WakePort(open);
     }
     pthread_mutex_unlock(&s_lock);
     return result;
@@ -237,9 +329,9 @@ int32_t SystemNative_XsdkWaitForSocketEvents(int32_t port, SocketEvent* buffer, 
             free(polled);
             return Error_EBADF;
         }
-        if (open->count > capacity)
+        if (open->count + 1 > capacity)
         {
-            capacity = open->count;
+            capacity = open->count + 1;
             struct pollfd* grown = (struct pollfd*)realloc(polled, (size_t)capacity * sizeof(struct pollfd));
             if (grown == NULL)
             {
@@ -260,11 +352,53 @@ int32_t SystemNative_XsdkWaitForSocketEvents(int32_t port, SocketEvent* buffer, 
             polled[watched].revents = 0;
             watched++;
         }
+        int wake = open->wake;
+        int sockets = watched;
+        if (wake >= 0)
+        {
+            polled[watched].fd = wake;
+            polled[watched].events = POLLIN;
+            polled[watched].revents = 0;
+            watched++;
+        }
+        // From here a socket watched again sends the wake (WakePort): it can't be missed between this set and the poll.
+        open->polling = true;
         pthread_mutex_unlock(&s_lock);
 
         int ready = PollSlice(polled, watched);
+
+        pthread_mutex_lock(&s_lock);
+        open = OpenPort(port);
+        bool woken = false;
+        if (open != NULL)
+        {
+            open->polling = false;
+            woken = open->wakeSent;
+            open->wakeSent = false;
+        }
+        pthread_mutex_unlock(&s_lock);
+        if (wake >= 0 && (polled[sockets].revents & (POLLERR | POLLHUP | POLLNVAL)))
+        {
+            // The wake socket failed: drop it, and poll in slices from now on.
+            ready--;
+            pthread_mutex_lock(&s_lock);
+            open = OpenPort(port);
+            if (open != NULL && open->wake == wake)
+                open->wake = -1;
+            pthread_mutex_unlock(&s_lock);
+            fprintf(stderr, "System.Native (xsdk): the event port's wake socket failed; polling in slices\n");
+            close(wake);
+        }
+        else if (wake >= 0 && (woken || (polled[sockets].revents & POLLIN)))
+        {
+            // Read after wakeSent is cleared: a wake sent meanwhile, for a socket the next set takes in anyway, is
+            // read here or wakes the next poll at once.
+            DrainWake(wake);
+            ready -= (polled[sockets].revents != 0);
+        }
         if (ready <= 0)
             continue;
+        watched = sockets;
 
         int32_t reported = 0;
         pthread_mutex_lock(&s_lock);

@@ -1685,11 +1685,29 @@ each read unless said, for up to a minute):
 So a larger buffer is for one socket at a time, read steadily; everything else keeps the host's 63 KB. The parallel
 range downloads above are safe only while each reader keeps up.
 
-With 63 KB, how fast one connection reads from the LAN depends on the path: 11.3 MB/s, the link, with XAM's `recv`
-called directly (Silverdash's FTP receive), 6.2 with a blocking `Socket.Receive`, 3.2 through HttpClient. With 255 KB
-all three read 11.3. For HttpClient the event port's 5 ms poll slices (`pal_networking_xsdk.c`) look like the cost: a
-socket watched again after `EAGAIN` waits for the next slice, and at 63 KB a window drains in about 5.6 ms. Why a
-blocking `Socket.Receive` loses half wasn't looked into.
+### The event port's wake (2026-12-12)
+
+With 63 KB, one HttpClient download from the LAN read 3.2 MB/s (twice), where XAM's `recv` called in a loop read
+11.3, the link; with 255 KB both read 11.3. The event port polled in 5 ms slices, and a socket watched again after
+`EAGAIN` waited for the slice under way to end before its next poll took it in, while at 63 KB a window drains in
+about 5.6 ms. Each port now has a datagram socket on 0.0.0.0 that every poll includes; watching a socket again sends
+it a byte on 127.0.0.1 while the port's thread is polling, which ends the poll at once (`pal_networking_xsdk.c`,
+"Waking"). Slices remain for a port whose wake socket can't be made or doesn't hear itself, which System.Native
+reports on stderr once. Silverdash's `net.download` and `net.get`, a 64 MB file from the LAN, 63 KB buffers:
+
+| Reads | Before | With the wake |
+|---|---|---|
+| One HttpClient download | 3.24, 3.19 MB/s | 9.48, 10.9, 6.71 MB/s |
+| Four HttpClient downloads, no pauses | 9.36 MB/s together | 11.3 together, 2.83 to 2.85 each |
+| Eight HttpClient downloads, 20 ms after each read | kept their readers' pace (0.83 MB/s each) for the minute | the same; longest wait 37 ms |
+| One blocking `Socket.Receive` loop | 6.19 (one run) | 11.25, 11.27, 11.31 |
+| Two blocking `Socket.Receive` loops | | 5.72 and 5.66 |
+| The same over XAM's `recv` called directly | 11.3 one (the FTP receive) | 11.23 one; 5.67 and 5.67 two |
+
+A blocking `Socket` (connected with `Connect`, never used asynchronously) never reaches the event port: its
+`Receive` is XAM's `recv` on a blocking handle, so the wake can't have changed it, and the one 6.19 run, made right
+after the file was written on the PC, was likely an outlier. Blocking .NET sockets read as fast as XAM's `recv`
+called directly, one or two at a time. One HttpClient download still varies from run to run, about 7 to 11 MB/s.
 
 ## An assembly's name from its file (2026-12-11)
 
