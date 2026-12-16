@@ -743,6 +743,55 @@ the runtime runs (`mono_aot_register_module` takes its lock then), before its as
 retail console a plugin compiled this way (24 methods in about 0.12 s) ran from its image (Xbox360ADK docs/aot.md,
 "Compiling on the console").
 
+**Several assemblies in one run (2026-12-16; linked, not yet run on a console).** A job whose options name no
+`outfile=` compiles each assembly it lists, one after another, to `aot\<name>.s`:
+
+```
+--aot=static,asmonly,hybrid
+First.Plugin
+Second.Plugin
+env:MONO_XSDK_AOT_INSTANCES=calls
+message:Compiling two plugins
+```
+
+Mono's driver runs once in a process, writes everything it's given to one `outfile=`, and stops at the first assembly
+it can't open or compile. So `link_check.sh` links `host.c` with `--wrap=mono_aot_assemblies`, and the host's function in
+its place calls the compiler once per assembly; the runtime's own code is as it was. One that can't be opened or
+compiled is said so in `job.log` and left out. The compiler can also end the title (an assertion, its own `exit(1)`), so
+before each assembly `job.txt` is written again with those after it: the next start goes on with them, adding to the same
+`job.log`. Each output is written as `aot\job.s` and renamed once it's whole, which is when its last line is `mem_end:`
+(the compiler doesn't check its writes, so a full drive cuts it short).
+
+**The screen meanwhile.** `message:` is its text, at most 58 characters of printable ASCII, all the host's font has;
+a longer one is cut, and one with other characters is left out for "Compiling, please wait". For any other script the
+app draws the picture itself, as `game:\aot\compile.raw` in `splash.raw`'s format: the width and the height, 32 bits
+each, big-endian, at most 1280x720, then each pixel as 0x00RRGGBB, big-endian, row by row. It goes where the text would,
+on a darkened box 16 pixels wider all round, without the counting dots; one of 1280x720 is the whole screen.
+
+`xsdk_host_ni_missing(buffer, bytes)`, a third `"__Internal"` function, gives the files of `ni.txt` that didn't load at
+the start, a line each.
+
+### How the app ended: last-exit.txt (2026-12-16; linked, not yet run on a console)
+
+When the app ends other than by returning from Main or exiting with 0, `host.c` writes `game:\last-exit.txt` before it
+does, for the app's next start to read and delete (Xbox360ADK's `XboxApp` does, and shows it):
+
+```
+status=3
+reason=the JIT's pool is full: 8190 KB of 8192 KB used, 4096 bytes more wanted
+JIT pool: 8190 KB used of 8192 KB
+The end of the log:
+...
+```
+
+The first two lines are the format; the rest is for a person. A file the app wrote itself in that run is left as it is
+(`XboxApp` writes one for an unhandled exception, with where it was thrown). The reason is the host's own where it ended the app, else
+the last unhandled exception or Mono assertion in the last 4 KB of the log, else the signal or the status. It's written
+from xsdk's `xsdk_on_exit`, on whichever thread ends the title, with kernel calls and static buffers alone, as that thread
+may hold the runtime's and the C library's locks. Xbox Home's end, a fault that stops the title in the console's own crash
+screen, and the power switch leave no record; nor do compile runs. The log of the run that ended so is
+`default.log.last` once the title has started again (xsdk).
+
 
 ## Against Silverlight and XboxNGen (2026-12-06)
 

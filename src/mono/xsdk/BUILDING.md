@@ -74,6 +74,10 @@ through whichever renderer it links (Skia's Ganesh here, a game framework's own 
 handles that platform hands out. A title with another renderer leaves `SKIA=1` out and links its renderer's archives
 with `NATIVE_LIBS`, or its sources with `NATIVE`.
 
+`host.c` needs an xsdk with `xsdk_on_exit` and `xsdk_log_tail` (its `adk` branch from 2026-12-16). Its parts that touch
+no console are in `tests/host_job.h`, checked on the PC:
+`cc -std=gnu11 -o /tmp/host_job_check src/mono/xsdk/tests/host_job_check.c && /tmp/host_job_check`.
+
 `host.c` is the one host for managed tests. It starts the runtime over the assemblies beside the XEX, then runs the
 app that `app.txt` names: the first line is the app's name, and each later line is one of Main's arguments.
 

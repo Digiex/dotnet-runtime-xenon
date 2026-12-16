@@ -19,15 +19,19 @@
 #include <mono/metadata/appdomain.h>
 #include <mono/metadata/assembly.h>
 #include <mono/metadata/debug-helpers.h>
+#include <mono/metadata/image.h>
 #include <mono/metadata/profiler.h>
 #include <xsdk/gpu.h>
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
+#include <xsdk/log.h>
 #include <xsdk/net.h>
 #include <xsdk/present.h>
+#include <xsdk/terminate.h>
 #include <xsdk/thread.h>
 #include <xsdk/xam.h>
 #include "host_font.h"
+#include "host_job.h"
 #ifdef HOST_V4X
 #include <xsdk/splash.h>
 #endif
@@ -106,6 +110,69 @@ void mono_xsdk_title_jit_pool(void **base, size_t *bytes)
 		*bytes = end - (uint32_t)(uintptr_t)*base;
 }
 
+// How the app ended, where it wasn't by returning from Main or exiting with 0: game:\last-exit.txt, which the app's next
+// start reads and deletes (Xbox360ADK's CrashReport) to say so. Its first line is "status=<decimal>", its second "reason=<one line>", and the
+// rest is for whoever looks into it: the signal, the JIT pool, and the end of the log, with the exception or assertion
+// that Mono printed. Any other end that runs this process's _exit writes it (xsdk_on_exit): an unhandled exception on any
+// thread, an exit with another status, an assertion or abort, a full JIT pool. Xbox Home's end and a fault the console
+// stops the title for don't come here, and a compile run doesn't write it. Main's own status isn't recorded: an app that
+// got to return it has had its say. Nor is a file the app wrote in this run written over, as it knows its exception better.
+//
+// It runs on whichever thread ends the title, which may hold newlib's and the runtime's locks: so raw kernel calls and
+// static buffers alone.
+#define LAST_EXIT_PATH "game:\\last-exit.txt"
+#define LAST_EXIT_REASON_BYTES 400
+#define LAST_EXIT_TAIL_BYTES 4096
+// Set where the host itself ends the app and knows why.
+static char end_reason[LAST_EXIT_REASON_BYTES];
+// Set once Main has returned.
+static volatile int main_returned;
+// When the file there at the start, one nobody has read, was written; 0 without one.
+static uint64_t last_exit_written;
+
+static const char last_exit_path[] = LAST_EXIT_PATH;
+static const ANSI_STRING last_exit_name = {
+	.length = sizeof last_exit_path - 1,
+	.maximum_length = sizeof last_exit_path,
+	.pointer = last_exit_path,
+};
+static const OBJECT_ATTRIBUTES last_exit_attributes = {.root_directory = OB_DOS_DEVICES, .name = &last_exit_name};
+
+static uint64_t last_exit_time(void)
+{
+	FILE_NETWORK_OPEN_INFORMATION information;
+	return NT_SUCCESS(NtQueryFullAttributesFile(&last_exit_attributes, &information)) ? (uint64_t)information.last_write_time : 0;
+}
+
+static void write_last_exit(int status, int signal)
+{
+	static char tail[LAST_EXIT_TAIL_BYTES], reason[LAST_EXIT_REASON_BYTES], text[LAST_EXIT_TAIL_BYTES + 1024];
+	if (signal == 0 && !end_reason[0] && (main_returned || status == 0))
+		return;
+	const uint64_t written = last_exit_time();
+	if (written && written != last_exit_written)
+		return;
+	(void)xsdk_log_tail(tail, sizeof tail);
+	if (end_reason[0])
+		snprintf(reason, sizeof reason, "%s", end_reason);
+	else
+		host_exit_reason(tail, status, signal, reason, sizeof reason);
+	void *pool;
+	size_t pool_bytes;
+	mono_xsdk_title_jit_pool(&pool, &pool_bytes);
+	const int length = snprintf(text, sizeof text,
+		"status=%d\nreason=%s\nJIT pool: %u KB used of %u KB\nThe end of the log:\n%s", status, reason,
+		(unsigned)(mono_xsdk_jit_used() >> 10), (unsigned)(pool_bytes >> 10), tail);
+	IO_STATUS_BLOCK io;
+	HANDLE file;
+	if (length <= 0 || !NT_SUCCESS(NtCreateFile(&file, GENERIC_WRITE | SYNCHRONIZE, &last_exit_attributes, &io, NULL,
+			FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)))
+		return;
+	const uint32_t bytes = (uint32_t)((size_t)length < sizeof text ? (size_t)length : sizeof text - 1);
+	(void)NtWriteFile(file, 0, NULL, NULL, &io, text, bytes, NULL);
+	(void)NtClose(file);
+}
+
 // A full pool, before the JIT is told there's no room, which it can't come back from (an assertion in mini.c, and
 // abort). The app ends here instead, saying how to give it room: the log says it in full, and XAM's notification says
 // to look there. The notification is queued and the app ends at once: XAM shows it once the title has ended (it draws
@@ -135,6 +202,8 @@ void mono_xsdk_title_jit_pool_full(size_t pool_bytes, size_t used, size_t wanted
 	for (size_t i = 0; i < sizeof text; i++)
 		wide[i] = (uint16_t)text[i];
 	XNotifyQueueUI(HOST_NOTIFY_TYPE, HOST_NOTIFY_ANY_USER, HOST_NOTIFY_HIGH_PRIORITY, wide, NULL);
+	snprintf(end_reason, sizeof end_reason, "the JIT's pool is full: %u KB of %u KB used, %u bytes more wanted",
+		(unsigned)(used >> 10), (unsigned)(pool_bytes >> 10), (unsigned)wanted);
 	printf("exit: the JIT's pool is full\n");
 	fflush(stdout);
 	_exit(HOST_EXIT_JIT_POOL_FULL);
@@ -297,6 +366,8 @@ static int app_arguments(const char *list, char **argv, int *regression)
 		line[strcspn(line, "\r\n")] = '\0';
 		if (strncmp(line, "env:", 4) == 0)
 			putenv(strdup(line + 4));
+		else if (*regression && (strncmp(line, "message:", 8) == 0 || strcmp(line, "continued") == 0))
+			continue; // a compile job's, for the host (host_job.h)
 		else if (line[0])
 			// More driver options ("--verbose") pass as they are; the driver's other arguments are files here.
 			argv[argc++] = *regression && strncmp(line, "--", 2) != 0 ? app_path(line) : strdup(line);
@@ -496,6 +567,17 @@ static int load_ni_dll(const char *path)
 	return 0;
 }
 
+// The app's images that didn't load: ni.txt's names, a line each, for the app to say so (Adk360.NativeImages'
+// MissingAppImages).
+static char missing_images[2048];
+
+static void add_missing_image(const char *file)
+{
+	const size_t used = strlen(missing_images);
+	if (used + strlen(file) + 2 <= sizeof missing_images)
+		snprintf(missing_images + used, sizeof missing_images - used, "%s\n", file);
+}
+
 // AOT images in DLLs beside the title instead, as Silverlight's runtime had a .ni.dll beside each assembly: game:\ni.txt
 // lists them, a line each, "<file> <base> <end>" (only the file is read here). A host with images linked in never looks.
 static void load_ni_dlls(void)
@@ -514,6 +596,7 @@ static void load_ni_dlls(void)
 		const int status = load_ni_dll(path);
 		if (status) {
 			printf("host: %s not loaded: 0x%08X\n", line, (unsigned)status);
+			add_missing_image(line);
 			continue;
 		}
 		count++;
@@ -522,19 +605,26 @@ static void load_ni_dlls(void)
 	printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms\n", count, host_ms() - started);
 }
 
-// The app's own .ni.dll images, for an assembly it gets after it was built (a plugin), compiled on the console by the
-// title itself: Xbox360ADK's Adk360.NativeImages writes game:\aot\job.txt, an app.txt for Mono's AOT compiler
-// ("--aot=...,outfile=/game:/aot/<name>.s", then the assembly), and starts the title again. The title then runs the job
-// in place of the app: the file goes first, so a job that crashes isn't run again; what it prints goes to aot\job.log
-// and aot\job.err, not default.log; and however it ends, the compiler's own exit(1) included, the title starts again as
-// the app.
+// The app's own .ni.dll images, for the assemblies it gets after it was built (plugins), compiled on the console by the
+// title itself: Xbox360ADK's Adk360.NativeImages writes game:\aot\job.txt and starts the title again, which then runs the
+// job in place of the app. The file goes first, so a job that crashes isn't run again; what it prints goes to aot\job.log
+// and aot\job.err, not default.log; and however it ends, the compiler's own exit(1) included, the title starts again.
+//
+// A job is an app.txt for Mono's AOT compiler: "--aot=<options>", then the assemblies, "env:" lines, and "message:<text>"
+// for the screen. With no outfile= of its own, the host compiles its assemblies one after another in this one run, each to
+// aot\<name>.s (compile_assemblies); aot\job.txt meanwhile holds those still to come, so one whose compile ends the title
+// costs a start and only its own image.
 #define JOB_FILE BASE "aot/job.txt"
 #define JOB_TAKEN BASE "aot/job.run"
+static struct host_job job;
+// Whether the job is one of assemblies for compile_assemblies.
+static int job_compiles;
+
 static int take_job(void)
 {
 	// xsdk logs a rename that fails, as it would every start without a job: stat says so quietly.
-	struct stat job;
-	if (stat(JOB_FILE, &job) != 0 || rename(JOB_FILE, JOB_TAKEN) != 0)
+	struct stat info;
+	if (stat(JOB_FILE, &info) != 0 || rename(JOB_FILE, JOB_TAKEN) != 0)
 		return 0;
 	if (xsdk_launch_at_exit("game:\\default.xex", NULL, 0) != 0) {
 		// Without a way back, no job: it would end on the dashboard.
@@ -542,12 +632,98 @@ static int take_job(void)
 		remove(JOB_TAKEN);
 		return 0;
 	}
+	FILE *file = fopen(JOB_TAKEN, "r");
+	if (file) {
+		job_compiles = host_read_job(&job, file);
+		fclose(file);
+	}
 	printf("host: running aot\\job.txt, its output in aot\\job.log\n");
 	fflush(stdout);
-	freopen(BASE "aot/job.log", "w", stdout);
-	freopen(BASE "aot/job.err", "w", stderr);
+	const char *const mode = job.continued ? "a" : "w";
+	freopen(BASE "aot/job.log", mode, stdout);
+	freopen(BASE "aot/job.err", mode, stderr);
 	setvbuf(stdout, NULL, _IONBF, 0);
 	return 1;
+}
+
+// The job's assemblies from next on, for the next start should this run not live to compile them.
+static void keep_rest_of_job(int next)
+{
+	remove(JOB_FILE);
+	if (next >= job.assembly_count)
+		return;
+	FILE *file = fopen(JOB_FILE, "w");
+	if (!file)
+		return;
+	const int status = host_write_rest(&job, next, file);
+	if (fclose(file) != 0 || status != 0)
+		remove(JOB_FILE);
+}
+
+// Mono's AOT compiler over a list of assemblies, which its driver calls (mini/aot-compiler.h). It writes them all to one
+// outfile= and stops at the first that fails, and the driver stops at the first it can't open; so link_check.sh has the
+// driver call the function below instead (ld's --wrap), which compiles a job's assemblies each on its own. The driver
+// itself can run only once. Anything but such a job passes through.
+#pragma weak __real_mono_aot_assemblies
+int __real_mono_aot_assemblies(MonoAssembly **assemblies, int count, uint32_t optimizations, void *runtime_arguments,
+	const char *options);
+
+static int compile_assembly(const char *name, const char *options, uint32_t optimizations, void *runtime_arguments)
+{
+	MonoImageOpenStatus opened = MONO_IMAGE_OK;
+	char *path = app_path(name);
+	MonoAssembly *assembly = mono_assembly_open(path, &opened);
+	if (!assembly) {
+		printf("host: can't open %s (%d)\n", path, (int)opened);
+		free(path);
+		return -1;
+	}
+	// One of the app's own assemblies under another file's name.
+	const char *file = mono_image_get_filename(mono_assembly_get_image(assembly));
+	if (file && strcasecmp(file, path) != 0) {
+		printf("host: %s is already loaded from %s\n", path, file);
+		free(path);
+		return -1;
+	}
+	free(path);
+	// Under a name of its own until it's whole: the app takes an aot\<name>.s as one that is.
+	static const char written[] = BASE "aot/job.s";
+	char full[HOST_JOB_TEXT + sizeof written + 16], output[HOST_JOB_TEXT + 16];
+	snprintf(full, sizeof full, "%s,outfile=%s", options, written);
+	snprintf(output, sizeof output, BASE "aot/%s.s", name);
+	remove(written);
+	int status = __real_mono_aot_assemblies(&assembly, 1, optimizations, runtime_arguments, full);
+	if (status == 0) {
+		FILE *text = fopen(written, "r");
+		if (!text || !host_whole_assembly(text)) {
+			printf("host: %s's output is cut off: is the drive full?\n", name);
+			status = -1;
+		}
+		if (text)
+			fclose(text);
+	}
+	if (status == 0) {
+		remove(output);
+		status = rename(written, output);
+	}
+	if (status != 0)
+		remove(written);
+	return status;
+}
+
+int __wrap_mono_aot_assemblies(MonoAssembly **assemblies, int count, uint32_t optimizations, void *runtime_arguments,
+	const char *options)
+{
+	if (!job_compiles)
+		return __real_mono_aot_assemblies(assemblies, count, optimizations, runtime_arguments, options);
+	for (int i = 0; i < job.assembly_count; i++) {
+		const unsigned long long started = host_ms();
+		keep_rest_of_job(i + 1);
+		printf("host: compiling %s (%d of %d)\n", job.assemblies[i], i + 1, job.assembly_count);
+		const int status = compile_assembly(job.assemblies[i], options, optimizations, runtime_arguments);
+		printf("host: %s %s in %llu ms\n", job.assemblies[i], status == 0 ? "compiled" : "not compiled", host_ms() - started);
+	}
+	return 0;
 }
 
 // "__Internal" functions for the app's half of that (Adk360.NativeImages): start the title again, now, which then runs
@@ -562,27 +738,38 @@ static int host_ni_load(const char *path)
 	return load_ni_dll(path);
 }
 
-// The app's splash.raw beside the title (8 bytes, the width and height, big-endian; then each pixel, 0x00RRGGBB, row
-// by row, at most 1280x720), or NULL; size gets its width and height.
+// The files of ni.txt that didn't load, a line each, into buffer; returns the bytes the whole list takes with its zero,
+// or -1 from a runtime built without AOT, which has no images and no compiler.
+static int host_ni_missing(char *buffer, int buffer_bytes)
+{
+	if (!mono_aot_register_module)
+		return -1;
+	if (buffer && buffer_bytes > 0)
+		snprintf(buffer, (size_t)buffer_bytes, "%s", missing_images);
+	return (int)strlen(missing_images) + 1;
+}
+
+// A picture the app left, splash.raw beside the title or a compile job's aot\compile.raw (8 bytes, the width and height,
+// big-endian; then each pixel, 0x00RRGGBB, row by row, at most 1280x720), or NULL; size gets its width and height.
 #define SCREEN_WIDTH 1280
 #define SCREEN_HEIGHT 720
 
-static uint32_t *read_splash(uint32_t size[2])
+static uint32_t *read_picture(const char *path, uint32_t size[2])
 {
 	uint32_t *pixels = NULL;
-	FILE *file = fopen(BASE "splash.raw", "rb");
+	FILE *file = fopen(path, "rb");
 
 	size[0] = size[1] = 0;
 	if (!file)
 		return NULL;
 	if (fread(size, sizeof(uint32_t) * 2, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > SCREEN_WIDTH ||
 		size[1] > SCREEN_HEIGHT) {
-		printf("host: splash.raw: not an image\n");
+		printf("host: %s: not an image\n", path);
 		size[0] = size[1] = 0;
 	} else {
 		pixels = malloc((size_t)size[0] * size[1] * 4);
 		if (!pixels || fread(pixels, 4, (size_t)size[0] * size[1], file) != (size_t)size[0] * size[1]) {
-			printf("host: splash.raw: can't read its %ux%u pixels\n", (unsigned)size[0], (unsigned)size[1]);
+			printf("host: %s: can't read its %ux%u pixels\n", path, (unsigned)size[0], (unsigned)size[1]);
 			free(pixels);
 			pixels = NULL;
 			size[0] = size[1] = 0;
@@ -599,7 +786,7 @@ static uint32_t *read_splash(uint32_t size[2])
 static void show_splash(void)
 {
 	uint32_t size[2];
-	uint32_t *pixels = read_splash(size);
+	uint32_t *pixels = read_picture(BASE "splash.raw", size);
 	NTSTATUS status;
 
 	if (!pixels)
@@ -627,8 +814,12 @@ static void show_splash(void)
 // CPU into xsdk_present's front buffers on a thread of its own, and presented through the kernel's swap every frame,
 // as xsdk's splash does, so XAM's notifications ("Player1 signed in") show over it and go again. The compiler doesn't
 // use the GPU, and any title build has this (no V4X).
+//
+// The font is ASCII's, and the text English unless the job has its own (message:). An app in any other script draws the
+// message itself, as aot\compile.raw, in splash.raw's format: it goes where the text would, on a box of its own size, as
+// it is, with no dots; one that fills the screen replaces it all.
 #define MESSAGE_SCALE 2
-#define COMPILE_MESSAGE "Compiling, please wait"
+#define COMPILE_PICTURE BASE "aot/compile.raw"
 #define COMPILE_DOTS 3
 #define DOT_MS 500
 #define FRAME_MS 33
@@ -648,16 +839,23 @@ static struct {
 	uint32_t *screen;
 	uint32_t *band;
 	uint32_t *drawn;
+	const char *message;
+	// The app's picture stands in for the text.
+	int picture;
 	volatile int stop;
 	pthread_t thread;
 } compile_screen;
 
+static int message_width(void)
+{
+	// The whole message with its dots, so it doesn't move as they count.
+	return (int)(strlen(compile_screen.message) + COMPILE_DOTS) * HOST_FONT_WIDTH * MESSAGE_SCALE;
+}
+
 // rows is SCREEN_WIDTH wide, its first row the screen's row top.
 static void draw_message(uint32_t *rows, int top, int count, const char *message)
 {
-	// Centred as the whole message with its dots, so it doesn't move as they count.
-	const int width = (int)(strlen(COMPILE_MESSAGE) + COMPILE_DOTS) * HOST_FONT_WIDTH * MESSAGE_SCALE;
-	const int left = (SCREEN_WIDTH - width) / 2;
+	const int left = (SCREEN_WIDTH - message_width()) / 2;
 	for (int pass = 0; pass < 2; pass++) {
 		// A shadow first, a pixel down and right, then the white.
 		const int offset = pass == 0 ? MESSAGE_SCALE : 0;
@@ -680,13 +878,11 @@ static void draw_message(uint32_t *rows, int top, int count, const char *message
 	}
 }
 
-// The box: the screen under it at a third of its brightness.
-static void draw_box(uint32_t *screen)
+// The box: the screen under it at a third of its brightness, as much of it as is on the screen.
+static void draw_box(uint32_t *screen, int left, int top, int width, int height)
 {
-	const int width = (int)(strlen(COMPILE_MESSAGE) + COMPILE_DOTS) * HOST_FONT_WIDTH * MESSAGE_SCALE + 4 * BOX_PADDING;
-	const int left = (SCREEN_WIDTH - width) / 2;
-	for (int y = BAND_TOP; y < BAND_TOP + BAND_ROWS; y++)
-		for (int x = left; x < left + width; x++) {
+	for (int y = top < 0 ? 0 : top; y < top + height && y < SCREEN_HEIGHT; y++)
+		for (int x = left < 0 ? 0 : left; x < left + width && x < SCREEN_WIDTH; x++) {
 			const uint32_t pixel = screen[y * SCREEN_WIDTH + x];
 			screen[y * SCREEN_WIDTH + x] = ((pixel >> 16 & 0xFF) / 3) << 16 | ((pixel >> 8 & 0xFF) / 3) << 8 | (pixel & 0xFF) / 3;
 		}
@@ -727,9 +923,9 @@ static void *present_compile_screen(void *unused)
 				compile_screen.screen = NULL;
 			}
 		}
-		if (shown[index] != dots) {
-			char message[sizeof COMPILE_MESSAGE + COMPILE_DOTS];
-			snprintf(message, sizeof message, "%s%.*s", COMPILE_MESSAGE, dots, "...");
+		if (!compile_screen.picture && shown[index] != dots) {
+			char message[HOST_MESSAGE_MAX + COMPILE_DOTS + 1];
+			snprintf(message, sizeof message, "%s%.*s", compile_screen.message, dots, "...");
 			memcpy(compile_screen.drawn, compile_screen.band, (size_t)SCREEN_WIDTH * BAND_ROWS * 4);
 			draw_message(compile_screen.drawn, BAND_TOP, BAND_ROWS, message);
 			put_rows(pixels, compile_screen.drawn, BAND_TOP, BAND_ROWS);
@@ -748,10 +944,17 @@ static void stop_compile_screen(void)
 	pthread_join(compile_screen.thread, NULL);
 }
 
-static void show_compile_screen(void)
+// A picture, size[0] wide, onto the screen at left and top.
+static void draw_picture(uint32_t *screen, const uint32_t *pixels, const uint32_t size[2], int left, int top)
+{
+	for (uint32_t y = 0; y < size[1]; y++)
+		memcpy(screen + (size_t)(top + (int)y) * SCREEN_WIDTH + left, pixels + (size_t)y * size[0], (size_t)size[0] * 4);
+}
+
+static void show_compile_screen(int is_job)
 {
 	uint32_t size[2], width = 0, height = 0;
-	uint32_t *pixels = read_splash(size);
+	uint32_t *pixels = read_picture(BASE "splash.raw", size);
 	NTSTATUS status;
 
 	compile_screen.screen = calloc((size_t)SCREEN_WIDTH * SCREEN_HEIGHT, 4);
@@ -761,12 +964,23 @@ static void show_compile_screen(void)
 		free(pixels);
 		return;
 	}
-	for (uint32_t y = 0; y < size[1]; y++)
-		memcpy(compile_screen.screen + (size_t)((SCREEN_HEIGHT - size[1]) / 2 + y) * SCREEN_WIDTH +
-				(SCREEN_WIDTH - size[0]) / 2,
-			pixels + (size_t)y * size[0], (size_t)size[0] * 4);
+	draw_picture(compile_screen.screen, pixels, size, (SCREEN_WIDTH - (int)size[0]) / 2, (SCREEN_HEIGHT - (int)size[1]) / 2);
 	free(pixels);
-	draw_box(compile_screen.screen);
+	compile_screen.message = is_job && job.message[0] ? job.message : HOST_DEFAULT_MESSAGE;
+	pixels = is_job ? read_picture(COMPILE_PICTURE, size) : NULL;
+	compile_screen.picture = pixels != NULL;
+	if (pixels) {
+		int left, top;
+		host_place((int)size[0], (int)size[1], SCREEN_WIDTH, SCREEN_HEIGHT,
+			MESSAGE_TOP + HOST_FONT_HEIGHT * MESSAGE_SCALE / 2, &left, &top);
+		draw_box(compile_screen.screen, left - BOX_PADDING, top - BOX_PADDING, (int)size[0] + 2 * BOX_PADDING,
+			(int)size[1] + 2 * BOX_PADDING);
+		draw_picture(compile_screen.screen, pixels, size, left, top);
+		free(pixels);
+	} else {
+		const int width = message_width() + 4 * BOX_PADDING;
+		draw_box(compile_screen.screen, (SCREEN_WIDTH - width) / 2, BAND_TOP, width, BAND_ROWS);
+	}
 	memcpy(compile_screen.band, compile_screen.screen + (size_t)BAND_TOP * SCREEN_WIDTH,
 		(size_t)SCREEN_WIDTH * BAND_ROWS * 4);
 	// The GPU first, as for the splash: the console's boot animation flips its frames until it's taken.
@@ -829,11 +1043,11 @@ void mono_threads_set_default_stacksize(uint32_t stacksize);
 int main(void)
 {
 	const unsigned long long started = host_ms();
-	const int job = take_job();
-	if (job || app_compiles()) {
-		show_compile_screen();
+	const int is_job = take_job();
+	if (is_job || app_compiles()) {
+		show_compile_screen(is_job);
 		// A job's message stays up a while (hold_message); a compile from the PC ends when the PC says.
-		if (job) {
+		if (is_job) {
 			message_shown = host_ms();
 			atexit(hold_message);
 		}
@@ -853,9 +1067,18 @@ int main(void)
 	const char *values[] = {trusted_platform_assemblies(), BASE, BASE, "linux-ppc", "true"};
 	char *argv[MAX_ARGUMENTS + 1];
 	int regression;
-	int argc = app_arguments(job ? JOB_TAKEN : BASE "app.txt", argv, &regression);
-	if (job)
+	int argc = app_arguments(is_job ? JOB_TAKEN : BASE "app.txt", argv, &regression);
+	if (is_job)
 		remove(JOB_TAKEN);
+	if (job_compiles) {
+		// The driver opens what it's given, so it gets CoreLib, which is there; __wrap_mono_aot_assemblies opens the rest.
+		argv[2] = app_path("System.Private.CoreLib");
+		argv[argc = 3] = NULL;
+	}
+	if (!regression) {
+		last_exit_written = last_exit_time();
+		xsdk_on_exit(write_last_exit);
+	}
 	MonoAssembly *assembly;
 	MonoDomain *domain;
 	int status;
@@ -879,7 +1102,7 @@ int main(void)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
-	else if (mono_aot_register_module && !job)
+	else if (mono_aot_register_module && !is_job)
 		load_ni_dlls();
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
@@ -896,8 +1119,9 @@ int main(void)
 	if (mono_xsdk_pinvoke_register("__Internal", "mono_test_check", (void *)test_check) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "mono_test_log", (void *)test_log) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_restart", (void *)host_restart) != 0 ||
-		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_load", (void *)host_ni_load) != 0 || register_natives() != 0 ||
-		mono_test_register() != 0) {
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_load", (void *)host_ni_load) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_missing", (void *)host_ni_missing) != 0 ||
+		register_natives() != 0 || mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
 		return 1;
 	}
@@ -932,6 +1156,7 @@ int main(void)
 	printf("host: %s opened at %llu ms\n", argv[0], host_ms());
 	fflush(stdout);
 	status = mono_jit_exec(domain, assembly, argc, argv);
+	main_returned = 1;
 	if (passed_count || failed_count) {
 		// r2 is the small-data pointer xsdk keeps for C, and r13 the kernel's processor block: managed code and the
 		// runtime's trampolines must leave both alone.

@@ -161,6 +161,10 @@ fi
 compression_libraries=("$out/libs/System.IO.Compression.Native/libSystem.IO.Compression.Native.a"
 	"$out/libs/_deps/fetchzlibng-build/libz.a" "$out/libs/_deps/brotli-build/libbrotlienc.a"
 	"$out/libs/_deps/brotli-build/libbrotlidec.a" "$out/libs/_deps/brotli-build/libbrotlicommon.a")
+# host.c compiles a job's assemblies itself, in place of the list Mono's driver hands its AOT compiler (host.c,
+# __wrap_mono_aot_assemblies).
+wrap=()
+if [ "${TITLE:-}" = host.c ]; then wrap=(-Wl,--wrap=mono_aot_assemblies); fi
 ldscript="$xsdk/src/xsdk.ld"
 if [ "${EH_FRAME:-}" != keep ]; then
 	ldscript="$out/xsdk.ld"
@@ -173,7 +177,7 @@ if [ "${EH_FRAME:-}" != keep ]; then
 	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$xsdk/src/xsdk.ld" > "$ldscript"
 fi
 link() {
-	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" \
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" "${wrap[@]}" \
 		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
 		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${compression_libraries[@]}" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${native_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 		-Wl,--end-group 2> "$out/link_check.log"
