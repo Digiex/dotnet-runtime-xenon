@@ -298,6 +298,9 @@ typedef struct
     const char* Name;   // Address of the name of the inode
     int32_t NameLength; // Length (in chars) of the inode name
     int32_t InodeType; // The inode type as described in the NodeType enum
+#ifdef TARGET_XSDK
+    FileStatus Status; // What the folder's listing says of the entry (the managed side's TARGET_XSDK)
+#endif
 } DirectoryEntry;
 
 /**

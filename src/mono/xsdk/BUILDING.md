@@ -170,3 +170,4 @@ Some limits and tools:
 | `Codegen.cs` | kernels of typical managed code, timed with checksums: the backend's code (CONSOLE.md, "The PowerPC backend's code") | — |
 | `DivCheck.cs` | division and remainder by constants (the JIT's multiplications) against division by a value it can't see; devkit only (xenia stops on its long `Main`) | — |
 | `NativeCalls.cs` | what the runtime's native calls cost: P/Invoke, clocks, memory, threads, files, sockets (CONSOLE.md, "Native calls") | — |
+| `Drives.cs` | `DriveInfo`, drive roots, and listings' sizes and times against `FileInfo`'s (CONSOLE.md, "Drives and listings") | — |

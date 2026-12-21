@@ -136,6 +136,7 @@ internal static partial class Interop
                 case "ext4dev":
                 case "f2fs":
                 case "fat":
+                case "fatx": // the console's hard disk and system cache
                 case "fuseext2":
                 case "fusefat":
                 case "hfs":
@@ -332,6 +333,7 @@ internal static partial class Interop
                 case "sdcardfs":
                 case "usbfs":
                 case "usbdevice":
+                case "fatw": // a FAT32 USB drive on the console
                 case "vfat":
                     return DriveType.Removable;
 

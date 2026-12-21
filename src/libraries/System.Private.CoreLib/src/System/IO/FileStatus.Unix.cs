@@ -145,6 +145,20 @@ namespace System.IO
             _state = Uninitialized;
         }
 
+#if TARGET_XSDK
+        // Whether the cache is from a folder's listing, which has the time a file was written for the time it was read.
+        private bool _isFromListing;
+
+        // Fills the cache from a folder's listing, as RefreshCaches does with lstat. The console has no symbolic links.
+        internal void InitializeCaches(in Interop.Sys.FileStatus status)
+        {
+            _isReadOnlyCache = -1;
+            _fileCache = status;
+            _isFromListing = true;
+            _state = (status.Mode & Interop.Sys.FileTypes.S_IFMT) == Interop.Sys.FileTypes.S_IFDIR ? InitializedExistsDir : InitializedExistsFile;
+        }
+#endif
+
         internal bool IsReadOnly(ReadOnlySpan<char> path, bool continueOnError = false)
         {
             EnsureCachesInitialized(path, continueOnError);
@@ -320,6 +334,12 @@ namespace System.IO
 
         private DateTimeOffset GetLastAccessTime(SafeFileHandle? handle, ReadOnlySpan<char> path, bool continueOnError = false)
         {
+#if TARGET_XSDK
+            if (_isFromListing)
+            {
+                InvalidateCaches();
+            }
+#endif
             EnsureCachesInitialized(handle, path, continueOnError);
 
             if (!EntryExists)
@@ -501,6 +521,9 @@ namespace System.IO
 
 #if !TARGET_BROWSER && !TARGET_WASI
             _isReadOnlyCache = -1;
+#endif
+#if TARGET_XSDK
+            _isFromListing = false;
 #endif
             int rv = handle is not null ?
                 Interop.Sys.FStat(handle, out _fileCache) :

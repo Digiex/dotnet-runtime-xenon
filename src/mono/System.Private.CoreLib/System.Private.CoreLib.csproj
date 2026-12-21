@@ -74,7 +74,7 @@
   </PropertyGroup>
   <!-- 32-bit big-endian PowerPC: the Xbox 360 through xsdk (src/mono/xsdk). -->
   <PropertyGroup Condition="'$(Platform)' == 'ppc'">
-    <DefineConstants>$(DefineConstants);TARGET_POWERPC</DefineConstants>
+    <DefineConstants>$(DefineConstants);TARGET_POWERPC;TARGET_XSDK</DefineConstants>
   </PropertyGroup>
 
   <!-- Configuration specific properties -->

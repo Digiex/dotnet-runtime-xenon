@@ -1936,3 +1936,29 @@ caller keeps doubles in f27-f31; an exception through AOT-compiled frames that s
 - **A safepoint poll** on each loop's back edge loads a global flag (five instructions).
 - **64-bit arithmetic** is done in register pairs as on any 32-bit PowerPC, though Xenon's registers are 64 bits
   wide.
+
+## Drives and listings (2026-12-21)
+
+On a PC, .NET opens a drive's root, gives `DriveInfo` its free space and file system, and lists a folder's files with
+their sizes and times. On the console it did none of these, so Silverdash used the kernel's file calls instead:
+- **A drive's root** such as `/Device/Harddisk0/Partition1` didn't open: the kernel opens a drive's root as a folder
+  only with a closing backslash. xsdk now adds it (its docs/HARDWARE.md, "Drive roots and listings").
+- **`DriveInfo`** came from the WASI build's `pal_mount_wasi.c`, which has no drives. `pal_mount_xsdk.c` lists the
+  xsdk drives `/hdd:/`, `/usb0:/` to `/usb2:/`, `/mu0:/`, `/mu1:/` and `/dvd:/` that answer `statvfs`, with
+  `xsdk_file_system_name`'s name in lower case. `GetDriveType` takes `fatx` (the hard disk and the system cache) as
+  Fixed and `fatw` (a FAT32 USB drive) as Removable. A disc's and a memory unit's names aren't known yet: none was in.
+- **A listing** asked `stat` again for each entry's size and times, where the Windows build uses what the listing
+  gives. Under `TARGET_XSDK` `SystemNative_ReadDir` fills `DirectoryEntry.Status` from `xsdk_readdir_stat`, and
+  `FileSystemEntry` starts its `FileStatus` from it, as on Windows. FATX's listings give the time a file was written
+  for the time it was read, so `LastAccessTime` asks `stat`.
+
+`tests/Drives.cs` on the devkit, a USB stick in, no disc or memory unit:
+
+| Check | Result |
+|---|---|
+| `DriveInfo.GetDrives` | `/hdd:/` fatx, Fixed, 1.34 of 1.99 TB free; `/usb0:/` fatw, Removable, 2.75 of 7.96 GB free |
+| a drive that isn't there | `DriveNotFoundException` |
+| a listed file, grown, then `Refresh` | the listing's 10 bytes, then 20 |
+| the hard disk's root, 25 entries | 29.3 ms with sizes; `FileInfo` one by one agrees on everything |
+| `/Device/Mass0`, 4 entries | 1.6 ms |
+| `/System??/SysCache0:`, 5 entries | 2.2 ms |

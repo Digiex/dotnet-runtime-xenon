@@ -27,10 +27,10 @@ if (CLR_CMAKE_TARGET_XSDK)
     # notifications: generated stand-ins (src/mono/xsdk/gen_native_stubs.py) answer ENOTSUP.
     list (REMOVE_ITEM NATIVE_SOURCES pal_interfaceaddresses.c pal_maphardwaretype.c)
     list (APPEND NATIVE_SOURCES pal_networking_xsdk.c pal_unported_xsdk.c pal_xsdk.c)
-    # The console has threads, but no dlopen, mounts, processes, signals or users: WASI's stand-ins answer those.
+    # The console has threads and drives, but no dlopen, processes, signals or users: WASI's stand-ins answer those.
     list (APPEND NATIVE_SOURCES
         pal_dynamicload_wasi.c
-        pal_mount_wasi.c
+        pal_mount_xsdk.c
         pal_process_wasi.c
         pal_signal_wasi.c
         pal_threading.c

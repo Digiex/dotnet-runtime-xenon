@@ -45,7 +45,12 @@ namespace System.IO.Enumeration
             entry._fullPath = ReadOnlySpan<char>.Empty;
             entry._fileName = ReadOnlySpan<char>.Empty;
             entry._isDirectory = false;
+#if TARGET_XSDK
+            // The folder's listing has what lstat would say, as on Windows.
+            entry._status.InitializeCaches(directoryEntry.Status);
+#else
             entry._status.InvalidateCaches();
+#endif
 
             bool isDirectory = directoryEntry.InodeType == Interop.Sys.NodeType.DT_DIR;
             bool isSymlink   = directoryEntry.InodeType == Interop.Sys.NodeType.DT_LNK;

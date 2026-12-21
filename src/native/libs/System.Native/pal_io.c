@@ -30,6 +30,7 @@
 #endif
 #ifdef TARGET_XSDK
 #include "pal_xsdk.h"
+#include <xsdk/file.h>
 #endif
 #ifndef TARGET_XSDK // newlib has no iovec; without preadv/pwritev the fallback below reads one buffer at a time
 #include <sys/uio.h>
@@ -555,6 +556,15 @@ int32_t SystemNative_ReadDir(DIR* dir, DirectoryEntry* outputEntry)
     }
 
     ConvertDirent(entry, outputEntry);
+#ifdef TARGET_XSDK
+    // The listing has each entry's size and times, so managed code needn't ask for them one by one.
+    struct stat status;
+    if (xsdk_readdir_stat(dir, &status) != 0)
+    {
+        return errno;
+    }
+    ConvertFileStatus(&status, &outputEntry->Status);
+#endif
     return 0;
 }
 

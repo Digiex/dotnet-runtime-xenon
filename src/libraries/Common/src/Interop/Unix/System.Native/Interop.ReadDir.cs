@@ -29,6 +29,9 @@ internal static partial class Interop
             internal byte* Name;
             internal int NameLength;
             internal NodeType InodeType;
+#if TARGET_XSDK
+            internal FileStatus Status;
+#endif
 
             internal ReadOnlySpan<char> GetName(Span<char> buffer)
             {
