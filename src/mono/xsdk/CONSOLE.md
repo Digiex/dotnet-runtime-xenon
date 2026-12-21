@@ -1959,6 +1959,7 @@ their sizes and times. On the console it did none of these, so Silverdash used t
 | `DriveInfo.GetDrives` | `/hdd:/` fatx, Fixed, 1.34 of 1.99 TB free; `/usb0:/` fatw, Removable, 2.75 of 7.96 GB free |
 | a drive that isn't there | `DriveNotFoundException` |
 | a listed file, grown, then `Refresh` | the listing's 10 bytes, then 20 |
-| the hard disk's root, 25 entries | 29.3 ms with sizes; `FileInfo` one by one agrees on everything |
-| `/Device/Mass0`, 4 entries | 1.6 ms |
-| `/System??/SysCache0:`, 5 entries | 2.2 ms |
+| the hard disk's root, 25 entries | 29.0 ms with sizes, the first time; `FileInfo` one by one agrees on everything |
+| the same, warm | 3.7 ms with sizes from the listing; 21.4 ms with a `FileInfo` for each file |
+| `/Device/Mass0`, 4 entries; `/System??/SysCache0:`, 5 | agree; the smallest file of each reads whole |
+| `/Device/Harddisk0/SystemAuxPartition`, 1 folder | agrees |

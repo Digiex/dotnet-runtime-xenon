@@ -79,8 +79,27 @@ public static class Drives
                         (entry is FileInfo file && file.Length != ((FileInfo)asked).Length))
                         return $"{entry.Name}: {entry.Attributes}, {entry.LastWriteTimeUtc:o}, against {asked.Attributes}, {asked.LastWriteTimeUtc:o}";
                 }
-                Console.WriteLine("  {0} entries, {1} bytes in {2:f1} ms; and one by one after {3:f1} ms", entries.Length, bytes, listed,
-                    watch.Elapsed.TotalMilliseconds);
+                double checkedMs = watch.Elapsed.TotalMilliseconds - listed;
+                // Again, warm: the listing with sizes, then each entry asked for on its own.
+                watch.Restart();
+                long again = new DirectoryInfo(folder).GetFiles().Sum(f => f.Length);
+                double warmListed = watch.Elapsed.TotalMilliseconds;
+                watch.Restart();
+                long oneByOne = Directory.GetFiles(folder).Sum(f => new FileInfo(f).Length);
+                double warmAsked = watch.Elapsed.TotalMilliseconds;
+                Console.WriteLine("  {0} entries, {1} bytes in {2:f1} ms, checked one by one in {3:f1} ms; warm: {4:f1} ms, one by one {5:f1} ms",
+                    entries.Length, bytes, listed, checkedMs, warmListed, warmAsked);
+                if (again != bytes || oneByOne != bytes)
+                    return $"{bytes} bytes, then {again} and {oneByOne}";
+                // The smallest file there opens and reads to its end.
+                FileInfo smallest = entries.OfType<FileInfo>().Where(f => f.Length > 0).OrderBy(f => f.Length).FirstOrDefault();
+                if (smallest != null)
+                {
+                    byte[] read = File.ReadAllBytes(smallest.FullName);
+                    Console.WriteLine("  read {0}: {1} bytes", smallest.Name, read.Length);
+                    if (read.Length != smallest.Length)
+                        return $"{smallest.Name}: {read.Length} bytes read of {smallest.Length}";
+                }
                 return entries.Length > 0 ? null : "nothing in it";
             });
         }
