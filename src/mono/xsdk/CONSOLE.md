@@ -771,6 +771,20 @@ on a darkened box 16 pixels wider all round, without the counting dots; one of 1
 `xsdk_host_ni_missing(buffer, bytes)`, a third `"__Internal"` function, gives the files of `ni.txt` that didn't load at
 the start, a line each.
 
+**Loaded on a thread (2026-12-23).** The console checks every page of an image as it loads it: Silverdash's 20
+images, 13.4 MB, took 475-485 ms of `main`, after the splash. The host now starts a thread for them before the splash,
+on hardware thread 4, and `main` waits for it before it starts .NET. The thread takes 560-575 ms, and `main` gets to
+".NET initialized" 620 ms after it began instead of 720; launch to Silverdash's hub drawn went from 5.52 to 5.36 s on
+the devkit at 1080p (4 launches each, interleaved, the same DLLs).
+
+The two don't run at full speed side by side: with the images loading, the splash is up 610 ms after `main` instead
+of 230. A second version went further and was dropped. It started the thread after the splash, registered CoreLib's
+image and started .NET at once, and registered each other image from an assembly preload hook as its assembly came
+(waiting for it if need be; `mono_assembly_open`'s own assembly from `main`). .NET then started 350 ms after `main`,
+but its own start took 530 ms beside the loading instead of 250, and the first frame came 24 ms sooner (4218 against
+4242 ms from `main`, 4 launches each): not worth a hook and 150 lines. Which hardware thread loads matters little: with
+that version, 1 and 5 were about 60 ms ahead of 4 to the first frame and 2 was 200 behind (2 launches each).
+
 ### How the app ended: last-exit.txt (2026-12-16; linked, not yet run on a console)
 
 When the app ends other than by returning from Main or exiting with 0, `host.c` writes `game:\last-exit.txt` before it
