@@ -486,6 +486,56 @@ sgen_los_describe_recent (char *text, size_t text_size)
 	memset (los_recent, 0, sizeof (los_recent));
 }
 
+/* Every large object since the last reset, by class: what an app allocates that only a collection of everything frees. */
+#define LOS_TOTALS_COUNT 64
+static struct {
+	GCVTable vtable;
+	guint32 count;
+	guint64 bytes;
+} los_totals [LOS_TOTALS_COUNT];
+
+static void
+los_totals_add (GCVTable vtable, size_t size)
+{
+	int i;
+	for (i = 0; i < LOS_TOTALS_COUNT - 1; i++) {
+		if (los_totals [i].vtable == vtable || !los_totals [i].vtable)
+			break;
+	}
+	/* The last entry is every class past the table's. */
+	los_totals [i].vtable = vtable;
+	los_totals [i].count++;
+	los_totals [i].bytes += size;
+}
+
+/* "N x Class, B bytes" for each class, the most bytes first; reset starts the count again. Returns the bytes written. */
+size_t
+mono_xsdk_los_totals_describe (char *text, size_t text_size, int reset)
+{
+	size_t used = 0;
+	gboolean done [LOS_TOTALS_COUNT] = { FALSE };
+	if (text_size)
+		text [0] = 0;
+	for (int n = 0; n < LOS_TOTALS_COUNT; n++) {
+		int best = -1;
+		for (int i = 0; i < LOS_TOTALS_COUNT; i++) {
+			if (los_totals [i].count && !done [i] && (best < 0 || los_totals [i].bytes > los_totals [best].bytes))
+				best = i;
+		}
+		if (best < 0)
+			break;
+		done [best] = TRUE;
+		int wrote = snprintf (text + used, text_size - used, "%s%u x %s, %llu bytes", n ? "\n" : "", (unsigned)los_totals [best].count,
+			best == LOS_TOTALS_COUNT - 1 ? "other classes" : sgen_client_vtable_get_name (los_totals [best].vtable), (unsigned long long)los_totals [best].bytes);
+		if (wrote < 0 || (size_t)wrote >= text_size - used)
+			break;
+		used += wrote;
+	}
+	if (reset)
+		memset (los_totals, 0, sizeof (los_totals));
+	return used;
+}
+
 void*
 sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 {
@@ -493,6 +543,7 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 	void **vtslot;
 
 	los_recent_add (vtable, size);
+	los_totals_add (vtable, size);
 
 	g_assert (size > SGEN_MAX_SMALL_OBJ_SIZE);
 	g_assert ((size & 1) == 0);

@@ -83,6 +83,9 @@ crypto_define+=(-DHOST_JIT_POOL=$jit_pool)
 	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
 	-c "$root/src/mono/xsdk/tests/${TITLE:-link_check.c}" -o "$out/link_check.o"
 extra_objects=()
+# ALLOC_OWNERS=1: malloc and its kin pass through tests/alloc_owners.c, which counts each block against its callers
+# (CONSOLE.md, "Who holds the C heap"). A host for looking, not for shipping: 20 MB and a stack walk a block.
+if [ -n "${ALLOC_OWNERS:-}" ]; then EXTRA="${EXTRA:-} alloc_owners.c"; fi
 for file in ${EXTRA:-}; do
 	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -mstrict-align -Wa,-mregnames \
 		-I"$root/src/mono/xsdk/tests" -I"$xsdk/include" "${v4x_includes[@]}" -c "$root/src/mono/xsdk/tests/$file" -o "$out/extra_${file%.*}.o"
@@ -165,6 +168,9 @@ compression_libraries=("$out/libs/System.IO.Compression.Native/libSystem.IO.Comp
 # __wrap_mono_aot_assemblies).
 wrap=()
 if [ "${TITLE:-}" = host.c ]; then wrap=(-Wl,--wrap=mono_aot_assemblies); fi
+if [ -n "${ALLOC_OWNERS:-}" ]; then
+	for name in malloc calloc realloc memalign aligned_alloc posix_memalign free; do wrap+=(-Wl,--wrap=$name); done
+fi
 ldscript="$xsdk/src/xsdk.ld"
 if [ "${EH_FRAME:-}" != keep ]; then
 	ldscript="$out/xsdk.ld"

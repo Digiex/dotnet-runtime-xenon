@@ -2057,3 +2057,64 @@ marks cards for any address it stores a reference to, a stack's and a static's t
 Tried and left out: `GC.AddMemoryPressure`'s budget of 4 MB raised to 64 MB (the collections weren't its), and a
 nursery of 1 or 2 MB (its collections stop the title 7-10 or 12-20 ms instead of 20-35, but come 4 or 2 times as
 often and promote more: the first scroll was slower, 24 ms a frame against 19).
+
+## Who holds the C heap (2026-12-24)
+
+The C heap was sized in the round before (25 MB and 20 MB more in large blocks, with Silverdash at its hub) but not
+attributed. Three more aids, all off unless asked for:
+
+- **A host linked with `ALLOC_OWNERS=1`** (`link_check.sh`; `tests/alloc_owners.c`) has `malloc`, `calloc`,
+  `realloc`, `memalign`, `aligned_alloc`, `posix_memalign` and `free` pass through a counter (`-Wl,--wrap`), which
+  charges each block to the calls it was asked from, eight return addresses up the stack's back chain.
+  `xsdk_host_alloc_owners` (`[DllImport("__Internal")] static extern int xsdk_host_alloc_owners()`) writes them to
+  `game:\alloc-owners.txt`, a line an owner: live bytes, live blocks, the most it held, and the blocks and KB it ever
+  asked for. `alloc_owners.py OWNERS link_check.map [nm -n output]` names them and sums them by library; `--churn`
+  sorts by the bytes ever asked for instead. It costs 20 MB and a stack walk a block (a start is 1.5 s slower), so no
+  other host has it, and `xsdk_host_alloc_owners` returns -1 there. Blocks the C library asks for itself (a `FILE`'s
+  buffer) aren't counted.
+- **`xsdk_host_large_objects(byte[] text, int size, int reset)`** gives the large objects allocated since the last
+  reset, a line a class with its count and bytes: what to look at between two points of a session (before and after a
+  scroll) rather than at a collection.
+- **`env:XSDK_LOAD_TRACE=1`** prints each assembly's load with the managed calls it came from ("no managed code" for
+  the host's own loads and the resolve-ahead thread's).
+
+What they showed, Silverdash at its hub (44.1 MB live in 91 500 blocks):
+
+| | live |
+|---|---|
+| the assemblies' files, read whole (`mono_xsdk_file_map`): 53 of them | 21.9 MB |
+| the runtime's data about classes and methods (mempools, hash tables, vtables) | 18.8 MB |
+| of which interface offsets and bitmaps (`mono_class_setup_interface_offsets_internal`) | 3.8 MB |
+| of which generic instances made | 1.9 MB |
+| of which the AOT images' tables (`load_aot_module`, `find_aot_method_in_amodule`) | 2.7 MB |
+| Skia | 2.6 MB |
+| vulkan4xenon | 0.6 MB |
+| everything else (xsdk, HarfBuzz, System.Native, the host) | 0.1 MB |
+
+After a tour of the app's pages Skia holds 14.6 MB and the runtime 43.3 MB, of 59.8 MB.
+
+So the 20 MB "in large blocks" is the assemblies: a file can't be mapped on the console, so an assembly is read into
+a block of its size and stays there, CoreLib's 4.9 MB first. Nothing in a package is trimmed (an app's plug-ins may
+call anything), so the files are their full size.
+
+**Tried: assemblies loaded at their first use, and left out.** An AOT image's load loads every assembly the image
+refers to (`load_aot_module`), only to compare its MVID with the one the image was compiled against, and Silverdash's
+image refers to SharpCompress (2.5 MB), System.Private.Xml (3.1 MB), System.Security.Cryptography (1.0 MB) and others
+it doesn't use at its hub. Mono has an option that skips this (`--aot-lazy-assembly-load`); with it, a check of the
+MVID read from the file's headers (five short reads) in place of the load, and the resolve-ahead thread kept from
+loading through `load_image`, the hub had 50-51 assemblies loaded instead of 53, no more memory free, and a start
+0.1 s slower. The same assemblies load anyway: a class's fields and a method's signature name their types by type
+reference, and resolving one loads its assembly, on the app's thread as it sets a class up and on the resolve-ahead
+thread as it decodes a method's patches. Refusing those loads on the thread would leave classes marked as failed for
+good. Taken out again; what remains to try is trimming the IL the images make unreachable, which no tool does for a
+profile-only image.
+
+The churn is where it was expected: the resolve-ahead thread's mempools (50 MB asked for and freed over a start, a
+megabyte at a time) and Skia's draw operations (35 MB of `operator new` in `drawGlyphRunList` and `addDrawOp` over a
+tour, freed each frame). Neither holds memory.
+
+**The JIT pool** of an ADK app is 8 MB of its image. Silverdash uses 0.6-0.7 MB of it by its hub, 1.0-1.3 MB after a
+tour of its pages, and 1.5-1.9 MB after the tour and its six test suites, the plug-in suite's JIT-compiled plug-ins
+included (61 runs' `JIT pool` lines). A 4 MB pool would free 4 MB and leave twice the most ever used; a full pool
+ends the app, and a plug-in without native images is compiled into it whole, so a dashboard that loads strangers'
+plug-ins keeps the 8.

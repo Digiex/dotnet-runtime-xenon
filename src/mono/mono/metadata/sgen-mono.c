@@ -1094,6 +1094,7 @@ mono_gc_alloc_pinned_vector (MonoVTable *vtable, size_t size, uintptr_t max_leng
 }
 
 #include <mono/metadata/debug-helpers.h>
+#include <mono/metadata/assembly-internals.h>
 /*
  * Who allocates arrays of one size (mono_xsdk_trace_alloc_size, bytes with the header; xsdk's host sets it from
  * env:XSDK_ALLOC_TRACE): the managed frames above each allocation, counted by stack. For finding what fills the large
@@ -1101,7 +1102,7 @@ mono_gc_alloc_pinned_vector (MonoVTable *vtable, size_t size, uintptr_t max_leng
  */
 size_t mono_xsdk_trace_alloc_size;
 #define TRACE_STACKS 96
-#define TRACE_DEPTH 6
+#define TRACE_DEPTH 10
 static struct {
 	MonoMethod *methods [TRACE_DEPTH];
 	gint32 count;
@@ -1155,6 +1156,33 @@ mono_xsdk_trace_alloc_describe (int index, int *count)
 		g_free (name);
 	}
 	return g_string_free (text, FALSE);
+}
+
+/*
+ * mono_xsdk_trace_loads: each assembly's load from here on is printed with the managed calls it came from. An assembly
+ * stays in memory whole once loaded, so one loaded for a method nobody has called yet is memory for nothing.
+ */
+static void
+trace_load_hook (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer user_data, MonoError *error)
+{
+	TraceWalk walk;
+	memset (&walk, 0, sizeof (walk));
+	if (mono_thread_internal_current ())
+		mono_get_eh_callbacks ()->mono_walk_stack_with_ctx (trace_walk_frame, NULL, MONO_UNWIND_NONE, &walk);
+	GString *text = g_string_new ("");
+	for (int i = 0; i < TRACE_DEPTH && walk.methods [i]; i++) {
+		char *name = mono_method_full_name (walk.methods [i], TRUE);
+		g_string_append_printf (text, "%s%s", i ? " < " : "", name);
+		g_free (name);
+	}
+	printf ("load: %s from %s\n", assembly->aname.name, text->len ? text->str : "no managed code");
+	g_string_free (text, TRUE);
+}
+
+void
+mono_xsdk_trace_loads (void)
+{
+	mono_install_assembly_load_hook_v2 (trace_load_hook, NULL, TRUE);
 }
 
 MonoArray*

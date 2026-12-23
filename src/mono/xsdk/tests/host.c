@@ -912,6 +912,27 @@ static int host_memory(long long *values, int count)
 	return total;
 }
 
+// A host linked with ALLOC_OWNERS=1 writes who holds the C heap to game:/alloc-owners.txt (alloc_owners.c); returns
+// how many owners, or -1 from any other host.
+extern int xsdk_alloc_owners_write(const char *path) __attribute__((weak));
+extern void mono_xsdk_trace_loads(void) __attribute__((weak));
+
+static int host_alloc_owners(void)
+{
+	return xsdk_alloc_owners_write ? xsdk_alloc_owners_write("/game:/alloc-owners.txt") : -1;
+}
+
+// The large objects allocated since the last reset, a line a class, the most bytes first: what only a collection of
+// everything frees. Returns the bytes written, or -1 from a runtime without the count.
+extern size_t mono_xsdk_los_totals_describe(char *text, size_t text_size, int reset) __attribute__((weak));
+
+static int host_large_objects(char *buffer, int buffer_bytes, int reset)
+{
+	if (!mono_xsdk_los_totals_describe || !buffer || buffer_bytes <= 0)
+		return -1;
+	return (int)mono_xsdk_los_totals_describe(buffer, (size_t)buffer_bytes, reset);
+}
+
 // The files of ni.txt that didn't load, a line each, into buffer; returns the bytes the whole list takes with its zero,
 // or -1 from a runtime built without AOT, which has no images and no compiler.
 static int host_ni_missing(char *buffer, int buffer_bytes)
@@ -1298,6 +1319,8 @@ int main(void)
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_load", (void *)host_ni_load) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_missing", (void *)host_ni_missing) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_memory", (void *)host_memory) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_alloc_owners", (void *)host_alloc_owners) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_large_objects", (void *)host_large_objects) != 0 ||
 		register_natives() != 0 || mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
 		return 1;
@@ -1324,6 +1347,9 @@ int main(void)
 		printf("host: the JIT didn't start\n");
 		return 1;
 	}
+	// env:XSDK_LOAD_TRACE=1: each assembly's load from here on, with the managed calls it came from.
+	if (mono_xsdk_trace_loads && getenv("XSDK_LOAD_TRACE"))
+		mono_xsdk_trace_loads();
 	if (&mono_xsdk_trace_alloc_size && getenv("XSDK_ALLOC_TRACE"))
 		mono_xsdk_trace_alloc_size = (size_t)atoi(getenv("XSDK_ALLOC_TRACE"));
 	start_resolve_ahead();
