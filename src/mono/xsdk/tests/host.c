@@ -686,7 +686,8 @@ static void start_resolve_ahead(void)
 	char line[128];
 	pthread_attr_t attributes;
 	const char *setting = getenv("XSDK_AOT_AHEAD");
-	if (xsdk_aot_modules || !mono_aot_resolve_ahead || (setting && atoi(setting) == 0))
+	// Only beside an app's start: a compile run or a job (no loader thread) has Mono's compiler working instead.
+	if (!ni_loader_started || !mono_aot_resolve_ahead || (setting && atoi(setting) == 0))
 		return;
 	FILE *list = fopen(BASE "ahead.txt", "r");
 	if (!list)
