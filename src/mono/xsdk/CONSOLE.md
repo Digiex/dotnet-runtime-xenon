@@ -785,6 +785,36 @@ but its own start took 530 ms beside the loading instead of 250, and the first f
 4242 ms from `main`, 4 launches each): not worth a hook and 150 lines. Which hardware thread loads matters little: with
 that version, 1 and 5 were about 60 ms ahead of 4 to the first frame and 2 was 200 behind (2 launches each).
 
+**Resolved ahead (2026-12-23).** A method of an image reaches classes, vtables, strings and trampolines through its
+image's table, and each slot is filled when the method that uses it is first called (`init_method`). On Silverdash's
+start that was most of `main`'s time: sampled over XBDM, over half of it was in the runtime's metadata code, not in
+managed code. The host now has a thread do it first, on hardware thread 4, while `main` starts the app:
+`mono_aot_resolve_ahead` (aot-runtime.c) goes through an image's methods that aren't loaded yet and resolves their
+patches, and the method's own load then finds the slots filled. It leaves to the load what must happen at the call:
+the class's static constructor, static field addresses (whose resolving runs one), P/Invoke lookups and `ldtoken`s.
+`game:\ahead.txt` names the assemblies in order, a line each; without the file nothing is resolved ahead, and
+`env:XSDK_AOT_AHEAD=0` in app.txt turns it off. It's for images made from a profile, whose methods are the ones the
+app runs: HubApp's whole-assembly images hold 80 000 methods, and resolving them all would load classes the app
+never uses. Xbox360ADK's build writes the file for profile builds.
+
+Silverdash on the devkit, `main` to the first frame presented, no debug server, launches in turn (640x480 output):
+
+| | first frame |
+|---|---|
+| before | 3.49, 3.58, 3.66 s |
+| the thread, CoreLib first then ni.txt's order | 3.21, 3.23 s |
+| the thread, the app's assembly first and CoreLib last | 3.12, 3.13 s |
+| the same with xsdk's locks trying before they wait (xsdk f4c45a7) | 2.98, 2.99, 2.98 s |
+| xsdk's locks alone, no thread | 3.38, 3.39 s |
+
+The thread resolves 14 100 methods in 1.2-1.7 s. It and `main` share the runtime's locks and `malloc`'s, so `main`
+is slower while it runs (`XboxApp.Run` to the hub made: 1.05 s before, 1.02 s after, with the thread working beside
+it and much already resolved) and faster after (the hub made to the first frame: 1.31-1.46 s before, 0.71-0.72 s
+after). That
+is why the order matters, and why the locks do: a lock that went straight to the kernel's wait cost the thread and
+`main` two thread switches each time they met. Two or three threads sharing the images were slower than one (3.31-
+3.42 s without the lock change, 2.90-2.99 s with it against 2.93-2.95 s for one).
+
 ### How the app ended: last-exit.txt (2026-12-16; linked, not yet run on a console)
 
 When the app ends other than by returning from Main or exiting with 0, `host.c` writes `game:\last-exit.txt` before it

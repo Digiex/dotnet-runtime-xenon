@@ -258,6 +258,9 @@ compute_llvm_code_range (MonoAotModule *amodule, guint8 **code_start, guint8 **c
 static gboolean
 init_method (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMethod *method, MonoClass *init_class, MonoError *error);
 
+static gboolean
+init_method_ext (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMethod *method, MonoClass *init_class, gboolean ahead, MonoError *error);
+
 static MonoJumpInfo*
 decode_patches (MonoAotModule *amodule, MonoMemPool *mp, int n_patches, gboolean llvm, guint32 *got_offsets);
 
@@ -4777,6 +4780,19 @@ mono_aot_find_method_index (MonoMethod *method)
 static gboolean
 init_method (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMethod *method, MonoClass *init_class, MonoError *error)
 {
+	return init_method_ext (amodule, info, method_index, method, init_class, FALSE, error);
+}
+
+/*
+ * init_method_ext:
+ *
+ *   init_method (), or with AHEAD its patches alone, resolved before the method's first call on a thread other than
+ * the caller's (mono_aot_resolve_ahead ()): the class's cctor is left to the load, and so are the patches whose
+ * resolving runs managed code or reads what the caller's thread set up, whose GOT slots stay empty for it.
+ */
+static gboolean
+init_method_ext (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMethod *method, MonoClass *init_class, gboolean ahead, MonoError *error)
+{
 	MonoMemPool *mp;
 	MonoClass *klass_to_run_ctor = NULL;
 	gboolean from_plt = method == NULL;
@@ -4867,6 +4883,8 @@ init_method (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMe
 			LOAD_ACQUIRE_FENCE;
 
 			if (ji_type == MONO_PATCH_INFO_NONE) {
+			} else if (ahead && (ji_type == MONO_PATCH_INFO_SFLDA || ji_type == MONO_PATCH_INFO_ICALL_ADDR || ji_type == MONO_PATCH_INFO_ICALL_ADDR_CALL || ji_type == MONO_PATCH_INFO_LDTOKEN)) {
+				/* A cctor to run, a pinvoke to look up, or a token whose failure asserts: the load's */
 			} else if (!got [got_slots [pindex]] || ji_type == MONO_PATCH_INFO_SFLDA) {
 				/* In llvm-only made, we might encounter shared methods */
 				if (mono_llvm_only && ji_type == MONO_PATCH_INFO_METHOD && mono_method_check_context_used (ji->data.method)) {
@@ -4917,6 +4935,8 @@ init_method (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMe
 
 	gboolean inited_ok;
 	inited_ok = TRUE;
+	if (ahead)
+		return TRUE;
 	if (init_class) {
 		MonoVTable *vt = mono_class_vtable_checked (init_class, error);
 		if (!is_ok (error))
@@ -5242,6 +5262,41 @@ mono_aot_get_method (MonoMethod *method, MonoError *error)
  * Same as mono_aot_get_method, but we try to avoid loading any metadata from the
  * method.
  */
+/*
+ * mono_aot_resolve_ahead:
+ *
+ *   Resolve the patches of the methods of ASSEMBLY's AOT image which are still to be loaded: the classes, vtables,
+ * strings and trampolines their code reaches through the GOT. A method's load then finds its slots filled. Meant for
+ * an attached thread with a core to itself while another starts the app: a profile-only image's methods are the
+ * ones the app runs. Stops once *STOP is set. Returns the number of methods gone through.
+ */
+int
+mono_aot_resolve_ahead (MonoAssembly *assembly, volatile int *stop)
+{
+	MonoAotModule *amodule = assembly->image->aot_module;
+	int count = 0;
+
+	if (!amodule || amodule == AOT_MODULE_NOT_FOUND || amodule->out_of_date || amodule->info.llvm_get_method)
+		return 0;
+
+	for (guint32 i = 0; i < amodule->info.nmethods && !(stop && *stop); ++i) {
+		guint32 *loaded = amodule->methods_loaded;
+
+		if (amodule->methods [i] == GINT_TO_POINTER (-1))
+			continue;
+		if (loaded && ((loaded [i / 32] >> (i % 32)) & 0x1))
+			continue;
+
+		ERROR_DECL (error);
+		MONO_ENTER_GC_UNSAFE;
+		init_method_ext (amodule, NULL, i, NULL, NULL, TRUE, error);
+		MONO_EXIT_GC_UNSAFE;
+		mono_error_cleanup (error);
+		count++;
+	}
+	return count;
+}
+
 gpointer
 mono_aot_get_method_from_token (MonoImage *image, guint32 token, MonoError *error)
 {

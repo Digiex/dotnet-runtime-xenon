@@ -21,6 +21,7 @@
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/image.h>
 #include <mono/metadata/profiler.h>
+#include <mono/metadata/threads.h>
 #include <xsdk/gpu.h>
 #include <xsdk/jit.h>
 #include <xsdk/kernel.h>
@@ -636,6 +637,82 @@ static void finish_ni_loader(void)
 		load_ni_dlls();
 }
 
+// The images' methods resolved ahead of their first calls, on a core of their own while main starts the app: what a
+// method's code reaches through its image's table (classes, vtables, strings, trampolines) is otherwise found at its
+// first call, on main, which was most of a start (Silverdash's first frame: 3.5 s after main without, 3.0 s with).
+// Static constructors and P/Invoke lookups stay with the calls (mono_aot_resolve_ahead in the runtime's
+// aot-runtime.c). game:\ahead.txt names the assemblies, a line each, in the order to go through them; without one
+// nothing is resolved ahead. It's for images made from a profile, whose methods are the ones the app runs: every
+// method of a whole assembly's image would bring in classes the app never uses. Xbox360ADK's build writes it for
+// those, the app's own assembly first and CoreLib last: the thread and main wait on each other's locks, and main has
+// gone through most of CoreLib itself by the time the thread would. "env:XSDK_AOT_AHEAD=0" in app.txt leaves the
+// thread out. One thread: two or three were slower.
+#define AHEAD_HARDWARE_THREAD 4
+#define AHEAD_STACK_BYTES (1024 * 1024)
+#define AHEAD_MAX_ASSEMBLIES 128
+#define AHEAD_NAME_BYTES 96
+#pragma weak mono_aot_resolve_ahead
+int mono_aot_resolve_ahead(MonoAssembly *assembly, volatile int *stop);
+static pthread_t ahead_thread;
+static int ahead_started;
+static volatile int ahead_stop;
+static char ahead_names[AHEAD_MAX_ASSEMBLIES][AHEAD_NAME_BYTES];
+static int ahead_count;
+
+static void *ahead_main(void *unused)
+{
+	(void)unused;
+	(void)xsdk_thread_move(AHEAD_HARDWARE_THREAD);
+	const unsigned long long began = host_ms();
+	MonoThread *thread = mono_thread_attach(mono_get_root_domain());
+	int methods = 0;
+	for (int i = 0; i < ahead_count && !ahead_stop; i++) {
+		MonoImageOpenStatus status;
+		MonoAssemblyName *name = mono_assembly_name_new(ahead_names[i]);
+		if (!name)
+			continue;
+		MonoAssembly *assembly = mono_assembly_load(name, NULL, &status);
+		mono_assembly_name_free(name);
+		if (assembly)
+			methods += mono_aot_resolve_ahead(assembly, &ahead_stop);
+	}
+	mono_thread_detach(thread);
+	printf("host: %d methods of the images resolved ahead in %llu ms\n", methods, host_ms() - began);
+	return NULL;
+}
+
+static void start_resolve_ahead(void)
+{
+	char line[128];
+	pthread_attr_t attributes;
+	const char *setting = getenv("XSDK_AOT_AHEAD");
+	if (xsdk_aot_modules || !mono_aot_resolve_ahead || (setting && atoi(setting) == 0))
+		return;
+	FILE *list = fopen(BASE "ahead.txt", "r");
+	if (!list)
+		return;
+	while (ahead_count < AHEAD_MAX_ASSEMBLIES && fgets(line, sizeof line, list)) {
+		line[strcspn(line, " \r\n")] = 0;
+		if (line[0] && strlen(line) < AHEAD_NAME_BYTES)
+			strcpy(ahead_names[ahead_count++], line);
+	}
+	fclose(list);
+	if (!ahead_count)
+		return;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, AHEAD_STACK_BYTES);
+	ahead_started = pthread_create(&ahead_thread, &attributes, ahead_main, NULL) == 0;
+	pthread_attr_destroy(&attributes);
+}
+
+static void finish_resolve_ahead(void)
+{
+	ahead_stop = 1;
+	if (ahead_started)
+		pthread_join(ahead_thread, NULL);
+	ahead_started = 0;
+}
+
 // The app's own .ni.dll images, for the assemblies it gets after it was built (plugins), compiled on the console by the
 // title itself: Xbox360ADK's Adk360.NativeImages writes game:\aot\job.txt and starts the title again, which then runs the
 // job in place of the app. The file goes first, so a job that crashes isn't run again; what it prints goes to aot\job.log
@@ -1180,6 +1257,7 @@ int main(void)
 		printf("host: the JIT didn't start\n");
 		return 1;
 	}
+	start_resolve_ahead();
 	assembly = mono_assembly_open(argv[0], NULL);
 	if (!assembly) {
 		printf("host: can't open %s\n", argv[0]);
@@ -1190,6 +1268,7 @@ int main(void)
 	fflush(stdout);
 	status = mono_jit_exec(domain, assembly, argc, argv);
 	main_returned = 1;
+	finish_resolve_ahead();
 	if (passed_count || failed_count) {
 		// r2 is the small-data pointer xsdk keeps for C, and r13 the kernel's processor block: managed code and the
 		// runtime's trampolines must leave both alone.
