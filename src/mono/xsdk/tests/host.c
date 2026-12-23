@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -706,6 +707,52 @@ static void start_resolve_ahead(void)
 	pthread_attr_destroy(&attributes);
 }
 
+// env:XSDK_GC_LOG=1: the collections of the run (the last 256), listed as the app returns: what asked for each,
+// its generation (0 the nursery, 1 everything, 2 a concurrent one finished), how long it stopped the title, and the
+// heap and its large objects after it.
+extern int mono_gc_collection_history(int index, const char **reason, int *generation, int *microseconds, int *heap_kb,
+									  int *los_kb, long long *when_100ns) __attribute__((weak));
+extern const char *mono_gc_collection_history_large(int index) __attribute__((weak));
+extern const char *mono_mem_account_bytes(int type, size_t *bytes) __attribute__((weak));
+
+extern size_t mono_xsdk_trace_alloc_size __attribute__((weak));
+extern char *mono_xsdk_trace_alloc_describe(int index, int *count) __attribute__((weak));
+
+static void print_collections(void)
+{
+	int stack_count;
+	char *stack;
+	for (int i = 0; mono_xsdk_trace_alloc_describe && (stack = mono_xsdk_trace_alloc_describe(i, &stack_count)); i++)
+		printf("host: %d arrays from %s\n", stack_count, stack);
+	const char *reason;
+	int generation, microseconds, heap_kb, los_kb;
+	long long when, first = 0;
+	if (!getenv("XSDK_GC_LOG") || !mono_gc_collection_history)
+		return;
+	// What the runtime holds from the system, by use, and the C heap.
+	size_t bytes;
+	const char *use;
+	for (int i = 0; mono_mem_account_bytes && (use = mono_mem_account_bytes(i, &bytes)); i++) {
+		if (bytes)
+			printf("host: memory: %u KB for the runtime's %s\n", (unsigned)(bytes >> 10), use);
+	}
+	struct mallinfo heap = mallinfo();
+	printf("host: memory: C heap %u KB, %u KB of it free, and %u KB in %u blocks mapped apart\n", (unsigned)heap.arena >> 10,
+		   (unsigned)heap.fordblks >> 10, (unsigned)heap.hblkhd >> 10, (unsigned)heap.hblks);
+	for (int i = 0; mono_gc_collection_history(i, &reason, &generation, &microseconds, &heap_kb, &los_kb, &when); i++) {
+		if (i == 0)
+			first = when;
+		long long of_day = when / 10000 % 86400000;
+		printf("host: collection %d at +%lld ms (%02d:%02d:%02d.%03d): generation %d, %s, %d.%d ms, heap %d KB, large "
+			   "objects %d KB\n",
+			   i, (when - first) / 10000, (int)(of_day / 3600000), (int)(of_day / 60000 % 60), (int)(of_day / 1000 % 60),
+			   (int)(of_day % 1000), generation, reason ? reason : "?", microseconds / 1000, microseconds % 1000 / 100,
+			   heap_kb, los_kb);
+		if (mono_gc_collection_history_large && mono_gc_collection_history_large(i)[0])
+			printf("host: collection %d's large objects: %s\n", i, mono_gc_collection_history_large(i));
+	}
+}
+
 static void finish_resolve_ahead(void)
 {
 	ahead_stop = 1;
@@ -845,6 +892,24 @@ static int host_restart(void)
 static int host_ni_load(const char *path)
 {
 	return load_ni_dll(path);
+}
+
+// What the title's memory is in, in bytes, for an app's own diagnostics: the C heap's size (what malloc has taken from
+// the system through sbrk), what of it is in use and what is free inside it, then the collector's heap and what of it
+// is in use, then the C heap's blocks of 256 KB and more, which xsdk's malloc maps one by one outside that heap.
+// Returns how many values there are; fills as many as fit.
+extern int64_t mono_gc_get_heap_size(void);
+extern int64_t mono_gc_get_used_size(void);
+
+static int host_memory(long long *values, int count)
+{
+	struct mallinfo heap = mallinfo();
+	long long all[] = {(unsigned)heap.arena, (unsigned)heap.uordblks, (unsigned)heap.fordblks, mono_gc_get_heap_size(),
+					   mono_gc_get_used_size(),	(unsigned)heap.hblkhd};
+	int total = (int)(sizeof all / sizeof all[0]);
+	for (int i = 0; i < total && i < count; i++)
+		values[i] = all[i];
+	return total;
 }
 
 // The files of ni.txt that didn't load, a line each, into buffer; returns the bytes the whole list takes with its zero,
@@ -1232,6 +1297,7 @@ int main(void)
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_restart", (void *)host_restart) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_load", (void *)host_ni_load) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_missing", (void *)host_ni_missing) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_memory", (void *)host_memory) != 0 ||
 		register_natives() != 0 || mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
 		return 1;
@@ -1258,6 +1324,8 @@ int main(void)
 		printf("host: the JIT didn't start\n");
 		return 1;
 	}
+	if (&mono_xsdk_trace_alloc_size && getenv("XSDK_ALLOC_TRACE"))
+		mono_xsdk_trace_alloc_size = (size_t)atoi(getenv("XSDK_ALLOC_TRACE"));
 	start_resolve_ahead();
 	assembly = mono_assembly_open(argv[0], NULL);
 	if (!assembly) {
@@ -1270,6 +1338,7 @@ int main(void)
 	status = mono_jit_exec(domain, assembly, argc, argv);
 	main_returned = 1;
 	finish_resolve_ahead();
+	print_collections();
 	if (passed_count || failed_count) {
 		// r2 is the small-data pointer xsdk keeps for C, and r13 the kernel's processor block: managed code and the
 		// runtime's trampolines must leave both alone.

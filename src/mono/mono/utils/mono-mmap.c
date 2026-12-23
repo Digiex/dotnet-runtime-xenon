@@ -91,6 +91,16 @@ mono_valloc_can_alloc (size_t size)
 	return TRUE;
 }
 
+/* The bytes mono_valloc holds for one kind of use and the kind's name, or NULL past the last kind: for a host's own count. */
+const char*
+mono_mem_account_bytes (int type, size_t *bytes)
+{
+	if (type < 0 || type >= MONO_MEM_ACCOUNT_MAX)
+		return NULL;
+	*bytes = allocation_count [type];
+	return mono_mem_account_type_name ((MonoMemAccountType)type);
+}
+
 const char*
 mono_mem_account_type_name (MonoMemAccountType type)
 {

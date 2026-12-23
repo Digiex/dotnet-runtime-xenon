@@ -2617,6 +2617,48 @@ sgen_ensure_free_space (size_t size, int generation)
 }
 
 /*
+ * The last collections, for a host to print (xsdk's host with env:XSDK_GC_LOG): what asked for each, how long the
+ * world was stopped for it, and the heap after it.
+ */
+#define SGEN_HISTORY_COUNT 256
+typedef struct {
+	const char *reason;
+	gint64 when;
+	guint32 microseconds, heap_kb, los_kb;
+	gint8 generation, finished_concurrent;
+	char large [200];
+} SgenHistoryEntry;
+void sgen_los_describe_recent (char *text, size_t text_size);
+static SgenHistoryEntry sgen_history [SGEN_HISTORY_COUNT];
+static guint32 sgen_history_count;
+
+int
+mono_gc_collection_history (int index, const char **reason, int *generation, int *microseconds, int *heap_kb, int *los_kb, gint64 *when_100ns)
+{
+	guint32 first = sgen_history_count > SGEN_HISTORY_COUNT ? sgen_history_count - SGEN_HISTORY_COUNT : 0;
+	if (index < 0 || first + (guint32)index >= sgen_history_count)
+		return 0;
+	SgenHistoryEntry *entry = &sgen_history [(first + index) % SGEN_HISTORY_COUNT];
+	*reason = entry->reason;
+	*generation = entry->finished_concurrent ? 2 : entry->generation;
+	*microseconds = (int)entry->microseconds;
+	*heap_kb = (int)entry->heap_kb;
+	*los_kb = (int)entry->los_kb;
+	*when_100ns = entry->when;
+	return 1;
+}
+
+/* The large objects allocated before that collection since the major one before it, the most bytes first. */
+const char *
+mono_gc_collection_history_large (int index)
+{
+	guint32 first = sgen_history_count > SGEN_HISTORY_COUNT ? sgen_history_count - SGEN_HISTORY_COUNT : 0;
+	if (index < 0 || first + (guint32)index >= sgen_history_count)
+		return "";
+	return sgen_history [(first + index) % SGEN_HISTORY_COUNT].large;
+}
+
+/*
  * LOCKING: Assumes the GC lock is held.
  */
 static void
@@ -2708,6 +2750,20 @@ sgen_perform_collection_inner (size_t requested_size, int generation_to_collect,
 	timestamp_last_start = timestamp_last_end;
 
 	time_max = MAX (time_max, time_last);
+
+	{
+		SgenHistoryEntry *entry = &sgen_history [sgen_history_count++ % SGEN_HISTORY_COUNT];
+		entry->reason = overflow_reason ? overflow_reason : reason;
+		entry->when = timestamp_last_end;
+		entry->microseconds = (guint32)(time_last / 10);
+		entry->heap_kb = (guint32)(sgen_gc_get_total_heap_allocation () >> 10);
+		entry->los_kb = (guint32)(sgen_los_memory_usage >> 10);
+		entry->generation = (gint8)generation_to_collect;
+		entry->finished_concurrent = (gint8)finish_concurrent;
+		entry->large [0] = 0;
+		if (generation_to_collect == GENERATION_OLD && !finish_concurrent)
+			sgen_los_describe_recent (entry->large, sizeof (entry->large));
+	}
 
 	if (stw)
 		sgen_restart_world (oldest_generation_collected, forced_serial || !sgen_major_collector.is_concurrent);

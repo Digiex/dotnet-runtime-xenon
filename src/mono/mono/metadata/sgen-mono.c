@@ -1093,11 +1093,78 @@ mono_gc_alloc_pinned_vector (MonoVTable *vtable, size_t size, uintptr_t max_leng
 	return arr;
 }
 
+#include <mono/metadata/debug-helpers.h>
+/*
+ * Who allocates arrays of one size (mono_xsdk_trace_alloc_size, bytes with the header; xsdk's host sets it from
+ * env:XSDK_ALLOC_TRACE): the managed frames above each allocation, counted by stack. For finding what fills the large
+ * object space, whose sizes the collection history gives.
+ */
+size_t mono_xsdk_trace_alloc_size;
+#define TRACE_STACKS 96
+#define TRACE_DEPTH 6
+static struct {
+	MonoMethod *methods [TRACE_DEPTH];
+	gint32 count;
+} trace_stacks [TRACE_STACKS];
+static gint32 trace_busy;
+
+typedef struct {
+	MonoMethod *methods [TRACE_DEPTH];
+	int depth;
+} TraceWalk;
+
+static gboolean
+trace_walk_frame (MonoStackFrameInfo *frame, MonoContext *ctx, gpointer data)
+{
+	TraceWalk *walk = (TraceWalk *)data;
+	if (frame->type != FRAME_TYPE_MANAGED || !frame->method)
+		return FALSE;
+	walk->methods [walk->depth++] = frame->method;
+	return walk->depth == TRACE_DEPTH;
+}
+
+static void
+trace_alloc_stack (void)
+{
+	TraceWalk walk;
+	memset (&walk, 0, sizeof (walk));
+	mono_get_eh_callbacks ()->mono_walk_stack_with_ctx (trace_walk_frame, NULL, MONO_UNWIND_NONE, &walk);
+	while (mono_atomic_cas_i32 (&trace_busy, 1, 0) != 0)
+		;
+	for (int i = 0; i < TRACE_STACKS; i++) {
+		if (!trace_stacks [i].count)
+			memcpy (trace_stacks [i].methods, walk.methods, sizeof (walk.methods));
+		if (!memcmp (trace_stacks [i].methods, walk.methods, sizeof (walk.methods))) {
+			trace_stacks [i].count++;
+			break;
+		}
+	}
+	mono_atomic_store_i32 (&trace_busy, 0);
+}
+
+char *
+mono_xsdk_trace_alloc_describe (int index, int *count)
+{
+	if (index < 0 || index >= TRACE_STACKS || !trace_stacks [index].count)
+		return NULL;
+	GString *text = g_string_new ("");
+	*count = trace_stacks [index].count;
+	for (int i = 0; i < TRACE_DEPTH && trace_stacks [index].methods [i]; i++) {
+		char *name = mono_method_full_name (trace_stacks [index].methods [i], TRUE);
+		g_string_append_printf (text, "%s%s", i ? " < " : "", name);
+		g_free (name);
+	}
+	return g_string_free (text, FALSE);
+}
+
 MonoArray*
 mono_gc_alloc_vector (MonoVTable *vtable, size_t size, uintptr_t max_length)
 {
 	MonoArray *arr;
 	TLAB_ACCESS_INIT;
+
+	if (G_UNLIKELY (mono_xsdk_trace_alloc_size && size == mono_xsdk_trace_alloc_size))
+		trace_alloc_stack ();
 
 	if (!SGEN_CAN_ALIGN_UP (size))
 		return NULL;

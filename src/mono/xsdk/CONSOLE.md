@@ -2008,3 +2008,52 @@ their sizes and times. On the console it did none of these, so Silverdash used t
 | the same, warm | 3.7 ms with sizes from the listing; 21.4 ms with a `FileInfo` for each file |
 | `/Device/Mass0`, 4 entries; `/System??/SysCache0:`, 5 | agree; the smallest file of each reads whole |
 | `/Device/Harddisk0/SystemAuxPartition`, 1 folder | agrees |
+
+## Collections listed, and who fills the large object space (2026-12-23)
+
+Three aids in `host.c`, off unless asked for, that found why Silverdash's first scroll of a shelf ran at 29 ms a frame
+instead of 19 (Silverdash's AVALONIA.md, "A third round"):
+
+- **`env:XSDK_GC_LOG=1`** in app.txt lists the run's collections (the last 256) as the app returns from `Main`, from a
+  history the collector keeps (`mono_gc_collection_history`, sgen-gc.c): when, the generation (0 the nursery, 1
+  everything, 2 a concurrent collection being finished), what asked for it, how long the title was stopped, and the
+  heap and its large objects after it. A collection of everything also names the large objects allocated since the
+  one before, by class and size, the most bytes first (`sgen_los_describe_recent`, sgen-los.c). It then lists what
+  the runtime holds from the system by use (`mono_mem_account_bytes`) and the C heap.
+
+  ```
+  host: collection 14 at +5855 ms (19:22:31.206): generation 1, LOS overflow, 36.1 ms, heap 44554 KB, large objects 16008 KB
+  host: collection 14's large objects: 265 x Byte[] of 65552, 8 x Byte[] of 16400, 2 x Int32[] of 16400
+  host: memory: 8192 KB for the runtime's SGen card table
+  host: memory: C heap 25888 KB, 88 KB of it free, and 20456 KB in 20 blocks mapped apart
+  ```
+
+- **`env:XSDK_ALLOC_TRACE=<bytes>`** counts, by the six managed frames above it, every array allocated with that
+  size (the object's, as the list above gives it: 65552 for a `byte[65536]`), and lists the stacks with the
+  collections (`mono_xsdk_trace_alloc_size`, sgen-mono.c). The first three frames are the allocator's wrappers.
+
+  ```
+  host: 1154 arrays from ... System.GC:AllocateUninitializedArray<byte> (int,bool) < System.IO.Strategies.BufferedFileStreamStrategy:<EnsureBufferAllocated>g__AllocateBuffer|69_0 () < ...
+  ```
+
+- **`xsdk_host_memory`** (`[DllImport("__Internal")] static extern int xsdk_host_memory(long[] values, int count)`)
+  gives an app the C heap's size, bytes in use and bytes free, the collector's heap and its bytes in use, and the
+  bytes of the C heap's blocks of 256 KB and more, which xsdk's `malloc` maps apart.
+
+What they showed. An object of 8 000 bytes or more is a large object: it is never moved, and it is only freed by a
+collection of everything. Such a collection starts when the large objects allocated since the last one pass an
+allowance (a third of the heap, at least four nurseries: 16 MB), and stops the title twice, to start and to finish,
+15-40 ms each time on Silverdash's 35-45 MB heap. A `FileStream` opened with a 64 KB buffer allocates that buffer
+anew for each file, so code that opens a file for each of many small reads fills the allowance fast: 280 buffers,
+18 MB, every 0.4 s of that scroll. Buffers borrowed from `ArrayPool<byte>.Shared` and given back don't.
+
+What the title's memory was in, with Silverdash at its hub (of 87 MB the kernel counts as the title's virtual pages):
+the C heap 26 MB, with next to nothing free in it, and 20 MB more in 20 blocks mapped apart; the collector's heap
+28 MB (nursery 4, large objects 7, the rest 17); and the collector's card table, 8 MB: a byte for each 512 bytes of
+the whole 4 GB of addresses, all of it committed, since the console has no pages that appear when touched. A table
+for only the addresses a title can have data at would be a little over half that; not done, since compiled code
+marks cards for any address it stores a reference to, a stack's and a static's too, and a wrong guess is a crash.
+
+Tried and left out: `GC.AddMemoryPressure`'s budget of 4 MB raised to 64 MB (the collections weren't its), and a
+nursery of 1 or 2 MB (its collections stop the title 7-10 or 12-20 ms instead of 20-35, but come 4 or 2 times as
+often and promote more: the first scroll was slower, 24 ms a frame against 19).

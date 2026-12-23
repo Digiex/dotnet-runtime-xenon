@@ -435,11 +435,64 @@ sgen_los_free_object (LOSObject *obj)
  * They don't move, so there is no need to pin them during collection
  * and we avoid the memcpy overhead.
  */
+/*
+ * The large objects allocated since the last major collection, by class and size, for the collection history
+ * (mono_gc_collection_history): what filled the large object space. Under the GC lock, as the allocations are.
+ */
+#define LOS_RECENT_COUNT 48
+static struct {
+	GCVTable vtable;
+	size_t size;
+	guint32 count;
+} los_recent [LOS_RECENT_COUNT];
+
+static void
+los_recent_add (GCVTable vtable, size_t size)
+{
+	int smallest = 0;
+	for (int i = 0; i < LOS_RECENT_COUNT; i++) {
+		if (los_recent [i].vtable == vtable && los_recent [i].size == size) {
+			los_recent [i].count++;
+			return;
+		}
+		if ((guint64)los_recent [i].size * los_recent [i].count < (guint64)los_recent [smallest].size * los_recent [smallest].count)
+			smallest = i;
+	}
+	los_recent [smallest].vtable = vtable;
+	los_recent [smallest].size = size;
+	los_recent [smallest].count = 1;
+}
+
+void
+sgen_los_describe_recent (char *text, size_t text_size)
+{
+	size_t used = 0;
+	text [0] = 0;
+	for (int n = 0; n < 6; n++) {
+		int best = -1;
+		for (int i = 0; i < LOS_RECENT_COUNT; i++) {
+			if (los_recent [i].count && (best < 0 || (guint64)los_recent [i].size * los_recent [i].count > (guint64)los_recent [best].size * los_recent [best].count))
+				best = i;
+		}
+		if (best < 0)
+			break;
+		int wrote = snprintf (text + used, text_size - used, "%s%u x %s of %u", n ? ", " : "", (unsigned)los_recent [best].count,
+			sgen_client_vtable_get_name (los_recent [best].vtable), (unsigned)los_recent [best].size);
+		if (wrote < 0 || (size_t)wrote >= text_size - used)
+			break;
+		used += wrote;
+		los_recent [best].count = 0;
+	}
+	memset (los_recent, 0, sizeof (los_recent));
+}
+
 void*
 sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 {
 	LOSObject *obj = NULL;
 	void **vtslot;
+
+	los_recent_add (vtable, size);
 
 	g_assert (size > SGEN_MAX_SMALL_OBJ_SIZE);
 	g_assert ((size & 1) == 0);
