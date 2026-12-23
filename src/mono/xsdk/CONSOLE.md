@@ -792,7 +792,8 @@ managed code. The host now has a thread do it first, on hardware thread 4, while
 `mono_aot_resolve_ahead` (aot-runtime.c) goes through an image's methods that aren't loaded yet and resolves their
 patches, and the method's own load then finds the slots filled. It leaves to the load what must happen at the call:
 the class's static constructor, static field addresses (whose resolving runs one), P/Invoke lookups and `ldtoken`s.
-`game:\ahead.txt` names the assemblies in order, a line each; without the file nothing is resolved ahead, and
+`game:\ahead.txt` names the assemblies in order, a line each; without the file nothing is resolved ahead, nor in a
+compile run or a job or a host with its images linked in (only where the images' loader thread ran), and
 `env:XSDK_AOT_AHEAD=0` in app.txt turns it off. It's for images made from a profile, whose methods are the ones the
 app runs: HubApp's whole-assembly images hold 80 000 methods, and resolving them all would load classes the app
 never uses. Xbox360ADK's build writes the file for profile builds.
