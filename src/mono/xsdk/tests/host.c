@@ -605,6 +605,37 @@ static void load_ni_dlls(void)
 	printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms\n", count, host_ms() - started);
 }
 
+// The images load on a thread of their own, on another core, while main puts the splash up and reads app.txt: the
+// console checks every page of an image as it loads it, about as long again as the splash takes. Registering an image
+// before the runtime starts only adds it to a list, so main has only to wait for the thread before it starts .NET.
+#define NI_LOADER_HARDWARE_THREAD 4
+static pthread_t ni_loader;
+static int ni_loader_started;
+
+static void *ni_loader_thread(void *unused)
+{
+	(void)unused;
+	(void)xsdk_thread_move(NI_LOADER_HARDWARE_THREAD);
+	load_ni_dlls();
+	return NULL;
+}
+
+static void start_ni_loader(void)
+{
+	if (xsdk_aot_modules || !mono_aot_register_module)
+		return;
+	ni_loader_started = pthread_create(&ni_loader, NULL, ni_loader_thread, NULL) == 0;
+}
+
+// Every image loaded and registered: on the thread, or here where there was none to start.
+static void finish_ni_loader(void)
+{
+	if (ni_loader_started)
+		pthread_join(ni_loader, NULL);
+	else
+		load_ni_dlls();
+}
+
 // The app's own .ni.dll images, for the assemblies it gets after it was built (plugins), compiled on the console by the
 // title itself: Xbox360ADK's Adk360.NativeImages writes game:\aot\job.txt and starts the title again, which then runs the
 // job in place of the app. The file goes first, so a job that crashes isn't run again; what it prints goes to aot\job.log
@@ -1052,10 +1083,12 @@ int main(void)
 			atexit(hold_message);
 		}
 	}
+	else {
+		start_ni_loader();
 #ifdef HOST_V4X
-	else
 		show_splash();
 #endif
+	}
 	const char *keys[] = {
 		"TRUSTED_PLATFORM_ASSEMBLIES",
 		"APP_PATHS",
@@ -1103,7 +1136,7 @@ int main(void)
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
 	else if (mono_aot_register_module && !is_job)
-		load_ni_dlls();
+		finish_ni_loader();
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
