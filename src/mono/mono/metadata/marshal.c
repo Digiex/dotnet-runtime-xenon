@@ -2669,6 +2669,16 @@ mono_marshal_get_runtime_invoke_full (MonoMethod *method, gboolean virtual_, gbo
 		sig_key.valuetype = m_class_is_valuetype (method->klass);
 
 		cache_table = &mono_method_get_wrapper_cache (method)->runtime_invoke_signature_cache;
+#ifdef HOST_XSDK
+		/*
+		 * A class constructor's wrapper, and a finalizer's, is a method of object (above), the same for every
+		 * assembly: one cache for them, CoreLib's, where each assembly's own had the JIT compile the wrapper
+		 * again for the first class constructor of every assembly (half a millisecond each, some thirty in a
+		 * start of Silverdash). Nothing is unloaded here.
+		 */
+		if (target_klass == mono_defaults.object_class)
+			cache_table = &mono_defaults.corlib->wrapper_caches.runtime_invoke_signature_cache;
+#endif
 		sig_cache = get_cache (cache_table, (GHashFunc) wrapper_cache_signature_key_hash, (GCompareFunc) wrapper_cache_signature_key_equal);
 
 		/* from mono_marshal_find_in_cache */

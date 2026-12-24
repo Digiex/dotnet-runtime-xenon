@@ -197,7 +197,36 @@ static mono_mutex_t aot_mutex;
  * Maps assembly names to the mono_aot_module_<NAME>_info symbols in the
  * AOT modules registered by mono_aot_register_module ().
  */
+#ifdef HOST_XSDK
+/* The host's: returns once the named assembly's image is registered, or at once when it has none to load. */
+extern void mono_xsdk_aot_image_wait (const char *assembly_name) __attribute__((weak));
+#endif
 static GHashTable *static_aot_modules;
+#ifdef HOST_XSDK
+/*
+ * The host registers its images from a thread of its own while the runtime starts and runs, so the table has a lock
+ * of its own, one that needs no initializing: mono_aot_register_module takes the AOT lock only once mono_aot_init
+ * has made it, and a registration that began before would go on without it.
+ */
+static volatile gint32 static_aot_modules_busy;
+
+static void
+static_aot_modules_lock (void)
+{
+	while (mono_atomic_cas_i32 (&static_aot_modules_busy, 1, 0) != 0)
+		mono_thread_info_yield ();
+}
+
+static void
+static_aot_modules_unlock (void)
+{
+	mono_memory_barrier ();
+	static_aot_modules_busy = 0;
+}
+#else
+#define static_aot_modules_lock()
+#define static_aot_modules_unlock()
+#endif
 /*
  * Same as above, but tracks module that must be loaded before others are
  * This allows us to have a "container" module which contains resources for
@@ -2046,10 +2075,21 @@ load_aot_module (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer 
 
 	gboolean loaded = FALSE;
 
+#ifdef HOST_XSDK
+	/*
+	 * The host's images load on threads of their own while the runtime starts (src/mono/xsdk/tests/host.c): an
+	 * assembly waits here for its own, and for no other.
+	 */
+	if (mono_xsdk_aot_image_wait)
+		mono_xsdk_aot_image_wait (assembly->aname.name);
+#endif
+
 	mono_aot_lock ();
 
+	static_aot_modules_lock ();
 	if (static_aot_modules)
 		info = (MonoAotFileInfo *)g_hash_table_lookup (static_aot_modules, assembly->aname.name);
+	static_aot_modules_unlock ();
 	if (info) {
 		if (!loaded_static_aot_modules)
 			loaded_static_aot_modules = g_hash_table_new (NULL, NULL);
@@ -2502,10 +2542,12 @@ mono_aot_register_module (gpointer *aot_info)
 	if (aot_modules)
 		mono_aot_lock ();
 
+	static_aot_modules_lock ();
 	if (!static_aot_modules)
 		static_aot_modules = g_hash_table_new (g_str_hash, g_str_equal);
 
 	g_hash_table_insert (static_aot_modules, aname, info);
+	static_aot_modules_unlock ();
 
 	if (info->flags & MONO_AOT_FILE_FLAG_EAGER_LOAD) {
 		/*
@@ -2569,7 +2611,9 @@ load_container_amodule (MonoAssemblyLoadContext *alc)
 		assm->aname.name = local_ref;
 
 		mono_image_init (assm->image);
+		static_aot_modules_lock ();
 		MonoAotFileInfo* info = (MonoAotFileInfo *)g_hash_table_lookup (static_aot_modules, assm->aname.name);
+		static_aot_modules_unlock ();
 		assm->image->guid = (char*)info->assembly_guid;
 		mono_assembly_addref (assm);
 

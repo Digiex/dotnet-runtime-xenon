@@ -569,7 +569,6 @@ static struct {
 	unsigned long long at;
 } early_marks[12];
 static int early_mark_count;
-static char image_times[1536];
 
 static void early_mark(const char *what)
 {
@@ -768,46 +767,142 @@ static void add_missing_image(const char *file)
 
 // AOT images in DLLs beside the title instead, as Silverlight's runtime had a .ni.dll beside each assembly: game:\ni.txt
 // lists them, a line each, "<file> <base> <end>" (only the file is read here). A host with images linked in never looks.
-static void load_ni_dlls(void)
+//
+// They load on threads of their own while main puts the splash up and starts .NET: the console checks every page of an
+// image as it loads it, 0.6 s for Silverdash's 22, which main used to wait out before it started the runtime. The
+// runtime now asks for each assembly's image as the assembly loads (mono_xsdk_aot_image_wait, from load_aot_module),
+// and waits for that one alone: CoreLib's goes first, then whichever a waiting assembly wants, then the list's order.
+#define NI_IMAGES 128
+#ifndef NI_LOADERS
+#define NI_LOADERS 1
+#endif
+// Not the resolve-ahead thread's (4), which now runs while the images still load.
+#define NI_LOADER_HARDWARE_THREAD 3
+#define NI_SECOND_HARDWARE_THREAD 5
+enum { NI_PENDING, NI_LOADING, NI_DONE };
+static struct {
+	char file[72];
+	// The assembly's name: the file's without ".ni.dll".
+	char assembly[72];
+	int state;
+	int status;
+	// An assembly is waiting for it: 2 on the main thread, 1 on another.
+	int wanted;
+	unsigned ms;
+} ni_images[NI_IMAGES];
+static int ni_count, ni_loaded, ni_loaders_left;
+static unsigned long long ni_started, ni_main_waited_ms, ni_others_waited_ms;
+static pthread_t ni_main_thread;
+// The app's own assembly, once app.txt has named it: its image goes right after CoreLib's.
+static char ni_app_assembly[72];
+static pthread_mutex_t ni_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ni_changed = PTHREAD_COND_INITIALIZER;
+static pthread_t ni_loader[NI_LOADERS];
+static int ni_loader_started;
+
+static void read_ni_list(void)
 {
 	FILE *list = fopen(BASE "ni.txt", "r");
 	if (!list)
 		return;
-	const unsigned long long started = host_ms();
-	char line[128], path[80];
-	int count = 0;
-	while (fgets(line, sizeof line, list)) {
+	char line[128];
+	while (ni_count < NI_IMAGES && fgets(line, sizeof line, list)) {
 		line[strcspn(line, " \r\n")] = 0;
-		if (!line[0])
+		if (!line[0] || strlen(line) >= sizeof ni_images[0].file)
 			continue;
-		snprintf(path, sizeof path, "game:\\%s", line);
-		const unsigned long long image_started = host_ms();
-		const int status = load_ni_dll(path);
-		const size_t noted = strlen(image_times);
-		if (noted + strlen(line) + 16 < sizeof image_times)
-			snprintf(image_times + noted, sizeof image_times - noted, "%s%s %llu", noted ? ", " : "", line, host_ms() - image_started);
-		if (status) {
-			printf("host: %s not loaded: 0x%08X\n", line, (unsigned)status);
-			add_missing_image(line);
-			continue;
-		}
-		count++;
+		strcpy(ni_images[ni_count].file, line);
+		strcpy(ni_images[ni_count].assembly, line);
+		char *suffix = strstr(ni_images[ni_count].assembly, ".ni.dll");
+		if (suffix)
+			*suffix = 0;
+		ni_count++;
 	}
 	fclose(list);
-	printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms\n", count, host_ms() - started);
 }
 
-// The images load on a thread of their own, on another core, while main puts the splash up and reads app.txt: the
-// console checks every page of an image as it loads it, about as long again as the splash takes. Registering an image
-// before the runtime starts only adds it to a list, so main has only to wait for the thread before it starts .NET.
-#define NI_LOADER_HARDWARE_THREAD 4
-static pthread_t ni_loader;
-static int ni_loader_started;
-
-static void *ni_loader_thread(void *unused)
+// The next image to load, with the lock held: one the main thread waits for, CoreLib's, the app's own, one another
+// thread waits for (the resolve-ahead thread goes down its list), then the first not yet taken.
+static int next_ni_image(void)
 {
-	(void)unused;
-	(void)xsdk_thread_move(NI_LOADER_HARDWARE_THREAD);
+	int next = -1, best = -1;
+	for (int i = 0; i < ni_count; i++) {
+		if (ni_images[i].state != NI_PENDING)
+			continue;
+		int rank = ni_images[i].wanted == 2 ? 5 : strcmp(ni_images[i].assembly, "System.Private.CoreLib") == 0 ? 4 :
+			strcmp(ni_images[i].assembly, ni_app_assembly) == 0 ? 3 : ni_images[i].wanted ? 2 : 1;
+		if (rank > best) {
+			best = rank;
+			next = i;
+		}
+	}
+	return next;
+}
+
+static void load_ni_dlls(void)
+{
+	char path[96];
+	pthread_mutex_lock(&ni_lock);
+	for (int i; (i = next_ni_image()) >= 0;) {
+		ni_images[i].state = NI_LOADING;
+		pthread_mutex_unlock(&ni_lock);
+		snprintf(path, sizeof path, "game:\\%s", ni_images[i].file);
+		const unsigned long long image_started = host_ms();
+		const int status = load_ni_dll(path);
+		pthread_mutex_lock(&ni_lock);
+		ni_images[i].ms = (unsigned)(host_ms() - image_started);
+		ni_images[i].status = status;
+		ni_images[i].state = NI_DONE;
+		if (status) {
+			printf("host: %s not loaded: 0x%08X\n", ni_images[i].file, (unsigned)status);
+			add_missing_image(ni_images[i].file);
+		} else
+			ni_loaded++;
+		pthread_cond_broadcast(&ni_changed);
+	}
+	if (--ni_loaders_left <= 0) {
+		printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms; the main thread waited %llu ms for those it "
+			   "wanted sooner, others %llu ms\n",
+			ni_loaded, host_ms() - ni_started, ni_main_waited_ms, ni_others_waited_ms);
+		if (start_trace) {
+			printf("host: images, ms each, at %llu ms:", host_ms());
+			for (int i = 0; i < ni_count; i++)
+				printf(" %s %u%s", ni_images[i].file, ni_images[i].ms, i + 1 < ni_count ? "," : "\n");
+		}
+		pthread_cond_broadcast(&ni_changed);
+	}
+	pthread_mutex_unlock(&ni_lock);
+}
+
+// The runtime's, as an assembly loads (aot-runtime.c's load_aot_module): back once the assembly's image is registered,
+// at once for an assembly with none.
+void mono_xsdk_aot_image_wait(const char *assembly)
+{
+	if (!ni_loader_started)
+		return;
+	for (int i = 0; i < ni_count; i++) {
+		if (strcmp(ni_images[i].assembly, assembly) != 0)
+			continue;
+		pthread_mutex_lock(&ni_lock);
+		if (ni_images[i].state != NI_DONE) {
+			const unsigned long long started = host_ms();
+			const int on_main = pthread_equal(pthread_self(), ni_main_thread);
+			if (ni_images[i].wanted < 1 + on_main)
+				ni_images[i].wanted = 1 + on_main;
+			while (ni_images[i].state != NI_DONE)
+				pthread_cond_wait(&ni_changed, &ni_lock);
+			const unsigned long long waited = host_ms() - started;
+			*(on_main ? &ni_main_waited_ms : &ni_others_waited_ms) += waited;
+			if (start_trace)
+				printf("host: %s waited %llu ms for its image on %s\n", assembly, waited, on_main ? "the main thread" : "another thread");
+		}
+		pthread_mutex_unlock(&ni_lock);
+		return;
+	}
+}
+
+static void *ni_loader_thread(void *number)
+{
+	(void)xsdk_thread_move(number ? NI_SECOND_HARDWARE_THREAD : NI_LOADER_HARDWARE_THREAD);
 	load_ni_dlls();
 	return NULL;
 }
@@ -816,16 +911,34 @@ static void start_ni_loader(void)
 {
 	if (xsdk_aot_modules || !mono_aot_register_module)
 		return;
-	ni_loader_started = pthread_create(&ni_loader, NULL, ni_loader_thread, NULL) == 0;
+	read_ni_list();
+	ni_main_thread = pthread_self();
+	ni_started = host_ms();
+	pthread_mutex_lock(&ni_lock);
+	for (int i = 0; i < NI_LOADERS; i++) {
+		if (pthread_create(&ni_loader[i], NULL, ni_loader_thread, (void *)(intptr_t)i) == 0) {
+			ni_loader_started++;
+			ni_loaders_left++;
+		}
+	}
+	pthread_mutex_unlock(&ni_lock);
 }
 
-// Every image loaded and registered: on the thread, or here where there was none to start.
+// Every image loaded and registered: for a caller that needs them all, or here where no thread started.
 static void finish_ni_loader(void)
 {
-	if (ni_loader_started)
-		pthread_join(ni_loader, NULL);
-	else
+	if (!ni_loader_started) {
+		if (!ni_count)
+			read_ni_list();
+		ni_started = host_ms();
+		ni_loaders_left = 1;
 		load_ni_dlls();
+		return;
+	}
+	pthread_mutex_lock(&ni_lock);
+	while (ni_loaders_left > 0)
+		pthread_cond_wait(&ni_changed, &ni_lock);
+	pthread_mutex_unlock(&ni_lock);
 }
 
 // The images' methods resolved ahead of their first calls, on a core of their own while main starts the app: what a
@@ -1169,6 +1282,9 @@ static int host_ni_missing(char *buffer, int buffer_bytes)
 {
 	if (!mono_aot_register_module)
 		return -1;
+	// Asked for in a settings page, long after; all the same, the answer is of every image.
+	if (ni_loader_started)
+		finish_ni_loader();
 	if (buffer && buffer_bytes > 0)
 		snprintf(buffer, (size_t)buffer_bytes, "%s", missing_images);
 	return (int)strlen(missing_images) + 1;
@@ -1509,6 +1625,15 @@ int main(void)
 		argv[2] = app_path("System.Private.CoreLib");
 		argv[argc = 3] = NULL;
 	}
+	if (ni_loader_started && argc > 0) {
+		// "/game:/Silverdash360.dll": its image is the next the main thread asks for after CoreLib's.
+		const char *file = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
+		const size_t length = strlen(file) > 4 ? strlen(file) - 4 : 0;
+		pthread_mutex_lock(&ni_lock);
+		if (length && length < sizeof ni_app_assembly)
+			memcpy(ni_app_assembly, file, length);
+		pthread_mutex_unlock(&ni_lock);
+	}
 	early_mark("app.txt read");
 	start_trace = getenv("XSDK_START_TRACE") != NULL && &mono_xsdk_start_counting_begin;
 	if (start_trace) {
@@ -1543,14 +1668,11 @@ int main(void)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
-	else if (mono_aot_register_module && !is_job) {
-		early_mark("native libraries registered, waiting for the images");
+	else if (mono_aot_register_module && !is_job && !ni_loader_started)
 		finish_ni_loader();
-	}
 	if (start_trace) {
 		for (int i = 0; i < early_mark_count; i++)
 			printf("host: %s at %llu ms\n", early_marks[i].what, early_marks[i].at);
-		printf("host: images, ms each: %s\n", image_times);
 		printf("host: %u reads of %u bytes before the trace began\n", early_reads, early_read_bytes);
 	}
 	// Path.GetTempPath's folder: /tmp isn't a drive here.

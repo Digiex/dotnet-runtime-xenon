@@ -13943,6 +13943,28 @@ resolve_profile_data (MonoAotCompile *acfg, ProfileData *data, MonoAssembly* cur
 				break;
 			}
 		}
+#ifdef HOST_XSDK
+		/*
+		 * An assembly is compiled in a run of its own, with only what it has needed so far loaded: the instances
+		 * of its generic types over another assembly's types, and of another's over its own, were left out
+		 * because that assembly wasn't loaded yet (ConcurrentDictionary<IntPtr, SKObject>, compiled by the JIT at
+		 * every start). So an assembly the profile names is loaded here.
+		 */
+		if (!idata->image) {
+			MonoAssemblyName *aname = mono_assembly_name_new (idata->name);
+			if (aname) {
+				MonoImageOpenStatus status;
+				MonoAssemblyByNameRequest req;
+				mono_assembly_request_prepare_byname (&req, mono_alc_get_default ());
+				req.basedir = current->basedir;
+				MonoAssembly *ass = mono_assembly_request_byname (aname, &req, &status);
+				mono_assembly_name_free_internal (aname);
+				g_free (aname);
+				if (ass)
+					idata->image = ass->image;
+			}
+		}
+#endif
 	}
 	g_ptr_array_free (assemblies, TRUE);
 
@@ -14052,6 +14074,27 @@ inst_references_image (MonoGenericInst *inst, MonoImage *image)
 	return FALSE;
 }
 
+#ifdef HOST_XSDK
+/* The image of the first type argument, looked for inside generic arguments too, that isn't CoreLib's; NULL for none. */
+static MonoImage *
+inst_first_image (MonoGenericInst *inst)
+{
+	for (guint i = 0; i < inst->type_argc; ++i) {
+		MonoClass *k = mono_class_from_mono_type_internal (inst->type_argv [i]);
+		if (mono_class_is_ginst (k)) {
+			MonoImage *inner = inst_first_image (mono_class_get_context (k)->class_inst);
+			if (inner)
+				return inner;
+		}
+		while (m_class_get_rank (k) || m_class_get_byval_arg (k)->type == MONO_TYPE_PTR)
+			k = m_class_get_element_class (k);
+		if (m_class_get_image (k) != mono_defaults.corlib)
+			return m_class_get_image (k);
+	}
+	return NULL;
+}
+#endif
+
 static gboolean
 is_local_inst (MonoGenericInst *inst, MonoImage *image)
 {
@@ -14110,6 +14153,26 @@ add_single_profile_method (MonoAotCompile *acfg, MonoMethod *method)
 	}
 
 	MonoGenericContext *ctx = mono_method_get_context (method);
+#ifdef HOST_XSDK
+	/*
+	 * With every assembly of the profile loaded (resolve_profile_data ()), the rules below would put an instance
+	 * into the image of each assembly it names, CoreLib's included for any int or IntPtr. One image has it instead:
+	 * that of the first type argument that isn't CoreLib's, else the generic type's own. The runtime looks through
+	 * every loaded image for an instance (find_aot_method ()), and that assembly is loaded whenever the instance
+	 * exists.
+	 */
+	{
+		MonoImage *owner = ctx->class_inst ? inst_first_image (ctx->class_inst) : NULL;
+		if (!owner && ctx->method_inst)
+			owner = inst_first_image (ctx->method_inst);
+		if (!owner)
+			owner = m_class_get_image (method->klass);
+		if (owner != acfg->image)
+			return 0;
+		add_profile_method (acfg, method);
+		return 1;
+	}
+#endif
 	/* For simplicity, add instances which reference the assembly we are compiling */
 	if ((ctx->class_inst && inst_references_image (ctx->class_inst, acfg->image)) ||
 		(ctx->method_inst && inst_references_image (ctx->method_inst, acfg->image))) {

@@ -2167,8 +2167,76 @@ Two things about the host's own part came out of it, on Silverdash (22 images, 1
   whole files.
 - **The images are what `main` waits for.** With the splash quick, the main thread is idle for 0.44 s of the 0.59 s
   the 22 `XexLoadImage` calls take on their thread (7 ms for a small image, 118 ms for a 3.4 MB one). The runtime
-  could start in that time, CoreLib's image first; not done, as every assembly would then have to wait for its own
-  image, or run through the JIT.
+  could start in that time, CoreLib's image first: done since, each assembly waiting for its own image (the next
+  section).
 
 `xbdm_profile.py sample` has `--interval` now: taken back to back, samples hold the thread for most of the time and
 a start took four times as long; at 12 ms apart it's a quarter slower, which a profile can live with.
+
+## The runtime starts while the images load (2026-12-24)
+
+The second point above is done. `main` no longer waits for the images: the loader thread starts, the splash goes up,
+and .NET starts at once. An assembly waits for its own image, and only for that.
+
+- **The wait.** `load_aot_module` (`mini/aot-runtime.c`) calls the host's `mono_xsdk_aot_image_wait(name)` (a weak
+  symbol: a host without it has every image in before the runtime starts, as before) ahead of its look in
+  `static_aot_modules`. The host (`tests/host.c`) returns once that assembly's image is loaded or has failed, or at
+  once for an assembly `ni.txt` doesn't list. An image that fails leaves its assembly to the JIT, as it always did,
+  and `xsdk_host_ni_missing` waits for the loader to finish before it answers.
+- **The order.** One loader thread, on hardware thread 3, picks the next image by who waits: the image the main
+  thread is waiting for, then CoreLib's, then the app's own assembly's (the first line of `app.txt`), then one
+  another thread waits for, then `ni.txt`'s order.
+- **The table's lock.** An image's `DllMain` registers it (`mono_aot_register_module`) while the runtime looks
+  assemblies up, so the hash table has a spin lock of its own now; it was written only before the runtime started.
+- **What it gave**, Silverdash on the devkit, 1080p, untraced, `main` to the splash released: 3.78–3.88 s (six
+  starts) to 3.68–3.80 s (four), about 0.1 s. Traced, the main thread waited 153 ms for images where it had waited
+  437 ms, and "Main entered" came at 825 ms instead of 921 ms.
+- **Why not more.** The main thread still needs nearly every image before `Main`: an image's load resolves the
+  assemblies it references, and each of those waits for its own image. The 22 loads took 756 ms beside a running
+  runtime against 590 ms alone, as both read the drive and the runtime's start takes CPU the loader's page hashing
+  wants.
+- **Two loader threads** (hardware threads 3 and 5) do overlap, 691 ms for the 22 against 740 ms, but the start was
+  no sooner (3.73 s, against a mean of 3.73 s with one): left at one (`NI_LOADERS`).
+- **The resolve-ahead thread held back** until every image was in, so that the drive was the loader's: 0.1 s slower
+  (3.60–3.70 s against 3.51–3.55 s in the same session). It starts with the runtime, as before.
+
+A traced start prints who waited: `<assembly> waited N ms for its image on the main thread`, and a total for the
+main thread and for the others.
+
+### What is in a 20.7 MB `default.xex`
+
+The kernel loads the XEX at about 25 MB/s, a SHA-1 over every 64 KB page of it, where a plain read of the same drive
+gives 90 MB/s: 793–796 ms for Silverdash's host in every run, before `main`. A megabyte less is about 39 ms; a host
+of 18.63 MB loaded in 736 ms.
+
+| | MB |
+|---|---|
+| code (`.text`) | 18.06 |
+| read-only data | 2.41 |
+| unwind tables | 0.15 |
+| data | 0.03 |
+
+The JIT's pool (2 MB at the least, 8 by default) and the 1.1 MB of zeroed data aren't in the file. By library, code
+and constants together: Skia 9.0 MB (its GPU backend 3.0, FreeType 0.65, WebP 0.47, JPEG 0.3, PNG 0.2) and Skottie
+0.5, OpenSSL 3.3 (`libcrypto` 2.86, `libssl` 0.47), the runtime 3.1, HarfBuzz 2.1, brotli 0.93 (the encoder 0.76),
+libstdc++ 0.8, xsdk 0.55, the C library 0.26, vulkan4xenon 0.12, zlib 0.1. There is no ICU and no managed code or
+resource in it.
+
+What can go without a new mechanism is what the app can't call: linked for Silverdash alone (348 of Skia's entry
+points, 35 of HarfBuzz's; `SKIA_KEEP`, `HARFBUZZ_KEEP`), the host is 18.63 MB. OpenSSL is the next largest piece no
+start uses; it would have to become a title DLL of its own, loaded at the first TLS connection. Not done.
+
+### Runtime-invoke wrappers shared, profile instances placed
+
+- `mono_marshal_get_runtime_invoke` keyed the wrappers for a signature over `object` alone (a static constructor's, a
+  finalizer's, `void (this)`) by the method's image, so each assembly's first static constructor compiled its own
+  copy of `runtime_invoke_void`: 36 wrappers and 21 ms in a start of Silverdash. They are CoreLib's now
+  (`metadata/marshal.c`, under `HOST_XSDK`): 10 wrappers, 6 ms.
+- **A profile's generic instances that named an assembly not loaded were dropped**: each assembly is compiled in a
+  run of its own, with only its references loaded, so `ConcurrentDictionary<IntPtr, SKObject>`, recorded in the
+  profile, was in nobody's image and went through the JIT at every start. `resolve_profile_data`
+  (`mini/aot-compiler.c`) loads the assembly a profile names when it is beside the one being compiled, and
+  `add_single_profile_method` gives an instance that can't be shared to one image only: that of its first type
+  argument outside CoreLib, the class's before the method's, else the generic type's own. Silverdash's start: 264
+  methods and 399 ms through the JIT (all threads, a traced start, which compiles some of its own) to 220 and
+  260 ms; the images together went from 13.94 MB to 13.86 MB.
