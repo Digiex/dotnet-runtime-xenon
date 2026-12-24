@@ -2135,8 +2135,11 @@ round), and it comes at once with the call in a loop from two connections while 
 
 ## A start, step by step (2026-12-24)
 
-`env:XSDK_START_TRACE=1` in `app.txt` makes a start account for itself. Off, it costs a flag's test at each place
-below and two additions a file read; on, about 70 ms of a 4 s start, most of it the lines written.
+`env:XSDK_START_TRACE=1` in `app.txt` makes a start account for itself. Off, it is a flag's test at each place
+below and two additions a file read: Silverdash's first frame came 3.05–3.08 s after `main` with it built in and
+off, against 3.02–3.05 s for the build before in another session, so within 30 ms, and not compared within one
+session. On, it costs about 70 ms of a 4 s start, most of it the lines written. The runtime is built without the
+interpreter (`build.sh`, `DISABLE_INTERPRETER`), so the JIT is all a start has besides the images.
 
 - **The host's steps** (`tests/host.c`), each with the tick it ended at: the image loader started, `splash.raw` read,
   the GPU opened for the splash, the splash shown, `app.txt` read, the wait for the images begun, each image's load
