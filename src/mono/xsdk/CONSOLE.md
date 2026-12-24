@@ -2118,3 +2118,12 @@ tour of its pages, and 1.5-1.9 MB after the tour and its six test suites, the pl
 included (61 runs' `JIT pool` lines). A 4 MB pool would free 4 MB and leave twice the most ever used; a full pool
 ends the app, and a plug-in without native images is compiled into it whole, so a dashboard that loads strangers'
 plug-ins keeps the 8.
+
+**A host function that takes a runtime lock** must not do it as the P/Invoke it is. `xsdk_host_memory` (the round
+before) calls `mono_gc_get_used_size`, which takes the collector's lock; a thread inside a P/Invoke is in the
+runtime's blocking state, and waiting for a runtime lock from there is a transition the runtime refuses: the app
+ended with `mono_coop_mutex_lock Cannot transition thread ... from STARTING with DO_BLOCKING` (the state's name is
+printed wrong; it is BLOCKING) and status 134, whenever the lock happened to be held, which a collection or another
+thread's allocation does. Seen in two of three long sessions and at once with the call in a loop from two
+connections while a third scrolls. The function now enters the runtime's own state around the two calls
+(`mono_threads_enter_gc_unsafe_region`), and 800 such calls beside scrolls and collections end with status 0.

@@ -901,11 +901,21 @@ static int host_ni_load(const char *path)
 extern int64_t mono_gc_get_heap_size(void);
 extern int64_t mono_gc_get_used_size(void);
 
+// mono_gc_get_used_size takes the collector's lock, and a thread inside a P/Invoke, as this one is, may not wait for a
+// runtime lock: when the lock was held (a collection, another thread's allocation), the runtime ended the app with
+// "Cannot transition thread ... with DO_BLOCKING". So the thread is back in the runtime's own state for the two calls.
+extern void *mono_threads_enter_gc_unsafe_region(void **stackdata);
+extern void mono_threads_exit_gc_unsafe_region(void *cookie, void **stackdata);
+
 static int host_memory(long long *values, int count)
 {
 	struct mallinfo heap = mallinfo();
-	long long all[] = {(unsigned)heap.arena, (unsigned)heap.uordblks, (unsigned)heap.fordblks, mono_gc_get_heap_size(),
-					   mono_gc_get_used_size(),	(unsigned)heap.hblkhd};
+	void *stack_mark = NULL;
+	void *cookie = mono_threads_enter_gc_unsafe_region(&stack_mark);
+	long long heap_size = mono_gc_get_heap_size(), used_size = mono_gc_get_used_size();
+	mono_threads_exit_gc_unsafe_region(cookie, &stack_mark);
+	long long all[] = {(unsigned)heap.arena, (unsigned)heap.uordblks, (unsigned)heap.fordblks, heap_size,
+					   used_size,	(unsigned)heap.hblkhd};
 	int total = (int)(sizeof all / sizeof all[0]);
 	for (int i = 0; i < total && i < count; i++)
 		values[i] = all[i];
