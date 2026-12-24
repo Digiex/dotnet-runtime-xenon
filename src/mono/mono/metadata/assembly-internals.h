@@ -64,6 +64,14 @@ mono_install_assembly_load_hook_v2 (MonoAssemblyLoadFuncV2 func, gpointer user_d
 void
 mono_assembly_invoke_load_hook_internal (MonoAssemblyLoadContext *alc, MonoAssembly *ass);
 
+#ifdef HOST_XSDK
+gboolean
+mono_xsdk_load_hooks_pending (MonoImage *image);
+
+void
+mono_xsdk_load_hooks_done (MonoImage *image);
+#endif
+
 /* If predicate returns true assembly should be loaded, if false ignore it. */
 typedef gboolean (*MonoAssemblyCandidatePredicate)(MonoAssembly *, gpointer);
 

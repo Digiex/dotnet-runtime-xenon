@@ -438,7 +438,17 @@ sgen_los_free_object (LOSObject *obj)
 /*
  * The large objects allocated since the last major collection, by class and size, for the collection history
  * (mono_gc_collection_history): what filled the large object space. Under the GC lock, as the allocations are.
+ * Counted only once a host has asked (mono_xsdk_los_track (), xsdk's host with env:XSDK_GC_LOG; the totals below
+ * also from their first reading on): every other run pays a flag's test for each large object.
  */
+static gboolean los_track_recent, los_track_totals;
+
+void
+mono_xsdk_los_track (void)
+{
+	los_track_recent = los_track_totals = TRUE;
+}
+
 #define LOS_RECENT_COUNT 48
 static struct {
 	GCVTable vtable;
@@ -508,7 +518,11 @@ los_totals_add (GCVTable vtable, size_t size)
 	los_totals [i].bytes += size;
 }
 
-/* "N x Class, B bytes" for each class, the most bytes first; reset starts the count again. Returns the bytes written. */
+/*
+ * "N x Class, B bytes" for each class, the most bytes first; reset starts the count again. Returns the bytes written.
+ * The first call starts the counting. Takes the GC lock, which the allocations count under: the caller is in GC
+ * unsafe mode.
+ */
 size_t
 mono_xsdk_los_totals_describe (char *text, size_t text_size, int reset)
 {
@@ -516,6 +530,8 @@ mono_xsdk_los_totals_describe (char *text, size_t text_size, int reset)
 	gboolean done [LOS_TOTALS_COUNT] = { FALSE };
 	if (text_size)
 		text [0] = 0;
+	sgen_gc_lock ();
+	los_track_totals = TRUE;
 	for (int n = 0; n < LOS_TOTALS_COUNT; n++) {
 		int best = -1;
 		for (int i = 0; i < LOS_TOTALS_COUNT; i++) {
@@ -533,6 +549,7 @@ mono_xsdk_los_totals_describe (char *text, size_t text_size, int reset)
 	}
 	if (reset)
 		memset (los_totals, 0, sizeof (los_totals));
+	sgen_gc_unlock ();
 	return used;
 }
 
@@ -542,8 +559,10 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 	LOSObject *obj = NULL;
 	void **vtslot;
 
-	los_recent_add (vtable, size);
-	los_totals_add (vtable, size);
+	if (G_UNLIKELY (los_track_recent))
+		los_recent_add (vtable, size);
+	if (G_UNLIKELY (los_track_totals))
+		los_totals_add (vtable, size);
 
 	g_assert (size > SGEN_MAX_SMALL_OBJ_SIZE);
 	g_assert ((size & 1) == 0);

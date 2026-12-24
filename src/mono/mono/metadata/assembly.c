@@ -1069,6 +1069,88 @@ struct AssemblyLoadHook {
 
 static AssemblyLoadHook *assembly_load_hook = NULL;
 
+#ifdef HOST_XSDK
+/*
+ * An assembly is in the list of the loaded ones, where every thread finds it, before its load hooks have run, and on
+ * xsdk the AOT hook waits for the assembly's image to come off the drive on the host's loader threads
+ * (load_aot_module ()): tens or hundreds of milliseconds in which another thread gets the assembly with no AOT
+ * module yet, compiles its methods with the JIT for good, or finds nothing to resolve ahead. So the images whose
+ * AOT hook has not returned are listed here, with the thread running it, for mono_aot_get_method () and
+ * mono_aot_resolve_ahead () to wait on (mono_xsdk_load_hooks_pending ()): listed before the assembly is published,
+ * taken off by the AOT hook as it returns (mono_xsdk_load_hooks_done ()), not after the later hooks, which may run
+ * managed code that waits in turn. A handful at once: a hook that loads the assemblies its image names nests theirs.
+ */
+#define XSDK_LOAD_HOOKS 32
+static struct {
+	MonoImage *image;
+	MonoNativeThreadId thread;
+} xsdk_load_hooks [XSDK_LOAD_HOOKS];
+static volatile gint32 xsdk_load_hooks_busy, xsdk_load_hooks_count;
+
+static void
+xsdk_load_hooks_lock (void)
+{
+	while (mono_atomic_cas_i32 (&xsdk_load_hooks_busy, 1, 0) != 0)
+		mono_thread_info_yield ();
+}
+
+static void
+xsdk_load_hooks_unlock (void)
+{
+	mono_memory_barrier ();
+	xsdk_load_hooks_busy = 0;
+}
+
+static void
+xsdk_load_hooks_begin (MonoImage *image)
+{
+	xsdk_load_hooks_lock ();
+	for (int i = 0; i < XSDK_LOAD_HOOKS; i++) {
+		if (!xsdk_load_hooks [i].image) {
+			xsdk_load_hooks [i].image = image;
+			xsdk_load_hooks [i].thread = mono_native_thread_id_get ();
+			mono_atomic_inc_i32 (&xsdk_load_hooks_count);
+			break;
+		}
+	}
+	xsdk_load_hooks_unlock ();
+}
+
+void
+mono_xsdk_load_hooks_done (MonoImage *image)
+{
+	if (!xsdk_load_hooks_count)
+		return;
+	xsdk_load_hooks_lock ();
+	for (int i = 0; i < XSDK_LOAD_HOOKS; i++) {
+		if (xsdk_load_hooks [i].image == image && mono_native_thread_id_equals (xsdk_load_hooks [i].thread, mono_native_thread_id_get ())) {
+			xsdk_load_hooks [i].image = NULL;
+			mono_atomic_dec_i32 (&xsdk_load_hooks_count);
+			break;
+		}
+	}
+	xsdk_load_hooks_unlock ();
+}
+
+/* Whether another thread has the image's assembly's AOT load hook still to finish: never TRUE for that thread itself. */
+gboolean
+mono_xsdk_load_hooks_pending (MonoImage *image)
+{
+	gboolean pending = FALSE;
+	if (!xsdk_load_hooks_count)
+		return FALSE;
+	xsdk_load_hooks_lock ();
+	for (int i = 0; i < XSDK_LOAD_HOOKS; i++) {
+		if (xsdk_load_hooks [i].image == image) {
+			pending = !mono_native_thread_id_equals (xsdk_load_hooks [i].thread, mono_native_thread_id_get ());
+			break;
+		}
+	}
+	xsdk_load_hooks_unlock ();
+	return pending;
+}
+#endif
+
 void
 mono_assembly_invoke_load_hook_internal (MonoAssemblyLoadContext *alc, MonoAssembly *ass)
 {
@@ -2004,6 +2086,11 @@ mono_assembly_request_load_from (MonoImage *image, const char *fname,
 
 	mono_trace (G_LOG_LEVEL_DEBUG, MONO_TRACE_ASSEMBLY, "Prepared to set up assembly '%s' (%s)", ass->aname.name, image->name);
 
+#ifdef HOST_XSDK
+	/* Before another thread can find the assembly */
+	xsdk_load_hooks_begin (image);
+#endif
+
 	/* If asmctx is INDIVIDUAL, image->assembly might not be NULL, so don't
 	 * overwrite it. */
 	if (image->assembly == NULL)
@@ -2021,6 +2108,10 @@ mono_assembly_request_load_from (MonoImage *image, const char *fname,
 	*status = MONO_IMAGE_OK;
 
 	mono_assembly_invoke_load_hook_internal (req->alc, ass);
+#ifdef HOST_XSDK
+	/* Where no AOT hook is installed */
+	mono_xsdk_load_hooks_done (image);
+#endif
 
 	MONO_PROFILER_RAISE (assembly_loaded, (ass));
 

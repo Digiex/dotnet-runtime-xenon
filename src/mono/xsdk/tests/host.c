@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -666,15 +667,15 @@ int __real_stat(const char *path, struct stat *status);
 DIR *__real_opendir(const char *path);
 
 // The reads before app.txt says whether the start is traced (the splash's picture, app.txt): how many, and their
-// bytes. Two additions a read, in every start.
+// bytes. Two atomic additions a read, in every start: the image loaders and the splash's reader run by then.
 static unsigned early_reads, early_read_bytes;
 
 ssize_t __wrap_read(int file, void *buffer, size_t bytes)
 {
 	if (!START_COUNTING) {
 		const ssize_t got = __real_read(file, buffer, bytes);
-		early_reads++;
-		early_read_bytes += got > 0 ? (unsigned)got : 0;
+		(void)__sync_fetch_and_add(&early_reads, 1);
+		(void)__sync_fetch_and_add(&early_read_bytes, got > 0 ? (unsigned)got : 0);
 		return got;
 	}
 	const long long start = host_ticks();
@@ -711,6 +712,17 @@ int __wrap_open(const char *path, int flags, ...)
 	mono_xsdk_start_count(START_OPEN, host_ticks() - start, 0);
 	start_file_opened('o', path, start, file);
 	return file;
+}
+
+// A closed descriptor's number goes to the next file opened, traced or not: its reads are no longer the old file's.
+#pragma weak __real_close
+int __real_close(int file);
+
+int __wrap_close(int file)
+{
+	if (start_files && file >= 0 && file < START_DESCRIPTORS)
+		start_descriptor_file[file] = 0;
+	return __real_close(file);
 }
 
 int __wrap_stat(const char *path, struct stat *status)
@@ -778,14 +790,21 @@ static void add_missing_image(const char *file)
 #ifndef NI_LOADERS
 #define NI_LOADERS 2
 #endif
-// Not the resolve-ahead thread's (4), which now runs while the images still load.
-#define NI_LOADER_HARDWARE_THREAD 3
+// Where they run. Hardware thread 0 is main's and 1 shares its core; 4 is the resolve-ahead thread's, which runs
+// while the images still load; 3 is where xsdk's splash fades in over the first half second (src/splash.c), and 2
+// is the app's render thread's, which has nothing to do until the app's first frame, long after the images are in.
+// So 2 and 5: with the first on 3, as it was, Silverdash's splash was released 0.02-0.04 s later (2026-12-24).
+// link_check.sh's NI_LOADER_HW sets another for the first.
+#ifndef NI_LOADER_HARDWARE_THREAD
+#define NI_LOADER_HARDWARE_THREAD 2
+#endif
 #define NI_SECOND_HARDWARE_THREAD 5
 enum { NI_PENDING, NI_LOADING, NI_DONE };
+#define NI_NAME_BYTES 128
 static struct {
-	char file[72];
+	char file[NI_NAME_BYTES];
 	// The assembly's name: the file's without ".ni.dll".
-	char assembly[72];
+	char assembly[NI_NAME_BYTES];
 	int state;
 	int status;
 	// An assembly is waiting for it: 2 on the main thread, 1 on another.
@@ -796,7 +815,7 @@ static int ni_count, ni_loaded, ni_loaders_left;
 static unsigned long long ni_started, ni_main_waited_ms, ni_others_waited_ms;
 static pthread_t ni_main_thread;
 // The app's own assembly, once app.txt has named it: its image goes right after CoreLib's.
-static char ni_app_assembly[72];
+static char ni_app_assembly[NI_NAME_BYTES];
 static pthread_mutex_t ni_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ni_changed = PTHREAD_COND_INITIALIZER;
 static pthread_t ni_loader[NI_LOADERS];
@@ -807,16 +826,28 @@ static void read_ni_list(void)
 	FILE *list = fopen(BASE "ni.txt", "r");
 	if (!list)
 		return;
-	char line[128];
-	while (ni_count < NI_IMAGES && fgets(line, sizeof line, list)) {
+	char line[NI_NAME_BYTES + 64];
+	while (fgets(line, sizeof line, list)) {
+		// A line longer than the buffer: the rest of it is not another name.
+		if (!strchr(line, '\n') && !feof(list)) {
+			for (int c; (c = fgetc(list)) != EOF && c != '\n';) {
+			}
+		}
 		line[strcspn(line, " \r\n")] = 0;
-		if (!line[0] || strlen(line) >= sizeof ni_images[0].file)
+		if (!line[0])
 			continue;
+		// Said, and counted among the missing ones (host_ni_missing): the assembly runs through the JIT.
+		if (strlen(line) >= sizeof ni_images[0].file || ni_count >= NI_IMAGES) {
+			printf("host: %s not loaded: %s\n", line, ni_count >= NI_IMAGES ? "too many images in ni.txt" : "too long a name");
+			add_missing_image(line);
+			continue;
+		}
 		strcpy(ni_images[ni_count].file, line);
 		strcpy(ni_images[ni_count].assembly, line);
-		char *suffix = strstr(ni_images[ni_count].assembly, ".ni.dll");
-		if (suffix)
-			*suffix = 0;
+		// The drive's names don't tell upper from lower case, and neither do these.
+		const size_t length = strlen(line);
+		if (length > 7 && strcasecmp(line + length - 7, ".ni.dll") == 0)
+			ni_images[ni_count].assembly[length - 7] = 0;
 		ni_count++;
 	}
 	fclose(list);
@@ -830,8 +861,8 @@ static int next_ni_image(void)
 	for (int i = 0; i < ni_count; i++) {
 		if (ni_images[i].state != NI_PENDING)
 			continue;
-		int rank = ni_images[i].wanted == 2 ? 5 : strcmp(ni_images[i].assembly, "System.Private.CoreLib") == 0 ? 4 :
-			strcmp(ni_images[i].assembly, ni_app_assembly) == 0 ? 3 : ni_images[i].wanted ? 2 : 1;
+		int rank = ni_images[i].wanted == 2 ? 5 : strcasecmp(ni_images[i].assembly, "System.Private.CoreLib") == 0 ? 4 :
+			strcasecmp(ni_images[i].assembly, ni_app_assembly) == 0 ? 3 : ni_images[i].wanted ? 2 : 1;
 		if (rank > best) {
 			best = rank;
 			next = i;
@@ -842,7 +873,7 @@ static int next_ni_image(void)
 
 static void load_ni_dlls(void)
 {
-	char path[96];
+	char path[NI_NAME_BYTES + 8];
 	pthread_mutex_lock(&ni_lock);
 	for (int i; (i = next_ni_image()) >= 0;) {
 		ni_images[i].state = NI_LOADING;
@@ -882,7 +913,8 @@ void mono_xsdk_aot_image_wait(const char *assembly)
 	if (!ni_loader_started)
 		return;
 	for (int i = 0; i < ni_count; i++) {
-		if (strcmp(ni_images[i].assembly, assembly) != 0)
+		// As the runtime matches them: a name's case may differ between ni.txt and the assembly.
+		if (strcasecmp(ni_images[i].assembly, assembly) != 0)
 			continue;
 		pthread_mutex_lock(&ni_lock);
 		if (ni_images[i].state != NI_DONE) {
@@ -959,6 +991,11 @@ static void finish_ni_loader(void)
 #define AHEAD_NAME_BYTES 96
 #pragma weak mono_aot_resolve_ahead
 int mono_aot_resolve_ahead(MonoAssembly *assembly, volatile int *stop);
+// The lookups that waited for an assembly's image while another thread's load of the assembly was still at it.
+#pragma weak mono_xsdk_aot_hook_waits
+int mono_xsdk_aot_hook_waits(int *milliseconds);
+#pragma weak mono_xsdk_aot_image_pending
+int mono_xsdk_aot_image_pending(MonoAssembly *assembly);
 static pthread_t ahead_thread;
 static int ahead_started;
 static volatile int ahead_stop;
@@ -972,18 +1009,54 @@ static void *ahead_main(void *unused)
 	const unsigned long long began = host_ms();
 	MonoThread *thread = mono_thread_attach(mono_get_root_domain());
 	int methods = 0;
-	for (int i = 0; i < ahead_count && !ahead_stop; i++) {
-		MonoImageOpenStatus status;
-		MonoAssemblyName *name = mono_assembly_name_new(ahead_names[i]);
-		if (!name)
-			continue;
-		MonoAssembly *assembly = mono_assembly_load(name, NULL, &status);
-		mono_assembly_name_free(name);
-		if (assembly)
-			methods += mono_aot_resolve_ahead(assembly, &ahead_stop);
+	// An assembly the main thread is loading right now (the app's own, at the start: its image and those of what it
+	// references, a quarter second) is not waited for while there are others to do: it's taken up as soon as it is
+	// there, before the next of the list, or waited for once the list is through.
+	static MonoAssembly *later[AHEAD_MAX_ASSEMBLIES];
+	static const char *later_names[AHEAD_MAX_ASSEMBLIES];
+	int later_count = 0;
+	for (int next = 0; (next < ahead_count || later_count) && !ahead_stop;) {
+		MonoAssembly *assembly = NULL;
+		const char *assembly_name = NULL;
+		for (int i = 0; i < later_count; i++) {
+			if (next < ahead_count && mono_xsdk_aot_image_pending(later[i]))
+				continue;
+			assembly = later[i];
+			assembly_name = later_names[i];
+			later_count--;
+			memmove(&later[i], &later[i + 1], (size_t)(later_count - i) * sizeof later[0]);
+			memmove(&later_names[i], &later_names[i + 1], (size_t)(later_count - i) * sizeof later_names[0]);
+			break;
+		}
+		if (!assembly) {
+			MonoImageOpenStatus status;
+			assembly_name = ahead_names[next++];
+			MonoAssemblyName *name = mono_assembly_name_new(assembly_name);
+			if (!name)
+				continue;
+			assembly = mono_assembly_load(name, NULL, &status);
+			mono_assembly_name_free(name);
+			if (!assembly)
+				continue;
+			if (mono_xsdk_aot_image_pending && mono_xsdk_aot_image_pending(assembly)) {
+				later[later_count] = assembly;
+				later_names[later_count++] = assembly_name;
+				continue;
+			}
+		}
+		const int resolved = mono_aot_resolve_ahead(assembly, &ahead_stop);
+		methods += resolved;
+		if (start_trace)
+			printf("host: ahead: %d of %s at %llu ms\n", resolved, assembly_name, host_ms());
 	}
 	mono_thread_detach(thread);
 	printf("host: %d methods of the images resolved ahead in %llu ms\n", methods, host_ms() - began);
+	if (mono_xsdk_aot_hook_waits) {
+		int waited_ms = 0;
+		const int waits = mono_xsdk_aot_hook_waits(&waited_ms);
+		if (waits)
+			printf("host: %d lookups waited %d ms in all for an image another thread was loading\n", waits, waited_ms);
+	}
 	return NULL;
 }
 
@@ -1268,14 +1341,21 @@ static int host_alloc_owners(void)
 }
 
 // The large objects allocated since the last reset, a line a class, the most bytes first: what only a collection of
-// everything frees. Returns the bytes written, or -1 from a runtime without the count.
+// everything frees. The runtime counts them from the first call on (or from the start with env:XSDK_GC_LOG=1), so a
+// first call with reset begins a count. Returns the bytes written, or -1 from a runtime without the count.
 extern size_t mono_xsdk_los_totals_describe(char *text, size_t text_size, int reset) __attribute__((weak));
+extern void mono_xsdk_los_track(void) __attribute__((weak));
 
 static int host_large_objects(char *buffer, int buffer_bytes, int reset)
 {
 	if (!mono_xsdk_los_totals_describe || !buffer || buffer_bytes <= 0)
 		return -1;
-	return (int)mono_xsdk_los_totals_describe(buffer, (size_t)buffer_bytes, reset);
+	// It takes the collector's lock, as host_memory's calls do.
+	void *stack_mark = NULL;
+	void *cookie = mono_threads_enter_gc_unsafe_region(&stack_mark);
+	const int written = (int)mono_xsdk_los_totals_describe(buffer, (size_t)buffer_bytes, reset);
+	mono_threads_exit_gc_unsafe_region(cookie, &stack_mark);
+	return written;
 }
 
 // The files of ni.txt that didn't load, a line each, into buffer; returns the bytes the whole list takes with its zero,
@@ -1638,6 +1718,9 @@ int main(void)
 	}
 	early_mark("app.txt read");
 	start_trace = getenv("XSDK_START_TRACE") != NULL && &mono_xsdk_start_counting_begin;
+	// The collection log lists each collection's large objects: counted only when it is asked for.
+	if (getenv("XSDK_GC_LOG") && mono_xsdk_los_track)
+		mono_xsdk_los_track();
 	if (start_trace) {
 		start_main_thread = pthread_self();
 		start_files = calloc(START_FILES, sizeof *start_files);

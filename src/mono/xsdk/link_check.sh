@@ -78,9 +78,11 @@ fi
 # whether it is used or not.
 if [ -n "${JIT_POOL:-}" ]; then jit_pool=$JIT_POOL; elif [ -n "${AOT_ASM:-}" ]; then jit_pool=0x200000; else jit_pool=0x1000000; fi
 crypto_define+=(-DHOST_JIT_POOL=$jit_pool)
-# NI_LOADERS: the threads host.c loads the .ni.dll images on, on hardware threads 3 and 5 (2 by default, 1 for a
+# NI_LOADERS: the threads host.c loads the .ni.dll images on, on hardware threads 2 and 5 (2 by default, 1 for a
 # single loader: CONSOLE.md, "The runtime starts while the images load").
 if [ -n "${NI_LOADERS:-}" ]; then crypto_define+=(-DNI_LOADERS=$NI_LOADERS); fi
+# NI_LOADER_HW: the hardware thread of the first of them, in place of host.c's.
+if [ -n "${NI_LOADER_HW:-}" ]; then crypto_define+=(-DNI_LOADER_HARDWARE_THREAD=$NI_LOADER_HW); fi
 
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
 	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
@@ -173,7 +175,7 @@ wrap=()
 # host.c's reads and opens pass through its counters (CONSOLE.md, "A start, step by step"): a flag's test unless
 # app.txt has env:XSDK_START_TRACE=1.
 if [ "${TITLE:-}" = host.c ]; then
-	wrap=(-Wl,--wrap=mono_aot_assemblies -Wl,--wrap=read -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=opendir)
+	wrap=(-Wl,--wrap=mono_aot_assemblies -Wl,--wrap=read -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=stat -Wl,--wrap=opendir)
 fi
 if [ -n "${ALLOC_OWNERS:-}" ]; then
 	for name in malloc calloc realloc memalign aligned_alloc posix_memalign free; do wrap+=(-Wl,--wrap=$name); done

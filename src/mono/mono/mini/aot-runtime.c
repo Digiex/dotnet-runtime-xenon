@@ -206,7 +206,7 @@ static GHashTable *static_aot_modules;
 /*
  * The host registers its images from a thread of its own while the runtime starts and runs, so the table has a lock
  * of its own, one that needs no initializing: mono_aot_register_module takes the AOT lock only once mono_aot_init
- * has made it, and a registration that began before would go on without it.
+ * has made it, and a registration that began before goes on without it to its end (it looks once, as it begins).
  */
 static volatile gint32 static_aot_modules_busy;
 
@@ -2030,7 +2030,20 @@ register_methods_in_jinfo (MonoAotModule *amodule)
 #endif
 
 static void
+load_aot_module_inner (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer user_data, MonoError *error);
+
+static void
 load_aot_module (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer user_data, MonoError *error)
+{
+	load_aot_module_inner (alc, assembly, user_data, error);
+#ifdef HOST_XSDK
+	/* The image's module is set and judged, or there is none: the threads waiting for that go on (xsdk_wait_for_load_hooks ()) */
+	mono_xsdk_load_hooks_done (assembly->image);
+#endif
+}
+
+static void
+load_aot_module_inner (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer user_data, MonoError *error)
 {
 	char *aot_name, *found_aot_name;
 	MonoAotModule *amodule;
@@ -2080,8 +2093,23 @@ load_aot_module (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer 
 	 * The host's images load on threads of their own while the runtime starts (src/mono/xsdk/tests/host.c): an
 	 * assembly waits here for its own, and for no other.
 	 */
-	if (mono_xsdk_aot_image_wait)
+	if (mono_xsdk_aot_image_wait) {
+		/*
+		 * A wait on the host's condition variable, hundreds of milliseconds from a slow drive: not one a
+		 * collection should have to sit out, so the thread is in GC safe mode for it where it can be (an
+		 * attached thread in GC unsafe mode; CoreLib's load comes before the main thread is attached). The AOT
+		 * lock is not held here; the loader lock may be (a class's setup that loads an assembly), which a
+		 * collection doesn't take.
+		 */
+		gboolean safe = mono_thread_info_current_unchecked () && mono_thread_is_gc_unsafe_mode ();
+		gpointer cookie = NULL;
+		MONO_STACKDATA (stackdata);
+		if (safe)
+			cookie = mono_threads_enter_gc_safe_region_unbalanced_internal (&stackdata);
 		mono_xsdk_aot_image_wait (assembly->aname.name);
+		if (safe)
+			mono_threads_exit_gc_safe_region_unbalanced_internal (cookie, &stackdata);
+	}
 #endif
 
 	mono_aot_lock ();
@@ -2514,6 +2542,81 @@ load_aot_module (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer 
 	}
 }
 
+#ifdef HOST_XSDK
+/*
+ * An assembly another thread has loaded and whose AOT load hook that thread is still running: its image has no AOT
+ * module yet, because load_aot_module () is waiting for the host to load the image (mono_xsdk_aot_image_wait ()),
+ * or has one not yet checked against the assemblies it was compiled with. Looked up now, the method would go to
+ * the JIT and stay its, or mono_aot_resolve_ahead () would pass the assembly by. So wait, in GC safe mode, until
+ * the hook has returned. Not without end, as upstream's wait in mono_aot_get_method () warns: after ten seconds the
+ * caller goes on as it used to.
+ */
+static gint32 xsdk_hook_waits, xsdk_hook_wait_ms;
+gint64 mono_100ns_ticks (void);
+
+static void
+xsdk_wait_for_load_hooks (MonoImage *image)
+{
+	if (!mono_xsdk_load_hooks_pending (image))
+		return;
+	gint64 start = mono_100ns_ticks ();
+	gboolean safe = mono_thread_info_current_unchecked () && mono_thread_is_gc_unsafe_mode ();
+	gpointer cookie = NULL;
+	MONO_STACKDATA (stackdata);
+	if (safe)
+		cookie = mono_threads_enter_gc_safe_region_unbalanced_internal (&stackdata);
+	while (mono_xsdk_load_hooks_pending (image) && mono_100ns_ticks () - start < 10 * 10000000LL)
+		g_usleep (500);
+	if (safe)
+		mono_threads_exit_gc_safe_region_unbalanced_internal (cookie, &stackdata);
+	mono_atomic_inc_i32 (&xsdk_hook_waits);
+	mono_atomic_add_i32 (&xsdk_hook_wait_ms, (gint32)((mono_100ns_ticks () - start) / 10000));
+	if (mono_xsdk_load_hooks_pending (image))
+		g_printerr ("AOT: gave up waiting for %s's image after 10 s; its methods go to the JIT\n", image->assembly_name ? image->assembly_name : "an assembly");
+}
+
+/*
+ * A generic instance's code may be in the image of an assembly other than its class's: the one, among those of its
+ * type arguments, that references the others (aot-compiler.c, add_single_profile_method ()). So before the search of
+ * every registered module, wait for those of them whose hook another thread is still running.
+ */
+static void
+xsdk_wait_for_inst_hooks (MonoGenericInst *inst)
+{
+	if (!inst)
+		return;
+	for (guint i = 0; i < inst->type_argc; ++i) {
+		MonoType *type = inst->type_argv [i];
+		if (type->type == MONO_TYPE_VAR || type->type == MONO_TYPE_MVAR)
+			continue;
+		MonoClass *k = mono_class_from_mono_type_internal (type);
+		while (k && (m_class_get_rank (k) || m_class_get_byval_arg (k)->type == MONO_TYPE_PTR) && m_class_get_element_class (k) != k)
+			k = m_class_get_element_class (k);
+		if (!k)
+			continue;
+		if (mono_class_is_ginst (k))
+			xsdk_wait_for_inst_hooks (mono_class_get_context (k)->class_inst);
+		xsdk_wait_for_load_hooks (m_class_get_image (k));
+	}
+}
+
+/* Whether mono_aot_resolve_ahead () would wait: another thread is still loading the assembly's image. */
+int
+mono_xsdk_aot_image_pending (MonoAssembly *assembly)
+{
+	return mono_xsdk_load_hooks_pending (assembly->image);
+}
+
+/* How many lookups waited for another thread's load hook so far, and for how long in all: for the host's start trace. */
+int
+mono_xsdk_aot_hook_waits (int *milliseconds)
+{
+	if (milliseconds)
+		*milliseconds = xsdk_hook_wait_ms;
+	return xsdk_hook_waits;
+}
+#endif
+
 /*
  * mono_aot_register_module:
  *
@@ -2538,8 +2641,13 @@ mono_aot_register_module (gpointer *aot_info)
 
 	aname = (char *)info->assembly_name;
 
-	/* This could be called before startup */
-	if (aot_modules)
+	/*
+	 * This could be called before startup, and on xsdk while mono_aot_init () runs on another thread (the host's
+	 * image loaders): what is unlocked below is what was locked here, whatever aot_modules has become meanwhile.
+	 * mono_aot_init () makes the mutex before it sets aot_modules.
+	 */
+	gboolean locked = aot_modules != NULL;
+	if (locked)
 		mono_aot_lock ();
 
 	static_aot_modules_lock ();
@@ -2558,7 +2666,7 @@ mono_aot_register_module (gpointer *aot_info)
 		container_assm_name = aname;
 	}
 
-	if (aot_modules)
+	if (locked)
 		mono_aot_unlock ();
 }
 
@@ -2567,6 +2675,8 @@ mono_aot_init (void)
 {
 	mono_os_mutex_init_recursive (&aot_mutex);
 	mono_os_mutex_init_recursive (&aot_page_mutex);
+	/* The mutexes are there for a thread that sees aot_modules set (mono_aot_register_module ()) */
+	mono_memory_barrier ();
 	aot_modules = g_hash_table_new (NULL, NULL);
 
 	mono_install_assembly_load_hook_v2 (load_aot_module, NULL, FALSE);
@@ -4791,6 +4901,14 @@ find_aot_method (MonoMethod *method, MonoAotModule **out_amodule)
 	 * AOT image which contains the reference.
 	 */
 
+#ifdef HOST_XSDK
+	if (method->is_inflated) {
+		MonoGenericContext *context = mono_method_get_context (method);
+		xsdk_wait_for_inst_hooks (context->class_inst);
+		xsdk_wait_for_inst_hooks (context->method_inst);
+	}
+#endif
+
 	/* Make a copy to avoid doing the search inside the aot lock */
 	modules = g_ptr_array_new ();
 	mono_aot_lock ();
@@ -5052,6 +5170,10 @@ mono_aot_get_method (MonoMethod *method, MonoError *error)
 	ERROR_DECL (inner_error);
 
 	error_init (error);
+
+#ifdef HOST_XSDK
+	xsdk_wait_for_load_hooks (image);
+#endif
 
 	if (!(image->aot_module)) {
 		// aot_module was uninitialized
@@ -5331,6 +5453,8 @@ mono_aot_get_method (MonoMethod *method, MonoError *error)
 int
 mono_aot_resolve_ahead (MonoAssembly *assembly, volatile int *stop)
 {
+	/* The assembly may be one the main thread has just loaded and is still waiting for the image of */
+	xsdk_wait_for_load_hooks (assembly->image);
 	MonoAotModule *amodule = assembly->image->aot_module;
 	int count = 0;
 

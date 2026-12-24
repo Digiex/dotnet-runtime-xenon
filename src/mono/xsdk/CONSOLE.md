@@ -2183,7 +2183,7 @@ and .NET starts at once. An assembly waits for its own image, and only for that.
   `static_aot_modules`. The host (`tests/host.c`) returns once that assembly's image is loaded or has failed, or at
   once for an assembly `ni.txt` doesn't list. An image that fails leaves its assembly to the JIT, as it always did,
   and `xsdk_host_ni_missing` waits for the loader to finish before it answers.
-- **The order.** Two loader threads, on hardware threads 3 and 5, each pick the next image by who waits: the image the main
+- **The order.** Two loader threads, on hardware threads 2 and 5 (3 and 5 at first: "After a review" below), each pick the next image by who waits: the image the main
   thread is waiting for, then CoreLib's, then the app's own assembly's (the first line of `app.txt`), then one
   another thread waits for, then `ni.txt`'s order.
 - **The table's lock.** An image's `DllMain` registers it (`mono_aot_register_module`) while the runtime looks
@@ -2205,6 +2205,52 @@ and .NET starts at once. An assembly waits for its own image, and only for that.
 
 A traced start prints who waited: `<assembly> waited N ms for its image on the main thread`, and a total for the
 main thread and for the others.
+
+### After a review (2026-12-24)
+
+A review of the loader found these, fixed the same day:
+
+- **The registration's lock.** `mono_aot_register_module` looked at `aot_modules` once to take the AOT lock and again
+  to release it, and `mono_aot_init` sets it in between when a loader thread registers an image as the runtime
+  starts: an unlock of a mutex never locked. It looks once now.
+- **An assembly found before its image.** An assembly is in the list of loaded ones before its load hooks run, and
+  the AOT hook now waits for the image. A second thread that asked for the same assembly meanwhile (the
+  resolve-ahead thread loads the same ones as `main`) got it with no AOT module: its methods would go to the JIT for
+  good, and `mono_aot_resolve_ahead` returned 0 for it. `metadata/assembly.c` lists the images whose AOT hook is
+  still running, from before the assembly is published until `load_aot_module` returns (the module set and checked
+  against the assemblies it was compiled with), and `mono_aot_get_method` and `mono_aot_resolve_ahead` wait for
+  that, in GC safe mode, ten seconds at most. A generic instance waits for the images of its type arguments'
+  assemblies too, where the compiler may have put it. The resolve-ahead thread doesn't wait while it has others to
+  do: an assembly `main` is still loading (the app's own, a quarter second with all it references) is taken up when
+  it is there.
+  How often it happened: in the builds of the morning 6 starts of 40 resolved 10 850–11 230 methods ahead instead of
+  12 150, one assembly passed by (SkiaSharp's 1 157 methods fit the difference; the untraced logs don't name it).
+  The build measured before these fixes did not show it in 25 starts, and none of its 12 traced starts had a method
+  of an assembly with an image compiled by the JIT because of it. After: 44 of 44 starts resolved 12 000–12 190, 12
+  of them traced, each assembly's count within a hundred of the same in every one. A traced start prints `ahead: N of <assembly>` for
+  each, and how many lookups waited for another thread's image.
+- **The image wait and collections.** The wait in `load_aot_module` was a condition variable's in GC unsafe mode, so
+  a collection asked for meanwhile waited for the image too (long from a slow drive). The thread is in GC safe mode
+  for the wait. The AOT lock isn't held there; the loader lock can be, which a collection doesn't take.
+- **Hardware threads.** The first loader ran on hardware thread 3, where xsdk's splash fades in over the first half
+  second. It runs on 2 now, the app's render thread's, which is idle until the app's first frame: the images were in
+  after 628–653 ms against 651–684 ms, the main thread waited 108–122 ms for its own against 134–171 ms, and the
+  splash was released at 3.32–3.39 s against 3.34–3.37 s (means 3.33 s and 3.37 s; sixteen and eight starts, taken
+  in turn). `NI_LOADER_HW` to `link_check.sh` sets another.
+- **Names in `ni.txt`.** A name of 72 characters or more was passed over without a word: names may have 127 now, a
+  longer one is said in the log and counted missing (`xsdk_host_ni_missing`), and names are compared without regard
+  to case, as the drive does.
+- **Diagnostics.** The large objects' counts (`sgen-los.c`) are kept only once a host asks: with `env:XSDK_GC_LOG=1`
+  from the start, and from the first call of `xsdk_host_large_objects` on (so a first call with reset begins a
+  count); that call takes the collector's lock now. The start trace's tick and byte counters are 64 bits (two
+  halves with a carry: the target has no 64-bit atomic add), where 32 bits wrapped after 214 s. The count of reads
+  before `app.txt` is atomic, and a closed file's descriptor no longer credits the next file's reads to it
+  (`--wrap=close`).
+
+Silverdash's start with all of it, on the devkit as before, `main` to the splash released: 3.31–3.50 s before
+(mean 3.40 s, eight starts) and 3.30–3.39 s after (mean 3.32 s, eight), taken in turn in two folders. Both builds
+are of Silverdash's tree of the afternoon, which starts about 0.1 s later than the morning's 3.22–3.38 s. The
+package built last, its images compiled again by a compiler host of this runtime: 3.28–3.29 s (four starts).
 
 ### What is in a 20.7 MB `default.xex`
 

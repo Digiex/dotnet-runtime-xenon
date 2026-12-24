@@ -1194,15 +1194,30 @@ mono_xsdk_trace_loads (void)
 gboolean mono_xsdk_start_counting;
 static MonoNativeThreadId start_main_thread;
 #define START_KINDS 5 /* the JIT, an AOT method's patches, a read, an open or stat, an assembly's load */
-static gint32 start_counters [2][START_KINDS][3]; /* how many, 100 ns ticks, bytes */
+/*
+ * How many, 100 ns ticks, bytes, and the ticks' and the bytes' upper halves: 32 bits of ticks are 214 s (7 minutes
+ * unsigned), which a traced run outlasts, and the target has no 64-bit atomic addition, so a carry out of the lower
+ * half is added to the upper one.
+ */
+static gint32 start_counters [2][START_KINDS][5];
+
+static void
+start_counter_add (gint32 *low, gint32 *high, gint64 value)
+{
+	guint32 add = (guint32)value;
+	guint32 sum = (guint32)mono_atomic_add_i32 (low, (gint32)add);
+	gint32 carry = (gint32)((guint64)value >> 32) + (sum < add ? 1 : 0);
+	if (carry)
+		mono_atomic_add_i32 (high, carry);
+}
 
 void
 mono_xsdk_start_count (int kind, gint64 ticks, gint64 bytes)
 {
 	gint32 *counters = start_counters [mono_native_thread_id_equals (mono_native_thread_id_get (), start_main_thread) ? 0 : 1][kind];
 	mono_atomic_inc_i32 (&counters [0]);
-	mono_atomic_add_i32 (&counters [1], (gint32)ticks);
-	mono_atomic_add_i32 (&counters [2], (gint32)bytes);
+	start_counter_add (&counters [1], &counters [3], ticks < 0 ? 0 : ticks);
+	start_counter_add (&counters [2], &counters [4], bytes < 0 ? 0 : bytes);
 }
 
 static void
@@ -1231,8 +1246,16 @@ mono_xsdk_start_counters (gint64 *values, int count)
 	for (int thread = 0; thread < 2; thread++) {
 		for (int kind = 0; kind < START_KINDS; kind++) {
 			for (int i = 0; i < 3; i++, n++) {
+				gint32 *counters = start_counters [thread][kind];
+				/* A carry between the two reads shows a value 7 minutes off: read again when the upper half moved */
+				gint32 high = i ? counters [i + 2] : 0;
+				guint32 low = (guint32)counters [i];
+				while (i && high != counters [i + 2]) {
+					high = counters [i + 2];
+					low = (guint32)counters [i];
+				}
 				if (n < count)
-					values [n] = start_counters [thread][kind][i];
+					values [n] = ((gint64)high << 32) | low;
 			}
 		}
 	}
