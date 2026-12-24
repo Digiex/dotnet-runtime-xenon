@@ -1185,6 +1185,60 @@ mono_xsdk_trace_loads (void)
 	mono_install_assembly_load_hook_v2 (trace_load_hook, NULL, TRUE);
 }
 
+/*
+ * A start's accounting (src/mono/xsdk/CONSOLE.md, "A start, step by step"): what the JIT, the AOT methods' patches,
+ * file reads and opens cost so far, on the thread that called mono_xsdk_start_counting_begin (the title's main thread)
+ * and on all the others, for the host to print at each of the start's marks. Off (a flag's test at each place) unless
+ * the host turns it on.
+ */
+gboolean mono_xsdk_start_counting;
+static MonoNativeThreadId start_main_thread;
+#define START_KINDS 5 /* the JIT, an AOT method's patches, a read, an open or stat, an assembly's load */
+static gint32 start_counters [2][START_KINDS][3]; /* how many, 100 ns ticks, bytes */
+
+void
+mono_xsdk_start_count (int kind, gint64 ticks, gint64 bytes)
+{
+	gint32 *counters = start_counters [mono_native_thread_id_equals (mono_native_thread_id_get (), start_main_thread) ? 0 : 1][kind];
+	mono_atomic_inc_i32 (&counters [0]);
+	mono_atomic_add_i32 (&counters [1], (gint32)ticks);
+	mono_atomic_add_i32 (&counters [2], (gint32)bytes);
+}
+
+static void
+start_load_hook (MonoAssemblyLoadContext *alc, MonoAssembly *assembly, gpointer user_data, MonoError *error)
+{
+	mono_xsdk_start_count (4, 0, 0);
+}
+
+/* Before the runtime starts, on the main thread; again once it has started, for the assemblies' loads to count. */
+void
+mono_xsdk_start_counting_begin (int runtime_started)
+{
+	if (runtime_started) {
+		mono_install_assembly_load_hook_v2 (start_load_hook, NULL, TRUE);
+		return;
+	}
+	start_main_thread = mono_native_thread_id_get ();
+	mono_xsdk_start_counting = TRUE;
+}
+
+/* The main thread's counters, then the other threads'; returns how many values there are. */
+int
+mono_xsdk_start_counters (gint64 *values, int count)
+{
+	int n = 0;
+	for (int thread = 0; thread < 2; thread++) {
+		for (int kind = 0; kind < START_KINDS; kind++) {
+			for (int i = 0; i < 3; i++, n++) {
+				if (n < count)
+					values [n] = start_counters [thread][kind][i];
+			}
+		}
+	}
+	return n;
+}
+
 MonoArray*
 mono_gc_alloc_vector (MonoVTable *vtable, size_t size, uintptr_t max_length)
 {

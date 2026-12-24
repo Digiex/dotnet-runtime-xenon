@@ -4790,6 +4790,13 @@ init_method (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMe
  * the caller's (mono_aot_resolve_ahead ()): the class's cctor is left to the load, and so are the patches whose
  * resolving runs managed code or reads what the caller's thread set up, whose GOT slots stay empty for it.
  */
+#ifdef HOST_XSDK
+/* metadata/sgen-mono.c: a start's accounting */
+extern gboolean mono_xsdk_start_counting;
+gint64 mono_100ns_ticks (void);
+void mono_xsdk_start_count (int kind, gint64 ticks, gint64 bytes);
+#endif
+
 static gboolean
 init_method_ext (MonoAotModule *amodule, gpointer info, guint32 method_index, MonoMethod *method, MonoClass *init_class, gboolean ahead, MonoError *error)
 {
@@ -4847,6 +4854,9 @@ init_method_ext (MonoAotModule *amodule, gpointer info, guint32 method_index, Mo
 	else
 		n_patches = 0;
 
+#ifdef HOST_XSDK
+	gint64 patches_start = mono_xsdk_start_counting && n_patches ? mono_100ns_ticks () : 0;
+#endif
 	if (n_patches) {
 		MonoJumpInfo *patches;
 		guint32 *got_slots;
@@ -4929,6 +4939,10 @@ init_method_ext (MonoAotModule *amodule, gpointer info, guint32 method_index, Mo
 
 		mono_mempool_destroy (mp);
 	}
+#ifdef HOST_XSDK
+	if (patches_start)
+		mono_xsdk_start_count (1, mono_100ns_ticks () - patches_start, n_patches);
+#endif
 
 	if (mini_debug_options.load_aot_jit_info_eagerly)
 		jinfo = mono_aot_find_jit_info (amodule->assembly->image, code);

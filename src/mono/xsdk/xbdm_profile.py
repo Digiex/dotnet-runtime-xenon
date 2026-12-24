@@ -174,6 +174,9 @@ def sample(args):
     end = start + args.seconds
     listed = start
     while time.time() < end:
+        if args.interval and samples:
+            # A sample holds its thread for the round trip: taken back to back they slow a title several times over.
+            time.sleep(args.interval)
         if args.refresh and time.time() - listed >= 1:
             # Threads made since: a title's start makes its threads as it goes.
             listed = time.time()
@@ -301,6 +304,7 @@ def main():
     s.add_argument('--refresh', action='store_true')
     s.add_argument('--depth', type=int, default=MAX_FRAMES)
     s.add_argument('--skip')
+    s.add_argument('--interval', type=float, default=0, help='seconds to wait between samples, so the title keeps its speed')
     r = sub.add_parser('report')
     r.add_argument('samples')
     r.add_argument('--elf')

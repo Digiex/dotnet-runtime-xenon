@@ -2132,3 +2132,40 @@ printed wrong; it is BLOCKING) and status 134, whenever the lock happened to be 
 thread's allocation does. One long session's exit record shows it, another ended the same way without one being kept (of four that
 round), and it comes at once with the call in a loop from two connections while a third scrolls. The function now enters the runtime's own state around the two calls
 (`mono_threads_enter_gc_unsafe_region`), and 800 such calls beside scrolls and collections end with status 0.
+
+## A start, step by step (2026-12-24)
+
+`env:XSDK_START_TRACE=1` in `app.txt` makes a start account for itself. Off, it costs a flag's test at each place
+below and two additions a file read; on, about 70 ms of a 4 s start, most of it the lines written.
+
+- **The host's steps** (`tests/host.c`), each with the tick it ended at: the image loader started, `splash.raw` read,
+  the GPU opened for the splash, the splash shown, `app.txt` read, the wait for the images begun, each image's load
+  in milliseconds, how many reads the host made before the trace began, the runtime started. They are printed at
+  .NET's start, as `app.txt`, which carries the switch, is read after the first of them.
+- **Counters** (`mono_xsdk_start_count` in `metadata/sgen-mono.c`), kept for the main thread and for all the others:
+  methods through the JIT (`mini.c`), compiled methods' first calls with their patches resolved (`init_method_ext` in
+  `aot-runtime.c`), file reads, and opens, stats and directory listings (the host wraps xsdk's `read`, `pread`,
+  `open`, `stat` and `opendir`: `link_check.sh`'s `--wrap`), assemblies loaded. Each is a count, 100 ns ticks and
+  bytes. `xsdk_host_start_counters(long[] values, int count)` gives the thirty, then the collections so far and their
+  microseconds, the JIT pool's bytes in use and the caller's hardware thread; Xbox360ADK's `XboxApp.Mark` puts them
+  on every `startup:` line of a traced start. The times are inclusive: a first call's time holds the class loading it
+  sets off and any file that reads, so the columns don't add up to the start. Reads and opens are leaf times.
+- **The JIT's methods by name**, the first 400, with each one's microseconds and bytes (`start: jit ...`): what the
+  images lack.
+- **The files**: every open, stat and listing with its path, tick, duration and thread, and the reads made through
+  it. `xsdk_host_start_counters(null, -1)` writes them to `start-files.txt` beside `default.xex` and ends the list
+  (8 192 entries; the kit calls it when its splash has faded).
+
+Two things about the host's own part came out of it, on Silverdash (22 images, 13.9 MB):
+
+- **`splash.raw` was 3 607 reads.** `fread` through the C library's 1 KB buffer, 450 ms for 3.7 MB, where a whole
+  assembly of 4.9 MB is five reads and 36 ms. The stream is unbuffered now and the pixels one read: 40 ms, and the
+  splash is on screen 0.16 s after `main` instead of 0.59 s. Small reads are dear here, 0.03–0.12 ms each: read
+  whole files.
+- **The images are what `main` waits for.** With the splash quick, the main thread is idle for 0.44 s of the 0.59 s
+  the 22 `XexLoadImage` calls take on their thread (7 ms for a small image, 118 ms for a 3.4 MB one). The runtime
+  could start in that time, CoreLib's image first; not done, as every assembly would then have to wait for its own
+  image, or run through the JIT.
+
+`xbdm_profile.py sample` has `--interval` now: taken back to back, samples hold the thread for most of the time and
+a start took four times as long; at 12 ms apart it's a quarter slower, which a profile can live with.

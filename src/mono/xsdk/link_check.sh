@@ -167,7 +167,11 @@ compression_libraries=("$out/libs/System.IO.Compression.Native/libSystem.IO.Comp
 # host.c compiles a job's assemblies itself, in place of the list Mono's driver hands its AOT compiler (host.c,
 # __wrap_mono_aot_assemblies).
 wrap=()
-if [ "${TITLE:-}" = host.c ]; then wrap=(-Wl,--wrap=mono_aot_assemblies); fi
+# host.c's reads and opens pass through its counters (CONSOLE.md, "A start, step by step"): a flag's test unless
+# app.txt has env:XSDK_START_TRACE=1.
+if [ "${TITLE:-}" = host.c ]; then
+	wrap=(-Wl,--wrap=mono_aot_assemblies -Wl,--wrap=read -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=opendir)
+fi
 if [ -n "${ALLOC_OWNERS:-}" ]; then
 	for name in malloc calloc realloc memalign aligned_alloc posix_memalign free; do wrap+=(-Wl,--wrap=$name); done
 fi

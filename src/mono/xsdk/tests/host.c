@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -550,6 +551,191 @@ extern void **const xsdk_aot_modules[] __attribute__((weak));
 
 static unsigned long long host_ms(void);
 
+// A start, step by step (CONSOLE.md has the name): with "env:XSDK_START_TRACE=1" in app.txt the host prints more of its
+// own steps (each image's load, the splash, the runtime's start), and the runtime counts what the JIT, the AOT
+// methods' patches, file reads and opens cost, on the main thread and on the others, for the app to print with its
+// own marks (xsdk_host_start_counters). The reads and opens pass through the wrappers below in every host
+// (link_check.sh's --wrap), which is a flag's test when the trace is off.
+extern int mono_xsdk_start_counting __attribute__((weak));
+extern void mono_xsdk_start_count(int kind, long long ticks, long long bytes) __attribute__((weak));
+extern void mono_xsdk_start_counting_begin(int runtime_started) __attribute__((weak));
+extern int mono_xsdk_start_counters(long long *values, int count) __attribute__((weak));
+#define START_READ 2
+#define START_OPEN 3
+static int start_trace;
+// Steps before app.txt is read, which says whether to print them: name and time, printed at .NET's start.
+static struct {
+	const char *what;
+	unsigned long long at;
+} early_marks[12];
+static int early_mark_count;
+static char image_times[1536];
+
+static void early_mark(const char *what)
+{
+	if (early_mark_count < (int)(sizeof early_marks / sizeof early_marks[0])) {
+		early_marks[early_mark_count].what = what;
+		early_marks[early_mark_count++].at = host_ms();
+	}
+}
+
+static long long host_ticks(void)
+{
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return (long long)time.tv_sec * 10000000 + time.tv_nsec / 100;
+}
+
+#define START_COUNTING (&mono_xsdk_start_counting && mono_xsdk_start_counting)
+
+// The traced start's files: each open, stat and directory listing with its path, when, how long it took and on which
+// thread, and what was then read through it. host_start_counters writes them to start-files.txt beside default.xex
+// when asked to (a count below zero), which stops the list.
+#define START_FILES 8192
+#define START_DESCRIPTORS 1024
+static struct start_file {
+	char path[84];
+	uint32_t at_ms;
+	uint32_t open_us;
+	uint32_t read_us;
+	uint32_t read_bytes;
+	uint16_t reads;
+	char kind;
+	char main_thread;
+} *start_files;
+static int start_file_count;
+static int16_t start_descriptor_file[START_DESCRIPTORS];
+static pthread_t start_main_thread;
+
+static void start_file_opened(char kind, const char *path, long long started, int file)
+{
+	if (!start_files)
+		return;
+	const int index = __sync_fetch_and_add(&start_file_count, 1);
+	if (index >= START_FILES)
+		return;
+	struct start_file *entry = &start_files[index];
+	const size_t length = strlen(path);
+	// A long path's end says more than its start.
+	snprintf(entry->path, sizeof entry->path, "%s", length < sizeof entry->path ? path : path + length - (sizeof entry->path - 1));
+	entry->at_ms = (uint32_t)(started / 10000);
+	entry->open_us = (uint32_t)((host_ticks() - started) / 10);
+	entry->kind = kind;
+	entry->main_thread = pthread_equal(pthread_self(), start_main_thread) != 0;
+	if (file >= 0 && file < START_DESCRIPTORS)
+		start_descriptor_file[file] = (int16_t)(index + 1);
+}
+
+static void start_file_read(int file, long long ticks, ssize_t bytes)
+{
+	if (!start_files || file < 0 || file >= START_DESCRIPTORS || !start_descriptor_file[file])
+		return;
+	struct start_file *entry = &start_files[start_descriptor_file[file] - 1];
+	entry->read_us += (uint32_t)(ticks / 10);
+	entry->read_bytes += bytes > 0 ? (uint32_t)bytes : 0;
+	entry->reads++;
+}
+
+static void start_files_write(void)
+{
+	struct start_file *files = start_files;
+	if (!files)
+		return;
+	start_files = NULL;
+	FILE *out = fopen(BASE "start-files.txt", "w");
+	if (!out)
+		return;
+	const int count = start_file_count < START_FILES ? start_file_count : START_FILES;
+	fprintf(out, "# at ms, thread (m the main one), kind (o open, s stat, d directory), open us, reads, bytes read, read us, path\n");
+	for (int i = 0; i < count; i++)
+		fprintf(out, "%u %c %c %u %u %u %u %s\n", (unsigned)files[i].at_ms, files[i].main_thread ? 'm' : '-', files[i].kind,
+			(unsigned)files[i].open_us, (unsigned)files[i].reads, (unsigned)files[i].read_bytes, (unsigned)files[i].read_us,
+			files[i].path);
+	fclose(out);
+	printf("host: %d files of the start listed in start-files.txt%s\n", count, start_file_count > START_FILES ? " (more were opened)" : "");
+}
+
+#pragma weak __real_read
+#pragma weak __real_pread
+#pragma weak __real_open
+#pragma weak __real_stat
+#pragma weak __real_opendir
+ssize_t __real_read(int file, void *buffer, size_t bytes);
+ssize_t __real_pread(int file, void *buffer, size_t bytes, off_t offset);
+int __real_open(const char *path, int flags, ...);
+int __real_stat(const char *path, struct stat *status);
+DIR *__real_opendir(const char *path);
+
+// The reads before app.txt says whether the start is traced (the splash's picture, app.txt): how many, and their
+// bytes. Two additions a read, in every start.
+static unsigned early_reads, early_read_bytes;
+
+ssize_t __wrap_read(int file, void *buffer, size_t bytes)
+{
+	if (!START_COUNTING) {
+		const ssize_t got = __real_read(file, buffer, bytes);
+		early_reads++;
+		early_read_bytes += got > 0 ? (unsigned)got : 0;
+		return got;
+	}
+	const long long start = host_ticks();
+	const ssize_t got = __real_read(file, buffer, bytes);
+	const long long took = host_ticks() - start;
+	mono_xsdk_start_count(START_READ, took, got > 0 ? got : 0);
+	start_file_read(file, took, got);
+	return got;
+}
+
+ssize_t __wrap_pread(int file, void *buffer, size_t bytes, off_t offset)
+{
+	if (!START_COUNTING)
+		return __real_pread(file, buffer, bytes, offset);
+	const long long start = host_ticks();
+	const ssize_t got = __real_pread(file, buffer, bytes, offset);
+	const long long took = host_ticks() - start;
+	mono_xsdk_start_count(START_READ, took, got > 0 ? got : 0);
+	start_file_read(file, took, got);
+	return got;
+}
+
+int __wrap_open(const char *path, int flags, ...)
+{
+	// The mode matters only with O_CREAT; passed on as given either way.
+	va_list arguments;
+	va_start(arguments, flags);
+	const int mode = va_arg(arguments, int);
+	va_end(arguments);
+	if (!START_COUNTING)
+		return __real_open(path, flags, mode);
+	const long long start = host_ticks();
+	const int file = __real_open(path, flags, mode);
+	mono_xsdk_start_count(START_OPEN, host_ticks() - start, 0);
+	start_file_opened('o', path, start, file);
+	return file;
+}
+
+int __wrap_stat(const char *path, struct stat *status)
+{
+	if (!START_COUNTING)
+		return __real_stat(path, status);
+	const long long start = host_ticks();
+	const int result = __real_stat(path, status);
+	mono_xsdk_start_count(START_OPEN, host_ticks() - start, 0);
+	start_file_opened('s', path, start, -1);
+	return result;
+}
+
+DIR *__wrap_opendir(const char *path)
+{
+	if (!START_COUNTING)
+		return __real_opendir(path);
+	const long long start = host_ticks();
+	DIR *directory = __real_opendir(path);
+	mono_xsdk_start_count(START_OPEN, host_ticks() - start, 0);
+	start_file_opened('d', path, start, -1);
+	return directory;
+}
+
 // One AOT image in a title DLL at a base of its own (Xbox360ADK's Adk360.Build nidll writes them) whose ordinal 1 is
 // its image's info symbol, what xsdk_aot_modules lists for linked images: loaded and registered, so its assembly's code
 // comes from it once the assembly loads, even with the runtime already running (mono_aot_register_module takes its
@@ -595,7 +781,11 @@ static void load_ni_dlls(void)
 		if (!line[0])
 			continue;
 		snprintf(path, sizeof path, "game:\\%s", line);
+		const unsigned long long image_started = host_ms();
 		const int status = load_ni_dll(path);
+		const size_t noted = strlen(image_times);
+		if (noted + strlen(line) + 16 < sizeof image_times)
+			snprintf(image_times + noted, sizeof image_times - noted, "%s%s %llu", noted ? ", " : "", line, host_ms() - image_started);
 		if (status) {
 			printf("host: %s not loaded: 0x%08X\n", line, (unsigned)status);
 			add_missing_image(line);
@@ -927,6 +1117,36 @@ static int host_memory(long long *values, int count)
 extern int xsdk_alloc_owners_write(const char *path) __attribute__((weak));
 extern void mono_xsdk_trace_loads(void) __attribute__((weak));
 
+// The start's counters for the app's marks (XboxApp.Mark prints them when XSDK_START_TRACE is set): the runtime's
+// thirty (mono_xsdk_start_counters: main thread then the others; the JIT, AOT methods' patches, reads, opens and
+// stats, assemblies loaded; each a count, 100 ns ticks and bytes), then the collections so far, their microseconds,
+// the JIT pool's bytes used, and the hardware thread the caller is on. Returns how many values there are, 0 with the trace off. Takes no runtime lock.
+static int host_start_counters(long long *values, int count)
+{
+	if (!start_trace)
+		return 0;
+	if (count < 0) {
+		start_files_write();
+		return 0;
+	}
+	long long all[34] = {0};
+	mono_xsdk_start_counters(all, 30);
+	if (mono_gc_collection_history) {
+		const char *reason;
+		int generation, microseconds, heap_kb, los_kb;
+		long long when;
+		for (int i = 0; mono_gc_collection_history(i, &reason, &generation, &microseconds, &heap_kb, &los_kb, &when); i++) {
+			all[30]++;
+			all[31] += microseconds;
+		}
+	}
+	all[32] = (long long)mono_xsdk_jit_used();
+	all[33] = xsdk_thread_hardware_thread();
+	for (int i = 0; i < 34 && i < count; i++)
+		values[i] = all[i];
+	return 34;
+}
+
 static int host_alloc_owners(void)
 {
 	return xsdk_alloc_owners_write ? xsdk_alloc_owners_write("/game:/alloc-owners.txt") : -1;
@@ -967,6 +1187,9 @@ static uint32_t *read_picture(const char *path, uint32_t size[2])
 	size[0] = size[1] = 0;
 	if (!file)
 		return NULL;
+	// Unbuffered: the pixels then come in one read. Through the C library's 1 KB buffer a 1280x720 picture was 3600
+	// reads, 450 ms of a start on the main thread.
+	setvbuf(file, NULL, _IONBF, 0);
 	if (fread(size, sizeof(uint32_t) * 2, 1, file) != 1 || size[0] == 0 || size[1] == 0 || size[0] > SCREEN_WIDTH ||
 		size[1] > SCREEN_HEIGHT) {
 		printf("host: %s: not an image\n", path);
@@ -994,6 +1217,7 @@ static void show_splash(void)
 	uint32_t *pixels = read_picture(BASE "splash.raw", size);
 	NTSTATUS status;
 
+	early_mark("splash.raw read");
 	if (!pixels)
 		return;
 	// The console's boot animation keeps flipping its own frames until the GPU is taken, so a splash shown before
@@ -1004,6 +1228,7 @@ static void show_splash(void)
 		free(pixels);
 		return;
 	}
+	early_mark("GPU opened for the splash");
 	xsdk_splash_set_image(pixels, size[0], size[1]);
 	status = xsdk_splash_begin();
 	xsdk_splash_set_image(NULL, 0, 0);
@@ -1260,8 +1485,10 @@ int main(void)
 	else {
 		start_ni_loader();
 #ifdef HOST_V4X
+		early_mark("image loader started");
 		show_splash();
 #endif
+		early_mark("splash shown");
 	}
 	const char *keys[] = {
 		"TRUSTED_PLATFORM_ASSEMBLIES",
@@ -1281,6 +1508,13 @@ int main(void)
 		// The driver opens what it's given, so it gets CoreLib, which is there; __wrap_mono_aot_assemblies opens the rest.
 		argv[2] = app_path("System.Private.CoreLib");
 		argv[argc = 3] = NULL;
+	}
+	early_mark("app.txt read");
+	start_trace = getenv("XSDK_START_TRACE") != NULL && &mono_xsdk_start_counting_begin;
+	if (start_trace) {
+		start_main_thread = pthread_self();
+		start_files = calloc(START_FILES, sizeof *start_files);
+		mono_xsdk_start_counting_begin(0);
 	}
 	if (!regression) {
 		last_exit_written = last_exit_time();
@@ -1309,8 +1543,16 @@ int main(void)
 		mono_aot_register_module((void **)*xsdk_aot_modules[i]); // each module's _info symbol points at its info
 	if (xsdk_aot_modules)
 		printf("host: AOT images linked in\n");
-	else if (mono_aot_register_module && !is_job)
+	else if (mono_aot_register_module && !is_job) {
+		early_mark("native libraries registered, waiting for the images");
 		finish_ni_loader();
+	}
+	if (start_trace) {
+		for (int i = 0; i < early_mark_count; i++)
+			printf("host: %s at %llu ms\n", early_marks[i].what, early_marks[i].at);
+		printf("host: images, ms each: %s\n", image_times);
+		printf("host: %u reads of %u bytes before the trace began\n", early_reads, early_read_bytes);
+	}
 	// Path.GetTempPath's folder: /tmp isn't a drive here.
 	mkdir(BASE "tmp", 0777);
 	setenv("TMPDIR", BASE "tmp/", 0);
@@ -1330,6 +1572,7 @@ int main(void)
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_ni_missing", (void *)host_ni_missing) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_memory", (void *)host_memory) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_alloc_owners", (void *)host_alloc_owners) != 0 ||
+		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_start_counters", (void *)host_start_counters) != 0 ||
 		mono_xsdk_pinvoke_register("__Internal", "xsdk_host_large_objects", (void *)host_large_objects) != 0 ||
 		register_natives() != 0 || mono_test_register() != 0) {
 		printf("host: registering native functions failed\n");
@@ -1356,6 +1599,10 @@ int main(void)
 	if (!domain) {
 		printf("host: the JIT didn't start\n");
 		return 1;
+	}
+	if (start_trace) {
+		mono_xsdk_start_counting_begin(1);
+		printf("host: runtime started at %llu ms\n", host_ms());
 	}
 	// env:XSDK_LOAD_TRACE=1: each assembly's load from here on, with the managed calls it came from.
 	if (mono_xsdk_trace_loads && getenv("XSDK_LOAD_TRACE"))

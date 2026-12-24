@@ -4297,6 +4297,12 @@ mono_update_jit_stats (MonoCompile *cfg)
  *
  *   Main entry point for the JIT.
  */
+#ifdef HOST_XSDK
+/* metadata/sgen-mono.c: a start's accounting */
+extern gboolean mono_xsdk_start_counting;
+void mono_xsdk_start_count (int kind, gint64 ticks, gint64 bytes);
+#endif
+
 gpointer
 mono_jit_compile_method_inner (MonoMethod *method, int opt, MonoError *error)
 {
@@ -4315,6 +4321,18 @@ mono_jit_compile_method_inner (MonoMethod *method, int opt, MonoError *error)
 	gint64 jit_time = 0;
 	mono_time_track_end (&jit_time, start);
 	UnlockedAdd64 (&mono_jit_stats.jit_time, jit_time);
+#ifdef HOST_XSDK
+	if (mono_xsdk_start_counting) {
+		/* The traced start's first methods through the JIT by name, with what each took: what its images lack. */
+		static gint32 named;
+		mono_xsdk_start_count (0, jit_time, cfg->code_len);
+		if (mono_atomic_inc_i32 (&named) <= 400) {
+			char *name = mono_method_full_name (cfg->method, TRUE);
+			printf ("start: jit %d us, %d bytes: %s\n", (int)(jit_time / 10), (int)cfg->code_len, name);
+			g_free (name);
+		}
+	}
+#endif
 
 	prof_method = cfg->method;
 
