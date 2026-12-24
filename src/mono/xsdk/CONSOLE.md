@@ -2109,21 +2109,26 @@ thread as it decodes a method's patches. Refusing those loads on the thread woul
 good. Taken out again; what remains to try is trimming the IL the images make unreachable, which no tool does for a
 profile-only image.
 
-The churn is where it was expected: the resolve-ahead thread's mempools (50 MB asked for and freed over a start, a
-megabyte at a time) and Skia's draw operations (35 MB of `operator new` in `drawGlyphRunList` and `addDrawOp` over a
-tour, freed each frame). Neither holds memory.
+The churn, over a start and a tour of the pages (`--churn`): Skia's draw operations, about 580 MB of `operator new`
+asked for and freed frame by frame (`drawGlyphRunList`, `OpsTask::addDrawOp`, `TextureOp::Make`, 35 MB the largest
+single owner); `mono_metadata_type_dup_with_cmods`, 176 MB a kilobyte at a time as generic types are inflated; and
+the mempools a method's patches are decoded into as it is initialised, 50 MB in 6 500 blocks. None of it holds
+memory, and none was changed.
+
+The map and the `nm` listing given to `alloc_owners.py` must be those of the very link that made the host: one from
+another link of the same sources names the owners wrongly without saying so.
 
 **The JIT pool** of an ADK app is 8 MB of its image. Silverdash uses 0.6-0.7 MB of it by its hub, 1.0-1.3 MB after a
-tour of its pages, and 1.5-1.9 MB after the tour and its six test suites, the plug-in suite's JIT-compiled plug-ins
-included (61 runs' `JIT pool` lines). A 4 MB pool would free 4 MB and leave twice the most ever used; a full pool
-ends the app, and a plug-in without native images is compiled into it whole, so a dashboard that loads strangers'
-plug-ins keeps the 8.
+tour of its pages, and 1.5-1.9 MB after the tour and its six test suites (61 runs' `JIT pool` lines). No plug-in was installed in any
+of them. A 4 MB pool would free 4 MB and leave 2.1 MB over the most ever used. Silverdash compiles a plug-in's image
+on the console at its first use, so a plug-in's code comes out of the pool only when that leaves no image, and how
+much one takes then wasn't measured; a full pool ends the app, so it was left at 8.
 
 **A host function that takes a runtime lock** must not do it as the P/Invoke it is. `xsdk_host_memory` (the round
 before) calls `mono_gc_get_used_size`, which takes the collector's lock; a thread inside a P/Invoke is in the
 runtime's blocking state, and waiting for a runtime lock from there is a transition the runtime refuses: the app
 ended with `mono_coop_mutex_lock Cannot transition thread ... from STARTING with DO_BLOCKING` (the state's name is
 printed wrong; it is BLOCKING) and status 134, whenever the lock happened to be held, which a collection or another
-thread's allocation does. Seen in two of three long sessions and at once with the call in a loop from two
-connections while a third scrolls. The function now enters the runtime's own state around the two calls
+thread's allocation does. One long session's exit record shows it, another ended the same way without one being kept (of four that
+round), and it comes at once with the call in a loop from two connections while a third scrolls. The function now enters the runtime's own state around the two calls
 (`mono_threads_enter_gc_unsafe_region`), and 800 such calls beside scrolls and collections end with status 0.
