@@ -14075,23 +14075,68 @@ inst_references_image (MonoGenericInst *inst, MonoImage *image)
 }
 
 #ifdef HOST_XSDK
-/* The image of the first type argument, looked for inside generic arguments too, that isn't CoreLib's; NULL for none. */
-static MonoImage *
-inst_first_image (MonoGenericInst *inst)
+/*
+ * Whether the image's assembly references the other's, itself or through its references; CoreLib every assembly
+ * does. An image names each assembly its code reaches and is left unused, its whole assembly to the JIT, once one of
+ * them is another build, and an image is kept for as long as its assembly and that assembly's references stay the
+ * same (the kit's image cache): so code goes only into an image whose assembly references all that the code names.
+ */
+static gboolean
+xsdk_image_reaches (MonoImage *from, MonoImage *to, GHashTable *seen)
+{
+	if (from == to || to == mono_defaults.corlib)
+		return TRUE;
+	if (g_hash_table_lookup (seen, from))
+		return FALSE;
+	g_hash_table_insert (seen, from, from);
+	int rows = table_info_get_rows (&from->tables [MONO_TABLE_ASSEMBLYREF]);
+	for (int i = 0; i < rows; ++i) {
+		if (!from->references || !from->references [i])
+			mono_assembly_load_reference (from, i);
+		MonoAssembly *reference = from->references ? from->references [i] : NULL;
+		if (reference && reference != REFERENCE_MISSING && reference->image && xsdk_image_reaches (reference->image, to, seen))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* The same from the image being compiled, remembered for each image asked about. */
+static gboolean
+xsdk_acfg_reaches (MonoAotCompile *acfg, MonoImage *to)
+{
+	static GHashTable *answers;
+	if (to == acfg->image || to == mono_defaults.corlib)
+		return TRUE;
+	if (!answers)
+		answers = g_hash_table_new (NULL, NULL);
+	gpointer answer = g_hash_table_lookup (answers, to);
+	if (!answer) {
+		GHashTable *seen = g_hash_table_new (NULL, NULL);
+		answer = GINT_TO_POINTER (xsdk_image_reaches (acfg->image, to, seen) ? 1 : 2);
+		g_hash_table_destroy (seen);
+		g_hash_table_insert (answers, to, answer);
+	}
+	return GPOINTER_TO_INT (answer) == 1;
+}
+
+/*
+ * The images of an instance's type arguments, those of generic arguments' own arguments too: *named when the image
+ * being compiled is among them, *reached cleared when its assembly doesn't reference one of them.
+ */
+static void
+xsdk_inst_images (MonoAotCompile *acfg, MonoGenericInst *inst, gboolean *named, gboolean *reached)
 {
 	for (guint i = 0; i < inst->type_argc; ++i) {
 		MonoClass *k = mono_class_from_mono_type_internal (inst->type_argv [i]);
-		if (mono_class_is_ginst (k)) {
-			MonoImage *inner = inst_first_image (mono_class_get_context (k)->class_inst);
-			if (inner)
-				return inner;
-		}
 		while (m_class_get_rank (k) || m_class_get_byval_arg (k)->type == MONO_TYPE_PTR)
 			k = m_class_get_element_class (k);
-		if (m_class_get_image (k) != mono_defaults.corlib)
-			return m_class_get_image (k);
+		if (mono_class_is_ginst (k))
+			xsdk_inst_images (acfg, mono_class_get_context (k)->class_inst, named, reached);
+		if (m_class_get_image (k) == acfg->image)
+			*named = TRUE;
+		else if (!xsdk_acfg_reaches (acfg, m_class_get_image (k)))
+			*reached = FALSE;
 	}
-	return NULL;
 }
 #endif
 
@@ -14157,17 +14202,19 @@ add_single_profile_method (MonoAotCompile *acfg, MonoMethod *method)
 	/*
 	 * With every assembly of the profile loaded (resolve_profile_data ()), the rules below would put an instance
 	 * into the image of each assembly it names, CoreLib's included for any int or IntPtr. One image has it instead:
-	 * that of the first type argument that isn't CoreLib's, else the generic type's own. The runtime looks through
-	 * every loaded image for an instance (find_aot_method ()), and that assembly is loaded whenever the instance
-	 * exists.
+	 * that of the assembly among those it names (the generic type's, the type arguments') which references all the
+	 * others, as only that image can name them all (xsdk_image_reaches ()); there is at most one, and where there is
+	 * none (two assemblies that don't know each other) the instance stays the JIT's. The runtime looks through every
+	 * loaded image for an instance (find_aot_method ()), and that assembly is loaded whenever the instance exists.
 	 */
 	{
-		MonoImage *owner = ctx->class_inst ? inst_first_image (ctx->class_inst) : NULL;
-		if (!owner && ctx->method_inst)
-			owner = inst_first_image (ctx->method_inst);
-		if (!owner)
-			owner = m_class_get_image (method->klass);
-		if (owner != acfg->image)
+		MonoImage *generic = m_class_get_image (method->klass);
+		gboolean named = generic == acfg->image, reached = xsdk_acfg_reaches (acfg, generic);
+		if (ctx->class_inst)
+			xsdk_inst_images (acfg, ctx->class_inst, &named, &reached);
+		if (ctx->method_inst)
+			xsdk_inst_images (acfg, ctx->method_inst, &named, &reached);
+		if (!named || !reached)
 			return 0;
 		add_profile_method (acfg, method);
 		return 1;

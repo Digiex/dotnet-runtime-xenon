@@ -2183,20 +2183,23 @@ and .NET starts at once. An assembly waits for its own image, and only for that.
   `static_aot_modules`. The host (`tests/host.c`) returns once that assembly's image is loaded or has failed, or at
   once for an assembly `ni.txt` doesn't list. An image that fails leaves its assembly to the JIT, as it always did,
   and `xsdk_host_ni_missing` waits for the loader to finish before it answers.
-- **The order.** One loader thread, on hardware thread 3, picks the next image by who waits: the image the main
+- **The order.** Two loader threads, on hardware threads 3 and 5, each pick the next image by who waits: the image the main
   thread is waiting for, then CoreLib's, then the app's own assembly's (the first line of `app.txt`), then one
   another thread waits for, then `ni.txt`'s order.
 - **The table's lock.** An image's `DllMain` registers it (`mono_aot_register_module`) while the runtime looks
   assemblies up, so the hash table has a spin lock of its own now; it was written only before the runtime started.
-- **What it gave**, Silverdash on the devkit, 1080p, untraced, `main` to the splash released: 3.78–3.88 s (six
-  starts) to 3.68–3.80 s (four), about 0.1 s. Traced, the main thread waited 153 ms for images where it had waited
+- **What it gave**, Silverdash on the devkit, 1080p, untraced, `main` to the splash released, with one loader
+  thread: 3.78–3.88 s (six starts) to 3.68–3.80 s (four), about 0.1 s. Traced, the main thread waited 153 ms for images where it had waited
   437 ms, and "Main entered" came at 825 ms instead of 921 ms.
 - **Why not more.** The main thread still needs nearly every image before `Main`: an image's load resolves the
   assemblies it references, and each of those waits for its own image. The 22 loads took 756 ms beside a running
   runtime against 590 ms alone, as both read the drive and the runtime's start takes CPU the loader's page hashing
   wants.
-- **Two loader threads** (hardware threads 3 and 5) do overlap, 691 ms for the 22 against 740 ms, but the start was
-  no sooner (3.73 s, against a mean of 3.73 s with one): left at one (`NI_LOADERS`).
+- **Two loader threads rather than one**: the kernel does load two images at once, if not twice as fast. The 23
+  images of the day's last build were in after 691 ms against 730–767 ms, the main thread waited 104 ms against
+  198–224 ms, and the splash was released at 3.24–3.33 s against 3.25–3.43 s, eight starts of each taken in turn in
+  two folders (means 3.30 s and 3.35 s). A first try, one start before the loader had its order, had shown
+  nothing. `NI_LOADERS=1` to `link_check.sh` links a host with one.
 - **The resolve-ahead thread held back** until every image was in, so that the drive was the loader's: 0.1 s slower
   (3.60–3.70 s against 3.51–3.55 s in the same session). It starts with the runtime, as before.
 
@@ -2231,12 +2234,18 @@ start uses; it would have to become a title DLL of its own, loaded at the first 
 - `mono_marshal_get_runtime_invoke` keyed the wrappers for a signature over `object` alone (a static constructor's, a
   finalizer's, `void (this)`) by the method's image, so each assembly's first static constructor compiled its own
   copy of `runtime_invoke_void`: 36 wrappers and 21 ms in a start of Silverdash. They are CoreLib's now
-  (`metadata/marshal.c`, under `HOST_XSDK`): 10 wrappers, 6 ms.
+  (`metadata/marshal.c`, under `HOST_XSDK`): 10 wrappers, 6–9 ms.
 - **A profile's generic instances that named an assembly not loaded were dropped**: each assembly is compiled in a
   run of its own, with only its references loaded, so `ConcurrentDictionary<IntPtr, SKObject>`, recorded in the
   profile, was in nobody's image and went through the JIT at every start. `resolve_profile_data`
   (`mini/aot-compiler.c`) loads the assembly a profile names when it is beside the one being compiled, and
-  `add_single_profile_method` gives an instance that can't be shared to one image only: that of its first type
-  argument outside CoreLib, the class's before the method's, else the generic type's own. Silverdash's start: 264
-  methods and 399 ms through the JIT (all threads, a traced start, which compiles some of its own) to 220 and
-  260 ms; the images together went from 13.94 MB to 13.86 MB.
+  `add_single_profile_method` gives an instance that can't be shared to one image only: that of the assembly, among
+  those the instance names (the generic type's and its type arguments'), which references all the others. Only
+  that image may name them: an image is left unused, its whole assembly to the JIT, once an assembly it names is
+  another build, and the kit keeps an image for as long as its assembly and what that references stay the same.
+  (The first version gave the instance to its first type argument's image, and `Avalonia.Base`'s image named
+  `Avalonia.Controls` and `SkiaSharp`, which it doesn't reference: right in that build, stale without a word after
+  the next change to either.) Where no assembly references the rest, the instance stays the JIT's. Silverdash's
+  start, up to its splash's release (all threads, a traced start, which compiles some methods of its own): 231
+  methods and 298 ms through the JIT before, 133 and 137 ms with this, the shared wrapper and the profile recorded
+  again; the images together are 13.9 MB as before.

@@ -773,8 +773,10 @@ static void add_missing_image(const char *file)
 // runtime now asks for each assembly's image as the assembly loads (mono_xsdk_aot_image_wait, from load_aot_module),
 // and waits for that one alone: CoreLib's goes first, then whichever a waiting assembly wants, then the list's order.
 #define NI_IMAGES 128
+// Two: Silverdash's 23 images were in after 691 ms where one thread took 730-767 ms, and its splash was released
+// 0.06 s sooner over eight starts of each, taken in turn (2026-12-24). link_check.sh's NI_LOADERS sets another count.
 #ifndef NI_LOADERS
-#define NI_LOADERS 1
+#define NI_LOADERS 2
 #endif
 // Not the resolve-ahead thread's (4), which now runs while the images still load.
 #define NI_LOADER_HARDWARE_THREAD 3
