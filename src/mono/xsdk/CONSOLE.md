@@ -2224,14 +2224,21 @@ A review of the loader found these, fixed the same day:
   do: an assembly `main` is still loading (the app's own, a quarter second with all it references) is taken up when
   it is there.
   How often it happened: in the builds of the morning 6 starts of 40 resolved 10 850–11 230 methods ahead instead of
-  12 150, one assembly passed by (SkiaSharp's 1 157 methods fit the difference; the untraced logs don't name it).
-  The build measured before these fixes did not show it in 25 starts, and none of its 12 traced starts had a method
-  of an assembly with an image compiled by the JIT because of it. After: 44 of 44 starts resolved 12 000–12 190, 12
-  of them traced, each assembly's count within a hundred of the same in every one. A traced start prints `ahead: N of <assembly>` for
+  12 150, which reads as one assembly passed by (SkiaSharp's 1 157 methods fit the difference; the untraced logs
+  don't name it). The build measured before these fixes did not show it in 25 starts, and none of its 12 traced
+  starts had a method of an assembly with an image compiled by the JIT because of it, so the 44 of 44 starts that
+  resolved 12 000–12 190 afterwards (12 traced, each assembly's count within a hundred of the same in every one)
+  don't prove the fix by themselves. What shows the wait at work: before the resolve-ahead thread learned to take
+  other assemblies first, it met the app's assembly in every start while `main` was still in its load hook, waited
+  250–285 ms there (eight starts) and then resolved the assembly in full; no wait ran into its ten seconds. The
+  race was not forced in a test. Other readers of an image's module (the cached class data, a method looked up by
+  token) don't wait: they find no module and take their slow path, as before. A traced start prints `ahead: N of <assembly>` for
   each, and how many lookups waited for another thread's image.
 - **The image wait and collections.** The wait in `load_aot_module` was a condition variable's in GC unsafe mode, so
   a collection asked for meanwhile waited for the image too (long from a slow drive). The thread is in GC safe mode
-  for the wait. The AOT lock isn't held there; the loader lock can be, which a collection doesn't take.
+  for the wait. The AOT lock isn't held there; the loader lock can be, which the collector doesn't take. None of
+  the fifteen places that hold the AOT lock allocates managed memory: hash tables and bit sets of the C heap, a
+  page's protection, counters.
 - **Hardware threads.** The first loader ran on hardware thread 3, where xsdk's splash fades in over the first half
   second. It runs on 2 now, the app's render thread's, which is idle until the app's first frame: the images were in
   after 628–653 ms against 651–684 ms, the main thread waited 108–122 ms for its own against 134–171 ms, and the
@@ -2248,7 +2255,9 @@ A review of the loader found these, fixed the same day:
   (`--wrap=close`).
 
 Silverdash's start with all of it, on the devkit as before, `main` to the splash released: 3.31–3.50 s before
-(mean 3.40 s, eight starts) and 3.30–3.39 s after (mean 3.32 s, eight), taken in turn in two folders. Both builds
+(mean 3.40 s, eight starts) and 3.30–3.39 s after (mean 3.32 s, eight). The two were not taken in turn with each
+other but in two batches an hour apart, each in turn with the same third build, which read 3.32–3.38 s in the first
+and 3.31–3.39 s in the second. Both builds
 are of Silverdash's tree of the afternoon, which starts about 0.1 s later than the morning's 3.22–3.38 s. The
 package built last, its images compiled again by a compiler host of this runtime: 3.28–3.29 s (four starts).
 
