@@ -258,12 +258,16 @@ static int ends_with_dll(const char *name)
 // A package in one file (the Xbox 360 ADK's Adk360SingleFile): the assemblies, the AOT images and the lists that name
 // them follow the XEX in default.xex, which the console's loader reads by its headers' sizes and no further. The file
 // ends with 32 bytes: BUNDLE_MAGIC, then the index's offset, its bytes and the number of files, big-endian; the
-// index is text, a line each, "<offset> <bytes> <name>". A file beside default.xex goes before the one of its name in
-// here: an image compiled on the console, a list someone edited.
-#define BUNDLE_MAGIC "ADK360 BUNDLE 1\n"
+// index is text, a line each, "<offset> <bytes there> <the file's bytes> <name>". A file that takes fewer bytes there
+// than it has is one LZ4 block, unpacked as it's read (lz4_block.h): a third of the images' bytes to read, and the
+// console is still given plain images, which it loads sooner than compressed ones. A file beside default.xex goes
+// before the one of its name in here: an image compiled on the console, a list someone edited.
+#include "lz4_block.h"
+#define BUNDLE_MAGIC "ADK360 BUNDLE 2\n"
 struct bundle_entry {
 	char *name;
-	uint32_t offset, bytes;
+	// Where it is, the bytes it takes there, and its own.
+	uint32_t offset, packed, bytes;
 	// Beside default.xex too: that one is used.
 	int loose;
 	// Read whole for the runtime (mono_xsdk_bundle_assembly), once.
@@ -303,10 +307,12 @@ static void open_bundle(void)
 	for (char *line; (line = strtok_r(rest, "\r\n", &rest)) && bundle_count < (int)footer.count;) {
 		char *end;
 		const unsigned long offset = strtoul(line, &end, 10);
+		const unsigned long packed = strtoul(end, &end, 10);
 		const unsigned long bytes = strtoul(end, &end, 10);
-		if (*end != ' ' || !end[1] || (uint64_t)offset + bytes > (uint64_t)info.st_size)
+		if (*end != ' ' || !end[1] || (uint64_t)offset + packed > (uint64_t)info.st_size || packed > bytes)
 			continue;
-		bundle[bundle_count++] = (struct bundle_entry){.name = end + 1, .offset = (uint32_t)offset, .bytes = (uint32_t)bytes};
+		bundle[bundle_count++] = (struct bundle_entry){
+			.name = end + 1, .offset = (uint32_t)offset, .packed = (uint32_t)packed, .bytes = (uint32_t)bytes};
 	}
 	bundle_file = file;
 	int loose = 0;
@@ -330,13 +336,28 @@ static struct bundle_entry *bundle_find(const char *name)
 }
 
 // Its bytes into buffer, which has room for them. pread: the image reader's thread and the main one both read here.
+static unsigned long long bundle_unpack_ticks;
+static long long host_ticks(void);
+
 static int bundle_read(const struct bundle_entry *entry, void *buffer)
 {
+	// A packed one is read into memory of its own, given back at once (xsdk's heap keeps what it's given).
+	void *to = buffer;
+	if (entry->packed < entry->bytes &&
+		(to = mmap(NULL, entry->packed, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) == MAP_FAILED)
+		return 0;
 	size_t got = 0;
-	for (ssize_t part; got < entry->bytes &&
-		(part = pread(bundle_file, (char *)buffer + got, entry->bytes - got, (off_t)entry->offset + (off_t)got)) > 0;)
+	for (ssize_t part; got < entry->packed &&
+		(part = pread(bundle_file, (char *)to + got, entry->packed - got, (off_t)entry->offset + (off_t)got)) > 0;)
 		got += (size_t)part;
-	return got == entry->bytes;
+	int ok = got == entry->packed;
+	if (to != buffer) {
+		const long long started = host_ticks();
+		ok = ok && lz4_block_decode(to, entry->packed, buffer, entry->bytes) == entry->bytes;
+		(void)__sync_fetch_and_add(&bundle_unpack_ticks, (unsigned long long)(host_ticks() - started));
+		munmap(to, entry->packed);
+	}
+	return ok;
 }
 
 // A text file of the package whole, from beside default.xex or from the bundle, with a zero after it; or NULL.
@@ -1196,6 +1217,8 @@ static void load_ni_dlls(void)
 			   "%llu ms\n",
 			ni_loaded, host_ms() - ni_started, ni_main_waited_ms, ni_others_waited_ms, ni_from_memory_count, ni_read_ms,
 			ni_memory_load_ms, ni_file_load_ms);
+		if (bundle_unpack_ticks)
+			printf("host: %llu ms of that unpacking what the bundle holds packed, assemblies too\n", bundle_unpack_ticks / 10000);
 		if (start_trace) {
 			printf("host: images, ms each, at %llu ms:", host_ms());
 			for (int i = 0; i < ni_count; i++)
