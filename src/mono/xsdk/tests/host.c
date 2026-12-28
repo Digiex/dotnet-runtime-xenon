@@ -93,7 +93,10 @@ __asm__(".section .jit.host,\"awx\",@nobits\n"
 // pool's size can be set after the link by adding pages of code there, as the Xbox 360 ADK's adk360 does for
 // Adk360AotJitPool, with the image's size in its PE headers. So the pool ends where the image does: its base, where
 // the loader maps the PE headers, plus their SizeOfImage. The linked pool if the headers don't read as expected.
+// HOST_IMAGE_BASE is the link's (link_check.sh, HOST_MODULE): a host that a stub loads as a module isn't at a title's base.
+#ifndef HOST_IMAGE_BASE
 #define HOST_IMAGE_BASE 0x82000000u
+#endif
 #define HOST_IMAGE_LIMIT 0x90000000u
 
 static uint32_t read_le32(const volatile uint8_t *at)

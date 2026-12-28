@@ -84,10 +84,21 @@ if [ -n "${NI_LOADERS:-}" ]; then crypto_define+=(-DNI_LOADERS=$NI_LOADERS); fi
 # NI_LOADER_HW: the hardware thread of the first of them, in place of host.c's.
 if [ -n "${NI_LOADER_HW:-}" ]; then crypto_define+=(-DNI_LOADER_HARDWARE_THREAD=$NI_LOADER_HW); fi
 
+# HOST_MODULE=<base, hex>: the host as a module, not a title: laid out at that base, its XEX entry a DllMain that does
+# nothing and its start export 1 (tests/host_module.c), for elf2xex --title-dll. tests/stub.c, the title that takes
+# its place as default.xex, unpacks it from the bundle after itself and loads it from memory (link_stub.sh).
+module_link=()
+if [ -n "${HOST_MODULE:-}" ]; then crypto_define+=(-DHOST_IMAGE_BASE=${HOST_MODULE}u); fi
 "$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 \
 	-I"$root/src/native/public" -I"$xsdk/include" "${crypto_define[@]}" \
 	-c "$root/src/mono/xsdk/tests/${TITLE:-link_check.c}" -o "$out/link_check.o"
 extra_objects=()
+if [ -n "${HOST_MODULE:-}" ]; then
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -fno-pic -O2 -I"$xsdk/include" \
+		-c "$root/src/mono/xsdk/tests/host_module.c" -o "$out/host_module.o"
+	extra_objects+=("$out/host_module.o")
+	module_link=(-Wl,--defsym=xsdk_dll_base=$HOST_MODULE -Wl,-e,DllMain)
+fi
 # ALLOC_OWNERS=1: malloc and its kin pass through tests/alloc_owners.c, which counts each block against its callers
 # (CONSOLE.md, "Who holds the C heap"). A host for looking, not for shipping: 20 MB and a stack walk a block.
 if [ -n "${ALLOC_OWNERS:-}" ]; then EXTRA="${EXTRA:-} alloc_owners.c"; fi
@@ -181,6 +192,16 @@ if [ -n "${ALLOC_OWNERS:-}" ]; then
 	for name in malloc calloc realloc memalign aligned_alloc posix_memalign free; do wrap+=(-Wl,--wrap=$name); done
 fi
 ldscript="$xsdk/src/xsdk.ld"
+if [ -n "${HOST_MODULE:-}" ]; then
+	# xsdk.ld at the module's base, with the export records xsdk_dll.ld keeps: a module with a C runtime, which
+	# xsdk_dll.ld refuses (constructors, emulated TLS).
+	grep -q '\. = 0x82000000 + 0x1000;' "$xsdk/src/xsdk.ld" || { echo "link_check: xsdk.ld doesn't set a title's base as HOST_MODULE expects" >&2; exit 1; }
+	sed -e 's|\. = 0x82000000 + 0x1000;|. = xsdk_dll_base + 0x1000;|' \
+		-e 's|^\t/DISCARD/ : {$|\t.xsdk.exports 0 : {\n\t\tKEEP(*(.xsdk.exports))\n\t}\n\n\t/DISCARD/ : {|' "$xsdk/src/xsdk.ld" > "$out/xsdk_module.ld"
+	grep -q xsdk.exports "$out/xsdk_module.ld" || { echo "link_check: xsdk.ld has no /DISCARD/ to put the exports before" >&2; exit 1; }
+	ldscript="$out/xsdk_module.ld"
+fi
+module_script=$ldscript
 if [ "${EH_FRAME:-}" != keep ]; then
 	ldscript="$out/xsdk.ld"
 	discard=""
@@ -189,10 +210,10 @@ if [ "${EH_FRAME:-}" != keep ]; then
 		libvulkan4xenon.a libmono-profiler-aot.a; do
 		discard="$discard *$library:*(.eh_frame)"
 	done
-	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$xsdk/src/xsdk.ld" > "$ldscript"
+	sed "s|^SECTIONS$|SECTIONS\n{\n\t/DISCARD/ : {$discard }\n}\nSECTIONS|" "$module_script" > "$ldscript"
 fi
 link() {
-	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" "${wrap[@]}" \
+	"$gcc/powerpc-xsdk-elf-gcc" -mcpu=cell -mcall-xsdk -static -nostdlib -T "$ldscript" -Wl,--gc-sections -Wl,-Map,"$out/link_check.map" "${wrap[@]}" "${module_link[@]}" \
 		"$out/link_check.o" "${extra_objects[@]}" "${aot_objects[@]}" "${skia_objects[@]}" "$@" -o "$out/link_check.elf" \
 		-Wl,--start-group "$out/mono/mini/libmonosgen-2.0.a" "$out/libs/System.Native/libSystem.Native.a" "${compression_libraries[@]}" "${profiler_libraries[@]}" "${crypto_libraries[@]}" "${skia_libraries[@]}" "${v4x_libraries[@]}" "${native_libraries[@]}" $(find "$out" -name 'libmono-component-*-static.a') -lstdc++ "$xsdk/build/libxsdk.a" -lc -lm -lgcc \
 		-Wl,--end-group 2> "$out/link_check.log"
