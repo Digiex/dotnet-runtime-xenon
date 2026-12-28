@@ -1076,6 +1076,44 @@ static void find_ni_from_memory(void)
 }
 
 // An image's file whole, from beside default.xex or from the bundle, in memory of its own (munmap); or MAP_FAILED.
+// An image's file can be packed (the Xbox 360 ADK's Adk360AotCompress=lz4): NI_PACKED_MAGIC, the image's bytes
+// big-endian, then one LZ4 block. A third of the bytes to read, and unpacked here in a small part of the time the
+// kernel takes over a compressed XEX, which it unpacks itself with its loader lock held.
+#define NI_PACKED_MAGIC "ADK360Z1"
+#define NI_PACKED_HEADER 12
+
+// Whether an image's file beside default.xex is a packed one, which only this host can read.
+static int ni_file_packed(const char *name)
+{
+	char path[NI_NAME_BYTES + 8], head[8];
+	snprintf(path, sizeof path, BASE "%s", name);
+	const int file = open(path, O_RDONLY);
+	const int packed = file >= 0 && read(file, head, sizeof head) == (ssize_t)sizeof head && memcmp(head, NI_PACKED_MAGIC, sizeof head) == 0;
+	if (file >= 0)
+		close(file);
+	return packed;
+}
+
+// A packed file's bytes unpacked into memory of their own, the file's given back; MAP_FAILED if they don't unpack.
+static void *unpack_ni_file(void *data, size_t *bytes)
+{
+	const uint8_t *head = data;
+	const size_t raw = (size_t)head[8] << 24 | (size_t)head[9] << 16 | (size_t)head[10] << 8 | head[11];
+	void *image = raw ? mmap(NULL, raw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+	if (image != MAP_FAILED) {
+		const long long started = host_ticks();
+		const int ok = lz4_block_decode(head + NI_PACKED_HEADER, *bytes - NI_PACKED_HEADER, image, raw) == raw;
+		(void)__sync_fetch_and_add(&bundle_unpack_ticks, (unsigned long long)(host_ticks() - started));
+		if (!ok) {
+			munmap(image, raw);
+			image = MAP_FAILED;
+		}
+	}
+	munmap(data, *bytes);
+	*bytes = raw;
+	return image;
+}
+
 static void *read_ni_file(const char *name, size_t *bytes)
 {
 	char path[NI_NAME_BYTES + 8];
@@ -1103,7 +1141,8 @@ static void *read_ni_file(const char *name, size_t *bytes)
 		if (got != *bytes) {
 			munmap(data, *bytes);
 			data = MAP_FAILED;
-		}
+		} else if (*bytes > NI_PACKED_HEADER && memcmp(data, NI_PACKED_MAGIC, 8) == 0)
+			data = unpack_ni_file(data, bytes);
 	}
 	if (file >= 0)
 		close(file);
@@ -1191,8 +1230,9 @@ static void load_ni_dlls(void)
 		pthread_mutex_unlock(&ni_lock);
 		snprintf(path, sizeof path, "game:\\%s", ni_images[i].file);
 		const unsigned long long image_started = host_ms();
-		// One in the bundle has no file to load from: read here, where the reader hasn't.
-		if (!data && ni_from_memory && bundle_find(ni_images[i].file) &&
+		// One in the bundle has no file to load from, and a packed file isn't one the kernel reads: read here, where
+		// the reader hasn't.
+		if (!data && ni_from_memory && (bundle_find(ni_images[i].file) || ni_file_packed(ni_images[i].file)) &&
 			(data = read_ni_file(ni_images[i].file, &bytes)) == MAP_FAILED)
 			data = NULL;
 		int status = data ? load_ni_memory(ni_images[i].file, data, bytes) : -1;
@@ -1221,7 +1261,7 @@ static void load_ni_dlls(void)
 			ni_loaded, host_ms() - ni_started, ni_main_waited_ms, ni_others_waited_ms, ni_from_memory_count, ni_read_ms,
 			ni_memory_load_ms, ni_file_load_ms);
 		if (bundle_unpack_ticks)
-			printf("host: %llu ms of that unpacking what the bundle holds packed, assemblies too\n", bundle_unpack_ticks / 10000);
+			printf("host: %llu ms of that unpacking what is packed (images, a bundle's assemblies)\n", bundle_unpack_ticks / 10000);
 		if (start_trace) {
 			printf("host: images, ms each, at %llu ms:", host_ms());
 			for (int i = 0; i < ni_count; i++)
