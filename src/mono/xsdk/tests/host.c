@@ -1057,8 +1057,11 @@ void mono_xsdk_aot_image_wait(const char *assembly)
 		if (ni_images[i].state != NI_DONE) {
 			const unsigned long long started = host_ms();
 			const int on_main = pthread_equal(pthread_self(), ni_main_thread);
-			if (ni_images[i].wanted < 1 + on_main)
+			if (ni_images[i].wanted < 1 + on_main) {
 				ni_images[i].wanted = 1 + on_main;
+				// A loader waiting for the reader takes it from its file.
+				pthread_cond_broadcast(&ni_changed);
+			}
 			while (ni_images[i].state != NI_DONE)
 				pthread_cond_wait(&ni_changed, &ni_lock);
 			const unsigned long long waited = host_ms() - started;
