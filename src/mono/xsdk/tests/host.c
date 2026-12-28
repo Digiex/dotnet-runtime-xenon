@@ -1081,6 +1081,8 @@ static void find_ni_from_memory(void)
 // kernel takes over a compressed XEX, which it unpacks itself with its loader lock held.
 #define NI_PACKED_MAGIC "ADK360Z1"
 #define NI_PACKED_HEADER 12
+// What the kit's build looks for in a host before it packs an image for it.
+__attribute__((used)) static const char ni_packed_reader[] = "ADK360 HOST READS ADK360Z1";
 
 // Whether an image's file beside default.xex is a packed one, which only this host can read.
 static int ni_file_packed(const char *name)
