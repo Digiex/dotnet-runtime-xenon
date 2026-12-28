@@ -18,6 +18,10 @@
 #include <corehost/host_runtime_contract.h>
 
 static MonoCoreTrustedPlatformAssemblies *trusted_platform_assemblies;
+
+#ifdef HOST_XSDK
+extern int mono_xsdk_bundle_assembly (const char *name, const uint8_t **data, uint32_t *size) __attribute__((weak));
+#endif
 static MonoCoreLookupPaths *native_lib_paths;
 static MonoCoreLookupPaths *app_paths;
 static MonoCoreLookupPaths *platform_resource_roots;
@@ -138,7 +142,19 @@ mono_core_preload_hook (MonoAssemblyLoadContext *alc, MonoAssemblyName *aname, c
 
 			const char *fullpath = a->assembly_filepaths [i];
 
-			gboolean found = g_file_test (fullpath, G_FILE_TEST_IS_REGULAR);
+			gboolean found = FALSE;
+#ifdef HOST_XSDK
+			/* One the title keeps in a bundle of its own has no file (assembly.c's open_from_bundle_internal). */
+			if (mono_xsdk_bundle_assembly) {
+				const uint8_t *bundled;
+				uint32_t bundled_size;
+				char *file = g_path_get_basename (fullpath);
+				found = mono_xsdk_bundle_assembly (file, &bundled, &bundled_size) != 0;
+				g_free (file);
+			}
+#endif
+			if (!found)
+				found = g_file_test (fullpath, G_FILE_TEST_IS_REGULAR);
 
 			if (found) {
 				MonoImageOpenStatus status;

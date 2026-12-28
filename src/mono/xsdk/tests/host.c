@@ -255,6 +255,146 @@ static int ends_with_dll(const char *name)
 	return length > 4 && strcasecmp(name + length - 4, ".dll") == 0;
 }
 
+// A package in one file (the Xbox 360 ADK's Adk360SingleFile): the assemblies, the AOT images and the lists that name
+// them follow the XEX in default.xex, which the console's loader reads by its headers' sizes and no further. The file
+// ends with 32 bytes: BUNDLE_MAGIC, then the index's offset, its bytes and the number of files, big-endian; the
+// index is text, a line each, "<offset> <bytes> <name>". A file beside default.xex goes before the one of its name in
+// here: an image compiled on the console, a list someone edited.
+#define BUNDLE_MAGIC "ADK360 BUNDLE 1\n"
+struct bundle_entry {
+	char *name;
+	uint32_t offset, bytes;
+	// Beside default.xex too: that one is used.
+	int loose;
+	// Read whole for the runtime (mono_xsdk_bundle_assembly), once.
+	void *data;
+};
+static struct bundle_entry *bundle;
+static int bundle_count, bundle_file = -1;
+static pthread_mutex_t bundle_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void open_bundle(void)
+{
+	struct stat info;
+	struct {
+		char magic[16];
+		uint32_t offset, bytes, count, reserved;
+	} footer;
+	const int file = open(BASE "default.xex", O_RDONLY);
+	if (file < 0)
+		return;
+	char *index = NULL;
+	if (fstat(file, &info) != 0 || info.st_size < (off_t)sizeof footer ||
+		pread(file, &footer, sizeof footer, info.st_size - (off_t)sizeof footer) != (ssize_t)sizeof footer ||
+		memcmp(footer.magic, BUNDLE_MAGIC, sizeof footer.magic) != 0) {
+		close(file);
+		return;
+	}
+	if (footer.count == 0 || footer.count > 4096 || footer.bytes > (1u << 20) ||
+		(uint64_t)footer.offset + footer.bytes > (uint64_t)info.st_size || !(index = malloc(footer.bytes + 1)) ||
+		!(bundle = calloc(footer.count, sizeof *bundle)) ||
+		pread(file, index, footer.bytes, (off_t)footer.offset) != (ssize_t)footer.bytes) {
+		printf("host: default.xex's bundle can't be read\n");
+		close(file);
+		return;
+	}
+	index[footer.bytes] = 0;
+	char *rest = index;
+	for (char *line; (line = strtok_r(rest, "\r\n", &rest)) && bundle_count < (int)footer.count;) {
+		char *end;
+		const unsigned long offset = strtoul(line, &end, 10);
+		const unsigned long bytes = strtoul(end, &end, 10);
+		if (*end != ' ' || !end[1] || (uint64_t)offset + bytes > (uint64_t)info.st_size)
+			continue;
+		bundle[bundle_count++] = (struct bundle_entry){.name = end + 1, .offset = (uint32_t)offset, .bytes = (uint32_t)bytes};
+	}
+	bundle_file = file;
+	int loose = 0;
+	DIR *folder = opendir(BASE);
+	for (struct dirent *entry; folder && (entry = readdir(folder));)
+		for (int i = 0; i < bundle_count; i++)
+			if (strcasecmp(bundle[i].name, entry->d_name) == 0)
+				loose += bundle[i].loose = 1;
+	if (folder)
+		closedir(folder);
+	printf("host: %d files in default.xex's bundle, %d of them beside it too (those are used)\n", bundle_count, loose);
+}
+
+// The bundle's file of that name, unless one is beside default.xex; or NULL.
+static struct bundle_entry *bundle_find(const char *name)
+{
+	for (int i = 0; i < bundle_count; i++)
+		if (!bundle[i].loose && strcasecmp(bundle[i].name, name) == 0)
+			return &bundle[i];
+	return NULL;
+}
+
+// Its bytes into buffer, which has room for them. pread: the image reader's thread and the main one both read here.
+static int bundle_read(const struct bundle_entry *entry, void *buffer)
+{
+	size_t got = 0;
+	for (ssize_t part; got < entry->bytes &&
+		(part = pread(bundle_file, (char *)buffer + got, entry->bytes - got, (off_t)entry->offset + (off_t)got)) > 0;)
+		got += (size_t)part;
+	return got == entry->bytes;
+}
+
+// A text file of the package whole, from beside default.xex or from the bundle, with a zero after it; or NULL.
+static char *read_text(const char *name)
+{
+	char path[160];
+	char *text = NULL;
+	snprintf(path, sizeof path, BASE "%s", name);
+	FILE *file = fopen(path, "r");
+	if (file) {
+		size_t size = 4096, length = 0;
+		text = malloc(size);
+		for (size_t got; text && (got = fread(text + length, 1, size - length - 1, file)) > 0;) {
+			length += got;
+			if (length + 1 >= size)
+				text = realloc(text, size *= 2);
+		}
+		fclose(file);
+		if (text)
+			text[length] = 0;
+		return text;
+	}
+	const struct bundle_entry *entry = bundle_find(name);
+	if (entry && (text = malloc(entry->bytes + 1))) {
+		if (!bundle_read(entry, text)) {
+			free(text);
+			return NULL;
+		}
+		text[entry->bytes] = 0;
+	}
+	return text;
+}
+
+// The runtime's, as it opens an assembly (assembly.c's open_from_bundle_internal): the bundle's file of that name,
+// read now and kept, as the runtime keeps a file it reads. 0 for one that isn't in the bundle: the runtime opens its
+// path then.
+int mono_xsdk_bundle_assembly(const char *name, const uint8_t **data, uint32_t *bytes)
+{
+	struct bundle_entry *entry = bundle_find(name);
+	if (!entry)
+		return 0;
+	pthread_mutex_lock(&bundle_lock);
+	if (!entry->data) {
+		void *read = malloc(entry->bytes);
+		if (read && !bundle_read(entry, read)) {
+			free(read);
+			read = NULL;
+		}
+		entry->data = read;
+	}
+	pthread_mutex_unlock(&bundle_lock);
+	if (!entry->data)
+		return 0;
+	*data = entry->data;
+	*bytes = entry->bytes;
+	return 1;
+}
+
 // The files renamed to fit the console's drive, whose names stop at 42 characters: game:\names.txt, a line each,
 // "<short name> <long name>" (a build such as the ADK's writes it). Loaded once.
 #define MAX_NAMES 64
@@ -263,25 +403,20 @@ static int name_count = -1;
 
 static void load_names(void)
 {
-	char line[256];
-	FILE *file;
-
 	if (name_count >= 0)
 		return;
 	name_count = 0;
-	file = fopen(BASE "names.txt", "r");
-	while (file && name_count < MAX_NAMES && fgets(line, sizeof line, file)) {
+	// Kept: the names point into it.
+	char *rest = read_text("names.txt");
+	for (char *line; name_count < MAX_NAMES && (line = strtok_r(rest, "\r\n", &rest));) {
 		char *space = strchr(line, ' ');
-		line[strcspn(line, "\r\n")] = '\0';
 		if (!space || !space[1])
 			continue;
 		*space = '\0';
-		short_names[name_count] = strdup(line);
-		long_names[name_count] = strdup(space + 1);
+		short_names[name_count] = line;
+		long_names[name_count] = space + 1;
 		name_count++;
 	}
-	if (file)
-		fclose(file);
 }
 
 // The long name of a renamed file, or NULL.
@@ -331,6 +466,20 @@ static char *trusted_platform_assemblies(void)
 			alias ? alias : "");
 	}
 	closedir(folder);
+	// The bundle's, by the paths they would have beside default.xex: the runtime asks for each by its file's name
+	// (mono_xsdk_bundle_assembly).
+	for (int i = 0; i < bundle_count; i++) {
+		const char *name = bundle[i].name, *alias = long_name(name);
+		const size_t name_length = strlen(name);
+		size_t needed = strlen(BASE) + name_length + (alias ? strlen(alias) + 1 : 0) + 2;
+		if (bundle[i].loose || !ends_with_dll(name) || (name_length > 7 && strcasecmp(name + name_length - 7, ".ni.dll") == 0))
+			continue;
+		if (length + needed >= size) {
+			size = (size + needed) * 2;
+			list = realloc(list, size);
+		}
+		length += (size_t)sprintf(list + length, "%s%s%s%s%s", length ? ";" : "", BASE, name, alias ? "*" : "", alias ? alias : "");
+	}
 	return list;
 }
 
@@ -829,17 +978,9 @@ static int ni_loader_started;
 
 static void read_ni_list(void)
 {
-	FILE *list = fopen(BASE "ni.txt", "r");
-	if (!list)
-		return;
-	char line[NI_NAME_BYTES + 64];
-	while (fgets(line, sizeof line, list)) {
-		// A line longer than the buffer: the rest of it is not another name.
-		if (!strchr(line, '\n') && !feof(list)) {
-			for (int c; (c = fgetc(list)) != EOF && c != '\n';) {
-			}
-		}
-		line[strcspn(line, " \r\n")] = 0;
+	char *text = read_text("ni.txt"), *rest = text;
+	for (char *line; (line = strtok_r(rest, "\r\n", &rest));) {
+		line[strcspn(line, " ")] = 0;
 		if (!line[0])
 			continue;
 		// Said, and counted among the missing ones (host_ni_missing): the assembly runs through the JIT.
@@ -856,7 +997,7 @@ static void read_ni_list(void)
 			ni_images[ni_count].assembly[length - 7] = 0;
 		ni_count++;
 	}
-	fclose(list);
+	free(text);
 }
 
 // The next image to load, with the lock held: one the main thread waits for, CoreLib's, the app's own, one another
@@ -910,10 +1051,44 @@ static void find_ni_from_memory(void)
 	ni_from_memory = (xex_load_image_from_memory)entry;
 }
 
+// An image's file whole, from beside default.xex or from the bundle, in memory of its own (munmap); or MAP_FAILED.
+static void *read_ni_file(const char *name, size_t *bytes)
+{
+	char path[NI_NAME_BYTES + 8];
+	void *data = MAP_FAILED;
+	const struct bundle_entry *entry = bundle_find(name);
+	if (entry) {
+		if (entry->bytes > 0 &&
+			(data = mmap(NULL, entry->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED &&
+			!bundle_read(entry, data)) {
+			munmap(data, entry->bytes);
+			data = MAP_FAILED;
+		}
+		*bytes = entry->bytes;
+		return data;
+	}
+	snprintf(path, sizeof path, BASE "%s", name);
+	struct stat info;
+	const int file = open(path, O_RDONLY);
+	if (file >= 0 && fstat(file, &info) == 0 && info.st_size > 0 &&
+		(data = mmap(NULL, (size_t)info.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED) {
+		*bytes = (size_t)info.st_size;
+		size_t got = 0;
+		for (ssize_t part; got < *bytes && (part = read(file, (char *)data + got, *bytes - got)) > 0;)
+			got += (size_t)part;
+		if (got != *bytes) {
+			munmap(data, *bytes);
+			data = MAP_FAILED;
+		}
+	}
+	if (file >= 0)
+		close(file);
+	return data;
+}
+
 // The reader's thread: each image's file into memory, in the order the loader will want them.
 static void read_ni_files(void)
 {
-	char path[NI_NAME_BYTES + 8];
 	pthread_mutex_lock(&ni_lock);
 	for (int i; (i = next_ni_image(NI_PENDING)) >= 0;) {
 		if (ni_read_waiting) {
@@ -922,25 +1097,9 @@ static void read_ni_files(void)
 		}
 		ni_images[i].state = NI_READING;
 		pthread_mutex_unlock(&ni_lock);
-		snprintf(path, sizeof path, BASE "%s", ni_images[i].file);
 		const unsigned long long read_started = host_ms();
-		void *data = MAP_FAILED;
 		size_t bytes = 0;
-		struct stat info;
-		const int file = open(path, O_RDONLY);
-		if (file >= 0 && fstat(file, &info) == 0 && info.st_size > 0 &&
-			(data = mmap(NULL, (size_t)info.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED) {
-			bytes = (size_t)info.st_size;
-			size_t got = 0;
-			for (ssize_t part; got < bytes && (part = read(file, (char *)data + got, bytes - got)) > 0;)
-				got += (size_t)part;
-			if (got != bytes) {
-				munmap(data, bytes);
-				data = MAP_FAILED;
-			}
-		}
-		if (file >= 0)
-			close(file);
+		void *data = read_ni_file(ni_images[i].file, &bytes);
 		pthread_mutex_lock(&ni_lock);
 		ni_read_ms += host_ms() - read_started;
 		// Taken meanwhile by the loader, from its file, for the main thread.
@@ -998,7 +1157,7 @@ static void load_ni_dlls(void)
 		if (i < 0 && (i = next_ni_image(NI_READ)) < 0 && (i = next_ni_image(NI_PENDING)) < 0)
 			break;
 		void *data = ni_images[i].state == NI_READ ? ni_images[i].data : NULL;
-		const size_t bytes = ni_images[i].bytes;
+		size_t bytes = ni_images[i].bytes;
 		if (ni_images[i].state == NI_READ)
 			ni_read_waiting--;
 		ni_images[i].data = NULL;
@@ -1008,6 +1167,10 @@ static void load_ni_dlls(void)
 		pthread_mutex_unlock(&ni_lock);
 		snprintf(path, sizeof path, "game:\\%s", ni_images[i].file);
 		const unsigned long long image_started = host_ms();
+		// One in the bundle has no file to load from: read here, where the reader hasn't.
+		if (!data && ni_from_memory && bundle_find(ni_images[i].file) &&
+			(data = read_ni_file(ni_images[i].file, &bytes)) == MAP_FAILED)
+			data = NULL;
 		int status = data ? load_ni_memory(ni_images[i].file, data, bytes) : -1;
 		const int from_memory = status == 0;
 		if (status)
@@ -1837,6 +2000,7 @@ int main(void)
 		}
 	}
 	else {
+		open_bundle();
 		start_ni_loader();
 #ifdef HOST_V4X
 		early_mark("image loader started");

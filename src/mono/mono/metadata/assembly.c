@@ -1533,10 +1533,19 @@ absolute_dir (const gchar *filename)
 	return res;
 }
 
+#ifdef HOST_XSDK
+/* The title's: an assembly it keeps in a bundle of its own (tests/host.c reads one from the end of default.xex), by
+ * its file's name, read when it's first asked for. */
+extern int mono_xsdk_bundle_assembly (const char *name, const uint8_t **data, uint32_t *size) __attribute__((weak));
+#define XSDK_BUNDLE (mono_xsdk_bundle_assembly != NULL)
+#else
+#define XSDK_BUNDLE 0
+#endif
+
 static MonoImage *
 open_from_bundle_internal (MonoAssemblyLoadContext *alc, const char *filename, MonoImageOpenStatus *status)
 {
-	if (!mono_bundled_resources_contains_assemblies ())
+	if (!mono_bundled_resources_contains_assemblies () && !XSDK_BUNDLE)
 		return NULL;
 
 	MonoImage *image = NULL;
@@ -1544,6 +1553,11 @@ open_from_bundle_internal (MonoAssemblyLoadContext *alc, const char *filename, M
 
 	const uint8_t *data = NULL;
 	uint32_t size = 0;
+#ifdef HOST_XSDK
+	if (XSDK_BUNDLE && mono_xsdk_bundle_assembly (name, &data, &size))
+		image = mono_image_open_from_data_internal (alc, (char *)data, size, FALSE, status, FALSE, name, NULL);
+	else
+#endif
 	if (mono_bundled_resources_get_assembly_resource_values (name, &data, &size))
 		image = mono_image_open_from_data_internal (alc, (char *)data, size, FALSE, status, FALSE, name, NULL);
 
@@ -1668,7 +1682,7 @@ mono_assembly_request_open (const char *filename, const MonoAssemblyOpenRequest 
 
 	// If VM built with mkbundle
 	loaded_from_bundle = FALSE;
-	if (mono_bundled_resources_contains_assemblies ()) {
+	if (mono_bundled_resources_contains_assemblies () || XSDK_BUNDLE) {
 		/* We don't know the culture of the filename we're loading here, so this call is not culture aware. */
 		image = mono_assembly_open_from_bundle (load_req.alc, fname, status, NULL);
 		loaded_from_bundle = image != NULL;
