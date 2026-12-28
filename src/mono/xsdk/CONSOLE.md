@@ -2210,7 +2210,9 @@ and .NET starts at once. An assembly waits for its own image, and only for that.
   5.28–5.29 s after `main`), from a USB drive in 3.94–4.13 s against 4.60–4.64 s (first frame 9.1–9.6 s against
   9.4–9.9 s). LZX-compressed (11.3 MB): SSD 2.15 s (loads 2.0 s), USB 2.87–3.10 s. In xenia the reads are the slow
   part (1.6 s for the 12 against 0.17 s loaded from files). A file `game:\ni-file.txt` keeps to `XexLoadImage` on
-  both threads. Not run on a retail console.
+  both threads. On the same console's retail firmware (VideoApp's 12 images, started from Silverdash, three starts
+  each): every image read ahead and loaded from memory, from the SSD in 1.44–1.63 s against 1.67–1.69 s, from the USB
+  drive in 3.75–3.88 s against 4.53–4.54 s.
 - **The resolve-ahead thread held back** until every image was in, so that the drive was the loader's: 0.1 s slower
   (3.60–3.70 s against 3.51–3.55 s in the same session). It starts with the runtime, as before.
 
