@@ -2200,6 +2200,17 @@ and .NET starts at once. An assembly waits for its own image, and only for that.
   198–224 ms, and the splash was released at 3.24–3.33 s against 3.25–3.43 s, eight starts of each taken in turn in
   two folders (means 3.30 s and 3.35 s). A first try, one start before the loader had its order, had shown
   nothing. `NI_LOADERS=1` to `link_check.sh` links a host with one.
+- **One thread reads, the other loads** (2026-12-28). The kernel's loader holds one lock from an image's open to
+  its entry point's return, and waits on each read before it checks the pages, so two threads in `XexLoadImage`
+  never overlap a read with a check. The second thread now reads each file whole (into `mmap` memory, given back
+  after the load, two files held at most) and the first gives it to `XexLoadImageFromMemory` (ordinal 0x19A, found
+  with `XexGetProcedureAddress`, not imported). An image the main thread waits for is loaded from its file at once.
+  FormApp's 12 images (43.7 MB) on the devkit, three starts each: from the SSD in 1.48 s against 1.51 s (files read
+  in 0.6 s, loads 1.2 s; the main thread waited 0.81–0.83 s against 0.95–0.97 s; first frame 5.25–5.27 s against
+  5.28–5.29 s after `main`), from a USB drive in 3.94–4.13 s against 4.60–4.64 s (first frame 9.1–9.6 s against
+  9.4–9.9 s). LZX-compressed (11.3 MB): SSD 2.15 s (loads 2.0 s), USB 2.87–3.10 s. In xenia the reads are the slow
+  part (1.6 s for the 12 against 0.17 s loaded from files). A file `game:\ni-file.txt` keeps to `XexLoadImage` on
+  both threads. Not run on a retail console.
 - **The resolve-ahead thread held back** until every image was in, so that the drive was the loader's: 0.1 s slower
   (3.60–3.70 s against 3.51–3.55 s in the same session). It starts with the runtime, as before.
 

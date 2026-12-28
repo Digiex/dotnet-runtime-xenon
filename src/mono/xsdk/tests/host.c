@@ -5,6 +5,7 @@
 // Linked by src/mono/xsdk/link_check.sh (TITLE=host.c).
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -13,6 +14,7 @@
 #include <malloc.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -787,6 +789,7 @@ static void add_missing_image(const char *file)
 #define NI_IMAGES 128
 // Two: Silverdash's 23 images were in after 691 ms where one thread took 730-767 ms, and its splash was released
 // 0.06 s sooner over eight starts of each, taken in turn (2026-12-24). link_check.sh's NI_LOADERS sets another count.
+// Where the kernel has XexLoadImageFromMemory the second thread reads the files and the first loads them (below).
 #ifndef NI_LOADERS
 #define NI_LOADERS 2
 #endif
@@ -799,7 +802,7 @@ static void add_missing_image(const char *file)
 #define NI_LOADER_HARDWARE_THREAD 2
 #endif
 #define NI_SECOND_HARDWARE_THREAD 5
-enum { NI_PENDING, NI_LOADING, NI_DONE };
+enum { NI_PENDING, NI_READING, NI_READ, NI_LOADING, NI_DONE };
 #define NI_NAME_BYTES 128
 static struct {
 	char file[NI_NAME_BYTES];
@@ -810,6 +813,9 @@ static struct {
 	// An assembly is waiting for it: 2 on the main thread, 1 on another.
 	int wanted;
 	unsigned ms;
+	// Its file, read ahead of its load (ni_reader), or null.
+	void *data;
+	size_t bytes;
 } ni_images[NI_IMAGES];
 static int ni_count, ni_loaded, ni_loaders_left;
 static unsigned long long ni_started, ni_main_waited_ms, ni_others_waited_ms;
@@ -855,11 +861,11 @@ static void read_ni_list(void)
 
 // The next image to load, with the lock held: one the main thread waits for, CoreLib's, the app's own, one another
 // thread waits for (the resolve-ahead thread goes down its list), then the first not yet taken.
-static int next_ni_image(void)
+static int next_ni_image(int state)
 {
 	int next = -1, best = -1;
 	for (int i = 0; i < ni_count; i++) {
-		if (ni_images[i].state != NI_PENDING)
+		if (ni_images[i].state != state)
 			continue;
 		int rank = ni_images[i].wanted == 2 ? 5 : strcasecmp(ni_images[i].assembly, "System.Private.CoreLib") == 0 ? 4 :
 			strcasecmp(ni_images[i].assembly, ni_app_assembly) == 0 ? 3 : ni_images[i].wanted ? 2 : 1;
@@ -871,17 +877,146 @@ static int next_ni_image(void)
 	return next;
 }
 
+// The images' files read ahead of their loads. The kernel loads one image at a time (its loader's lock is held from
+// the file's open to the entry point's return), and for each it waits on every read before it checks the pages: with
+// two threads in XexLoadImage the drive is idle while pages are checked and the processor while it reads. So one
+// thread reads the next images' files whole while the other gives the kernel the ones already read
+// (XexLoadImageFromMemory, which is XexLoadImage with a copy for each read and no file to open). One file waits read
+// while another loads, no more: the files are in memory of their own (mmap), given back as each is loaded, so a start
+// holds two of them at most. An image the main thread waits for that isn't read yet
+// is loaded from its file, not after the ones that are.
+//
+// A file game:\ni-file.txt (anything in it) keeps to XexLoadImage on both threads, as before; so does a kernel that
+// has no XexLoadImageFromMemory, and an image it won't take from memory is loaded from its file.
+#define XBOXKRNL_XEX_LOAD_IMAGE_FROM_MEMORY 0x19A
+typedef NTSTATUS (*xex_load_image_from_memory)(const void *image, uint32_t bytes, const char *name, uint32_t flags,
+	uint32_t min_version, HANDLE *module);
+static xex_load_image_from_memory ni_from_memory;
+static int ni_reading, ni_read_waiting, ni_from_memory_count;
+static unsigned long long ni_read_ms, ni_memory_load_ms, ni_file_load_ms;
+
+static void find_ni_from_memory(void)
+{
+	HANDLE kernel;
+	void *entry = NULL;
+	FILE *files = fopen(BASE "ni-file.txt", "r");
+	if (files) {
+		fclose(files);
+		return;
+	}
+	if (NI_LOADERS < 2 || XexGetModuleHandle("xboxkrnl.exe", &kernel) != 0 ||
+		!NT_SUCCESS(XexGetProcedureAddress(kernel, XBOXKRNL_XEX_LOAD_IMAGE_FROM_MEMORY, &entry)))
+		return;
+	ni_from_memory = (xex_load_image_from_memory)entry;
+}
+
+// The reader's thread: each image's file into memory, in the order the loader will want them.
+static void read_ni_files(void)
+{
+	char path[NI_NAME_BYTES + 8];
+	pthread_mutex_lock(&ni_lock);
+	for (int i; (i = next_ni_image(NI_PENDING)) >= 0;) {
+		if (ni_read_waiting) {
+			pthread_cond_wait(&ni_changed, &ni_lock);
+			continue;
+		}
+		ni_images[i].state = NI_READING;
+		pthread_mutex_unlock(&ni_lock);
+		snprintf(path, sizeof path, BASE "%s", ni_images[i].file);
+		const unsigned long long read_started = host_ms();
+		void *data = MAP_FAILED;
+		size_t bytes = 0;
+		struct stat info;
+		const int file = open(path, O_RDONLY);
+		if (file >= 0 && fstat(file, &info) == 0 && info.st_size > 0 &&
+			(data = mmap(NULL, (size_t)info.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED) {
+			bytes = (size_t)info.st_size;
+			size_t got = 0;
+			for (ssize_t part; got < bytes && (part = read(file, (char *)data + got, bytes - got)) > 0;)
+				got += (size_t)part;
+			if (got != bytes) {
+				munmap(data, bytes);
+				data = MAP_FAILED;
+			}
+		}
+		if (file >= 0)
+			close(file);
+		pthread_mutex_lock(&ni_lock);
+		ni_read_ms += host_ms() - read_started;
+		// Taken meanwhile by the loader, from its file, for the main thread.
+		if (ni_images[i].state != NI_READING) {
+			if (data != MAP_FAILED)
+				munmap(data, bytes);
+			continue;
+		}
+		ni_images[i].data = data == MAP_FAILED ? NULL : data;
+		ni_images[i].bytes = data == MAP_FAILED ? 0 : bytes;
+		ni_read_waiting++;
+		ni_images[i].state = NI_READ;
+		pthread_cond_broadcast(&ni_changed);
+	}
+	ni_reading = 0;
+	pthread_cond_broadcast(&ni_changed);
+	pthread_mutex_unlock(&ni_lock);
+}
+
+// Loaded and registered from its file's bytes; 0, or the status that kept it out.
+static int load_ni_memory(const char *file, const void *data, size_t bytes)
+{
+	HANDLE module = 0;
+	void *info;
+	NTSTATUS status = ni_from_memory(data, (uint32_t)bytes, file, XEX_LOAD_IMAGE_TITLE | XEX_LOAD_IMAGE_DLL, 0, &module);
+	if (NT_SUCCESS(status) && !module)
+		status = STATUS_NOT_SUPPORTED;
+	if (NT_SUCCESS(status))
+		status = XexGetProcedureAddress(module, 1, &info);
+	if (!NT_SUCCESS(status))
+		return (int)status;
+	mono_aot_register_module((void **)*(void **)info);
+	return 0;
+}
+
 static void load_ni_dlls(void)
 {
 	char path[NI_NAME_BYTES + 8];
 	pthread_mutex_lock(&ni_lock);
-	for (int i; (i = next_ni_image()) >= 0;) {
+	for (;;) {
+		int i = next_ni_image(ni_reading ? NI_READ : NI_PENDING);
+		// One the main thread waits for, with none such read: from its file now, though the reader may be at it.
+		if (ni_reading && (i < 0 || ni_images[i].wanted != 2)) {
+			int wanted = next_ni_image(NI_PENDING);
+			if (wanted < 0 || ni_images[wanted].wanted != 2)
+				wanted = next_ni_image(NI_READING);
+			if (wanted >= 0 && ni_images[wanted].wanted == 2)
+				i = wanted;
+		}
+		if (i < 0 && ni_reading) {
+			pthread_cond_wait(&ni_changed, &ni_lock);
+			continue;
+		}
+		// The reader is done: what it left read, then none.
+		if (i < 0 && (i = next_ni_image(NI_READ)) < 0 && (i = next_ni_image(NI_PENDING)) < 0)
+			break;
+		void *data = ni_images[i].state == NI_READ ? ni_images[i].data : NULL;
+		const size_t bytes = ni_images[i].bytes;
+		if (ni_images[i].state == NI_READ)
+			ni_read_waiting--;
+		ni_images[i].data = NULL;
 		ni_images[i].state = NI_LOADING;
+		// The reader's turn again.
+		pthread_cond_broadcast(&ni_changed);
 		pthread_mutex_unlock(&ni_lock);
 		snprintf(path, sizeof path, "game:\\%s", ni_images[i].file);
 		const unsigned long long image_started = host_ms();
-		const int status = load_ni_dll(path);
+		int status = data ? load_ni_memory(ni_images[i].file, data, bytes) : -1;
+		const int from_memory = status == 0;
+		if (status)
+			status = load_ni_dll(path);
+		if (data)
+			munmap(data, bytes);
 		pthread_mutex_lock(&ni_lock);
+		ni_from_memory_count += from_memory;
+		*(from_memory ? &ni_memory_load_ms : &ni_file_load_ms) += host_ms() - image_started;
 		ni_images[i].ms = (unsigned)(host_ms() - image_started);
 		ni_images[i].status = status;
 		ni_images[i].state = NI_DONE;
@@ -894,8 +1029,10 @@ static void load_ni_dlls(void)
 	}
 	if (--ni_loaders_left <= 0) {
 		printf("host: %d AOT images from ni.txt's DLLs, loaded in %llu ms; the main thread waited %llu ms for those it "
-			   "wanted sooner, others %llu ms\n",
-			ni_loaded, host_ms() - ni_started, ni_main_waited_ms, ni_others_waited_ms);
+			   "wanted sooner, others %llu ms; %d read ahead in %llu ms and loaded from memory in %llu ms, the rest from their files in "
+			   "%llu ms\n",
+			ni_loaded, host_ms() - ni_started, ni_main_waited_ms, ni_others_waited_ms, ni_from_memory_count, ni_read_ms,
+			ni_memory_load_ms, ni_file_load_ms);
 		if (start_trace) {
 			printf("host: images, ms each, at %llu ms:", host_ms());
 			for (int i = 0; i < ni_count; i++)
@@ -937,7 +1074,18 @@ void mono_xsdk_aot_image_wait(const char *assembly)
 static void *ni_loader_thread(void *number)
 {
 	(void)xsdk_thread_move(number ? NI_SECOND_HARDWARE_THREAD : NI_LOADER_HARDWARE_THREAD);
-	load_ni_dlls();
+	// With the kernel's load from memory, the second thread reads the files and the first loads them.
+	pthread_mutex_lock(&ni_lock);
+	const int reads = number && ni_reading;
+	pthread_mutex_unlock(&ni_lock);
+	if (reads) {
+		read_ni_files();
+		pthread_mutex_lock(&ni_lock);
+		if (--ni_loaders_left <= 0)
+			pthread_cond_broadcast(&ni_changed);
+		pthread_mutex_unlock(&ni_lock);
+	} else
+		load_ni_dlls();
 	return NULL;
 }
 
@@ -946,6 +1094,8 @@ static void start_ni_loader(void)
 	if (xsdk_aot_modules || !mono_aot_register_module)
 		return;
 	read_ni_list();
+	find_ni_from_memory();
+	ni_reading = ni_from_memory != NULL;
 	ni_main_thread = pthread_self();
 	ni_started = host_ms();
 	pthread_mutex_lock(&ni_lock);
@@ -955,6 +1105,9 @@ static void start_ni_loader(void)
 			ni_loaders_left++;
 		}
 	}
+	// No thread to read them: the loader takes them from their files.
+	if (ni_loader_started < 2)
+		ni_reading = 0;
 	pthread_mutex_unlock(&ni_lock);
 }
 
