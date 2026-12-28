@@ -2058,6 +2058,9 @@ int main(void)
 	const unsigned long long started = host_ms();
 	const int is_job = take_job();
 	if (is_job || app_compiles()) {
+		// A job compiles against the app's assemblies, CoreLib first, which a package in one file has in its bundle.
+		if (is_job)
+			open_bundle();
 		show_compile_screen(is_job);
 		// A job's message stays up a while (hold_message); a compile from the PC ends when the PC says.
 		if (is_job) {
