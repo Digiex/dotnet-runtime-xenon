@@ -263,15 +263,16 @@ static int ends_with_dll(const char *name)
 // ends with 32 bytes: BUNDLE_MAGIC, then the index's offset, its bytes and the number of files, big-endian; the
 // index is text, a line each, "<offset> <bytes there> <the file's bytes> <name>". A file that takes fewer bytes there
 // than it has is one LZ4 block, unpacked as it's read (lz4_block.h): a third of the images' bytes to read, and the
-// console is still given plain images, which it loads sooner than compressed ones. A file beside default.xex goes
-// before the one of its name in here: an image compiled on the console, a list someone edited.
+// console is still given plain images, which it loads sooner than compressed ones. The bundle's file goes before
+// one of its name beside default.xex, which a build copied over an older one's files leaves there; what isn't in the
+// bundle is read from its file: the app's own assemblies, an image compiled on the console, the lists.
 #include "lz4_block.h"
 #define BUNDLE_MAGIC "ADK360 BUNDLE 2\n"
 struct bundle_entry {
 	char *name;
 	// Where it is, the bytes it takes there, and its own.
 	uint32_t offset, packed, bytes;
-	// Beside default.xex too: that one is used.
+	// Beside default.xex too: this one is used.
 	int loose;
 	// Read whole for the runtime (mono_xsdk_bundle_assembly), once.
 	void *data;
@@ -326,14 +327,14 @@ static void open_bundle(void)
 				loose += bundle[i].loose = 1;
 	if (folder)
 		closedir(folder);
-	printf("host: %d files in default.xex's bundle, %d of them beside it too (those are used)\n", bundle_count, loose);
+	printf("host: %d files in default.xex's bundle, %d of them beside it too (the bundle's are used)\n", bundle_count, loose);
 }
 
-// The bundle's file of that name, unless one is beside default.xex; or NULL.
+// The bundle's file of that name, or NULL.
 static struct bundle_entry *bundle_find(const char *name)
 {
 	for (int i = 0; i < bundle_count; i++)
-		if (!bundle[i].loose && strcasecmp(bundle[i].name, name) == 0)
+		if (strcasecmp(bundle[i].name, name) == 0)
 			return &bundle[i];
 	return NULL;
 }
@@ -480,7 +481,8 @@ static char *trusted_platform_assemblies(void)
 	while ((entry = readdir(folder)) != NULL) {
 		const char *alias = long_name(entry->d_name);
 		size_t needed = strlen(BASE) + strlen(entry->d_name) + (alias ? strlen(alias) + 1 : 0) + 2;
-		if (!ends_with_dll(entry->d_name))
+		// One the bundle has too is listed below, once.
+		if (!ends_with_dll(entry->d_name) || bundle_find(entry->d_name))
 			continue;
 		if (length + needed >= size) {
 			size = (size + needed) * 2;
@@ -496,7 +498,7 @@ static char *trusted_platform_assemblies(void)
 		const char *name = bundle[i].name, *alias = long_name(name);
 		const size_t name_length = strlen(name);
 		size_t needed = strlen(BASE) + name_length + (alias ? strlen(alias) + 1 : 0) + 2;
-		if (bundle[i].loose || !ends_with_dll(name) || (name_length > 7 && strcasecmp(name + name_length - 7, ".ni.dll") == 0))
+		if (!ends_with_dll(name) || (name_length > 7 && strcasecmp(name + name_length - 7, ".ni.dll") == 0))
 			continue;
 		if (length + needed >= size) {
 			size = (size + needed) * 2;
@@ -1129,6 +1131,8 @@ static void *read_ni_file(const char *name, size_t *bytes)
 			data = MAP_FAILED;
 		}
 		*bytes = entry->bytes;
+		if (data != MAP_FAILED && *bytes > NI_PACKED_HEADER && memcmp(data, NI_PACKED_MAGIC, 8) == 0)
+			data = unpack_ni_file(data, bytes);
 		return data;
 	}
 	snprintf(path, sizeof path, BASE "%s", name);
